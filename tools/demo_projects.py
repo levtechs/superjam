@@ -17,6 +17,7 @@ SONGS = [
     ("rise", "Demo - Rise"),
     ("funk", "Demo - Dorian Sauce"),
     ("bossa", "Demo - Last Tram to Lapa"),
+    ("trade", "Demo - Tres Vozes (horns trade solos)"),
 ]
 SKIP = {"renders", "tmp", "lock", "seen-agent.json", "seen-human.json", "exports"}
 
