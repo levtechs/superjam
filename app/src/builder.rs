@@ -1251,8 +1251,8 @@ impl Builder {
                 if melody_only {
                     says = says.replacen(&format!(": {}.", take.chords), ". No chords yet, so only the drummer plays along: play chords on top and they are read from that, or type them on the card.", 1);
                 }
-                if let Some(r) = &roots {
-                    says = says.replacen(&format!(": {}.", take.chords), &format!(": {r} (a single-note line, so the band follows its root notes)."), 1);
+                if roots.is_some() {
+                    says = says.replacen(&format!(": {}.", take.chords), ". It is a single-note line, so the band follows its root notes.", 1);
                 }
                 // The status line stays short: the chords, timing details and other tempos are on the card.
                 says = says.replacen(&format!(": {}.", take.chords), ".", 1);
@@ -1261,6 +1261,12 @@ impl Builder {
                     says.push('.');
                 }
                 says = says.replacen("Kept ", &format!("New idea {}: kept ", id.to_uppercase()), 1);
+                // Fast single notes are often read at twice the speed they were played.
+                if take.single_line && job.known_bpm.is_none() && take.bpm > 125.0 {
+                    if let Some(half) = take.other_tempos.iter().find(|t| (**t * 2.0 - take.bpm).abs() < take.bpm * 0.04) {
+                        says.push_str(&format!(" If that is twice as fast as you played, click \"{half:.0} bpm\" on its card."));
+                    }
+                }
                 if let Some(own) = own_tempo {
                     if !take.other_tempos.iter().any(|t| (t - own).abs() < 1.5) {
                         take.other_tempos.insert(0, own);
@@ -1309,11 +1315,16 @@ impl Builder {
         let mut band = jam::band_for(&take, idea.genre.as_deref(), 4)?;
         let bass_style = if idea.lane == "bass" { None } else { band.bass.first().map(|b| b.name.clone()) };
         let mut new = jam::section(section, &take, &idea.lane, band.grooves.first(), bass_style.as_deref(), idea.genre.as_deref())?;
+        if idea.lane == "guitar" && take.single_line {
+            // As when it was first kept: a single-note line gives the band its root notes.
+            new.chords = roots_only(&new.chords);
+        }
         let mut song = song::store::load(&dir)?.context("the song is gone")?;
         let sec = song.sections.iter_mut().find(|s| s.id == section).context("that idea is no longer in the song")?;
         // What the person set by hand stays: only the reading of the playing changes.
         let mut stays = Vec::new();
-        if sec.chords.trim() != idea.take.chords.trim() && !sec.chords.trim().is_empty() {
+        let read_chords = |c: &str| c.trim() == idea.take.chords.trim() || c.trim() == roots_only(&idea.take.chords).trim();
+        if !read_chords(&sec.chords) && !sec.chords.trim().is_empty() {
             new.chords = refit_chords(&sec.chords, sec.bars.max(1), new.bars.max(1), sec.meter[0].max(1) as u32);
             stays.push("chords");
         }
@@ -1340,7 +1351,8 @@ impl Builder {
         let before = song.rev;
         let saved = song::store::save(&dir, song, &format!("the human kept idea {section} again"))?;
         song::draft::after_change(&dir, before, saved.rev, "human")?;
-        let mut says = take.says();
+        // Short, and the card shows the chords as they now are.
+        let mut says = format!("Idea {}: read again at {:.0} bpm, {} in {}.", section.to_uppercase(), take.bpm, if take.bars == 1 { "1 bar".to_string() } else { format!("{} bars", take.bars) }, take.key);
         if !stays.is_empty() {
             says.push_str(&format!(" Your {} stayed as you set {}.", list_words(&stays), if stays.len() == 1 && stays[0] != "chords" { "it" } else { "them" }));
         }
