@@ -1,0 +1,35 @@
+[package]
+name = "sj"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sj"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sj"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pedal.workspace = true
+render.workspace = true
+kit.workspace = true
+band.workspace = true
+inst.workspace = true
+song.workspace = true
+hound.workspace = true
+jam = { path = "../jam" }
+bass = { path = "../bass" }
+capture = { path = "../capture" }
+tone = { path = "../tone" }
+analyze = { path = "../analyze", default-features = false }
+
+[dev-dependencies]
+hound.workspace = true
+analyze = { path = "../analyze", default-features = false }

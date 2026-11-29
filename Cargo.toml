@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/jam","crates/pedal", "crates/kit", "crates/render", "crates/sj", "crates/analyze", "crates/capture", "crates/band", "app", "crates/inst", "crates/song", "crates/bass", "crates/tone"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasmtime = { version = ">=38, <52", default-features = false, features = ["runtime", "cranelift", "std"] }
+claxon = "0.4"
+midly = "0.5"
+hound = "3.5"
+rustfft = "6.4"
+ebur128 = "0.1"
+png = "0.18"
+font8x8 = "0.3"
+fs4 = "1.1"
+rtrb = "0.4"
+cpal = "0.18"
+eframe = "0.37"
+
+pedal = { path = "crates/pedal" }
+kit = { path = "crates/kit" }
+render = { path = "crates/render" }
+sj = { path = "crates/sj" }
+band = { path = "crates/band" }
+inst = { path = "crates/inst" }
+song = { path = "crates/song" }
+
+# Audio code is unusable unoptimised, so even debug builds optimise.
+# Debug information is kept small on purpose: with full information the build folder grew past 20 GB
+# in one night and filled the disk.
+[profile.dev]
+# Incremental build data grew to several GB overnight and filled the disk once.
+incremental = false
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+debug = false

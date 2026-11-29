@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Builds SuperJam and installs it as a Mac app, the same way SuperBrick installs.
+
+    python3 tools/install.py            optimised build, /Applications/SuperJam.app,
+                                        `superjam` and `sj` commands in ~/.local/bin
+    python3 tools/install.py --plugin   also build the opencode plugin and add it to
+                                        ~/.config/opencode/opencode.jsonc (a backup is kept)
+    python3 tools/install.py --dev      a quicker debug build instead of an optimised one
+    python3 tools/install.py --no-build use what is already in target/
+    python3 tools/install.py --dir dist put SuperJam.app somewhere else (Finder is not told)
+
+The app holds the window (`superjam`), the agent's command line (`sj`) and the
+Faust compiler (Contents/Resources/faust), so it runs without this repository.
+The drum kit, grooves and bass samples live in ~/Library/Application Support/superjam;
+`sj check` says what is missing. A project is a folder named `<name>.sj`; the app
+declares that as a package, so Finder shows each project as one file.
+"""
+import argparse
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MARK = "# SuperJam launcher"
+LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+              "LaunchServices.framework/Support/lsregister")
+FAUST_FILES = ["compile.mjs", "package.json", "package-lock.json"]
+FAUST_DIRS = ["libs", "node_modules"]
+
+
+def version():
+    for line in (ROOT / "Cargo.toml").read_text().splitlines():
+        if line.strip().startswith("version") and "=" in line:
+            return line.split("=", 1)[1].strip().strip('"')
+    return "0.1.0"
+
+
+def run(cmd, cwd=ROOT):
+    print("+", " ".join(str(c) for c in cmd))
+    subprocess.run(cmd, cwd=cwd, check=True)
+
+
+def node_path():
+    found = shutil.which("node")
+    for p in [found, "/opt/homebrew/bin/node", "/usr/local/bin/node"]:
+        if p and Path(p).exists():
+            return str(Path(p).resolve())
+    return None
+
+
+def faust_ready():
+    faust = ROOT / "tools" / "faust"
+    if not (faust / "node_modules" / "@grame" / "faustwasm").exists():
+        run(["npm", "ci" if (faust / "package-lock.json").exists() else "install"], cwd=faust)
+    if not (faust / "libs").exists() or not any((faust / "libs").glob("*.lib")):
+        run(["node", "compile.mjs", "libs", "libs"], cwd=faust)
+    return faust
+
+
+def info_plist(v, node):
+    info = {
+        "CFBundleName": "SuperJam",
+        "CFBundleDisplayName": "SuperJam",
+        "CFBundleIdentifier": "app.superjam.SuperJam",
+        "CFBundleExecutable": "superjam",
+        "CFBundleIconFile": "SuperJam",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": v,
+        "CFBundleVersion": v,
+        "LSMinimumSystemVersion": "12.0",
+        "LSApplicationCategoryType": "public.app-category.music",
+        "NSHighResolutionCapable": True,
+        "NSSupportsAutomaticGraphicsSwitching": True,
+        "NSMicrophoneUsageDescription": "SuperJam listens to your guitar or microphone so it can keep what you play.",
+        "CFBundleDocumentTypes": [
+            {
+                "CFBundleTypeName": "SuperJam Project",
+                "CFBundleTypeRole": "Editor",
+                "LSHandlerRank": "Owner",
+                "LSTypeIsPackage": True,
+                "LSItemContentTypes": ["app.superjam.project"],
+                "CFBundleTypeIconFile": "SuperJam",
+            }
+        ],
+        "UTExportedTypeDeclarations": [
+            {
+                "UTTypeIdentifier": "app.superjam.project",
+                "UTTypeDescription": "SuperJam Project",
+                "UTTypeConformsTo": ["com.apple.package", "public.composite-content"],
+                "UTTypeIconFile": "SuperJam",
+                "UTTypeTagSpecification": {"public.filename-extension": ["sj"]},
+            }
+        ],
+    }
+    if node:
+        # Finder starts apps with a bare PATH: tell the Faust compiler where Node is.
+        info["LSEnvironment"] = {"SJ_NODE": node}
+    return info
+
+
+def build_app(bins, folder, register):
+    """Assemble SuperJam.app in a temporary folder beside the target, then swap it into place."""
+    icns = ROOT / "app" / "assets" / "SuperJam.icns"
+    if not icns.exists():
+        run([sys.executable, str(ROOT / "tools" / "icon.py")])
+    faust = faust_ready()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "SuperJam.app"
+    staging = Path(tempfile.mkdtemp(prefix=".SuperJam-", dir=folder)) / "SuperJam.app"
+    contents = staging / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    (contents / "Resources" / "faust").mkdir(parents=True)
+    for name in ("superjam", "sj"):
+        shutil.copy2(bins / name, contents / "MacOS" / name)
+    shutil.copy2(icns, contents / "Resources" / "SuperJam.icns")
+    for name in FAUST_FILES:
+        if (faust / name).exists():
+            shutil.copy2(faust / name, contents / "Resources" / "faust" / name)
+    for name in FAUST_DIRS:
+        shutil.copytree(faust / name, contents / "Resources" / "faust" / name, symlinks=True)
+    with open(contents / "Info.plist", "wb") as f:
+        plistlib.dump(info_plist(version(), node_path()), f)
+    # An ad hoc signature: enough for the Mac to remember the microphone permission for this app.
+    run(["codesign", "--force", "--deep", "--sign", "-", str(staging)])
+    if target.exists():
+        os.replace(target, staging.parent / "old.app")
+    os.replace(staging, target)
+    shutil.rmtree(staging.parent, ignore_errors=True)
+    if register and os.path.exists(LSREGISTER):
+        subprocess.run([LSREGISTER, "-f", str(target)], check=False)
+    return target
+
+
+def write_launchers(app, prefix, force):
+    bin_dir = prefix / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    made = []
+    for name in ("superjam", "sj"):
+        path = bin_dir / name
+        if os.path.lexists(path):
+            ours = path.is_file() and not path.is_symlink() and MARK in path.read_text(errors="ignore")
+            if not ours and not force:
+                print(f"left {path} alone: it was not made by this installer (use --force to replace it)")
+                continue
+            os.unlink(path)
+        path.write_text(f'#!/bin/sh\n{MARK}: runs the program inside the app (name and icon in the Dock).\n'
+                        f'exec "{app}/Contents/MacOS/{name}" "$@"\n')
+        path.chmod(0o755)
+        made.append(path)
+    return made
+
+
+def install_plugin():
+    plugin = ROOT / "opencode-superjam"
+    if not (plugin / "node_modules").exists():
+        run(["npm", "install"], cwd=plugin)
+    run(["npm", "run", "build"], cwd=plugin)
+    config = Path.home() / ".config" / "opencode" / "opencode.jsonc"
+    if not config.exists():
+        config = Path.home() / ".config" / "opencode" / "opencode.json"
+    if not config.exists():
+        print(f"no opencode config found; add {plugin} to the \"plugins\" list yourself (see opencode-superjam/docs/SETUP.md)")
+        return
+    text = config.read_text()
+    entry = str(plugin)
+    if f'"{entry}"' in text:
+        print(f"opencode already loads {entry}")
+        return
+    lines = text.splitlines(keepends=True)
+    at = next((i for i, l in enumerate(lines) if '"plugins"' in l and "[" in l), None)
+    if at is None or lines[at].rstrip().endswith("]"):
+        print(f"could not find a multi-line \"plugins\" list in {config}; add {entry} to it yourself")
+        return
+    # After SuperBrick's entry when there is one, else first in the list.
+    after = next((i for i in range(at + 1, len(lines)) if "opencode-superbrick" in lines[i]), at)
+    if after == at:
+        nxt = lines[at + 1]
+        indent = nxt[: len(nxt) - len(nxt.lstrip())]
+    else:
+        indent = lines[after][: len(lines[after]) - len(lines[after].lstrip())]
+    backup = config.with_name(config.name + f".bak-superjam-{time.strftime('%Y%m%d-%H%M%S')}")
+    shutil.copy2(config, backup)
+    lines.insert(after + 1, f'{indent}"{entry}",\n')
+    config.write_text("".join(lines))
+    print(f"added {entry} to {config} (backup: {backup.name}); restart opencode to load it")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dev", action="store_true", help="debug build (quicker to make, slower to run)")
+    ap.add_argument("--no-build", action="store_true", help="use what is already built")
+    ap.add_argument("--dir", type=Path, default=Path("/Applications"), help="where SuperJam.app goes")
+    ap.add_argument("--prefix", type=Path, default=Path.home() / ".local", help="launchers go in PREFIX/bin")
+    ap.add_argument("--no-launchers", action="store_true")
+    ap.add_argument("--force", action="store_true", help="replace superjam/sj commands this installer did not make")
+    ap.add_argument("--plugin", action="store_true", help="also install the opencode plugin")
+    a = ap.parse_args()
+    if sys.platform != "darwin":
+        sys.exit("the installer makes a macOS app")
+
+    profile = "debug" if a.dev else "release"
+    if not a.no_build:
+        run(["cargo", "build", "-p", "app", "-p", "sj"] + ([] if a.dev else ["--release"]))
+    bins = ROOT / "target" / profile
+    for name in ("superjam", "sj"):
+        if not (bins / name).exists():
+            sys.exit(f"{bins / name} is missing: run without --no-build")
+
+    folder = a.dir.expanduser().resolve()
+    system = folder == Path("/Applications")
+    app = build_app(bins, folder, register=system)
+    print(f"installed {app}  (version {version()}, {profile} build)")
+    if not a.no_launchers:
+        for path in write_launchers(app, a.prefix.expanduser().resolve(), a.force):
+            print(f"installed {path}")
+    if a.plugin:
+        install_plugin()
+    checker = app / "Contents" / "MacOS" / "sj"
+    subprocess.run([str(checker), "check"], check=False)
+    print("open SuperJam from Applications, Spotlight or Launchpad, or run: superjam")
+
+
+if __name__ == "__main__":
+    main()

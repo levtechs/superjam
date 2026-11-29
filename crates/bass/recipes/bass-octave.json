@@ -1,0 +1,13 @@
+{
+  "id": "bass-octave",
+  "name": "Bass from guitar",
+  "description": "Plays your single notes one octave down as a bass string: round low end, bright pluck that mellows as the note rings. Play one note at a time.",
+  "target": "guitar",
+  "slider": { "bipolar": false, "pos_label": "bass", "default": 1.0 },
+  "params": [ { "param": "mix", "points": [[0, 0], [1, 1]] } ],
+  "options": [
+    { "id": "tone", "label": "Tone", "param": "tone", "min": 0, "max": 1, "default": 0.5, "unit": "" },
+    { "id": "pluck", "label": "Pluck", "param": "pluck", "min": 0, "max": 1, "default": 0.5, "unit": "" }
+  ],
+  "intent": { "metric": "bass_db", "direction": "up" }
+}

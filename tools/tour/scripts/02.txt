@@ -1,0 +1,6 @@
+click funk 3
+wait 1
+click Root and fifth
+wait 1
+shot 03-card
+click-at 125 97

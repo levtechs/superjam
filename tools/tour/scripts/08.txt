@@ -1,0 +1,15 @@
+click-at 138 720
+wait 1
+agent set_section {"section":"intro","copy_from":"b","bars":4}
+agent set_drums {"section":"intro","edits":"half time","intensity":0.4}
+agent set_section {"section":"verse","copy_from":"a"}
+agent set_section {"section":"chorus","copy_from":"b"}
+agent set_drums {"section":"chorus","intensity":0.85,"crash":true}
+agent set_section {"section":"bridge","bars":4,"tempo":90,"chords":"C | D | Em | Em"}
+agent set_drums {"section":"bridge","words":"funk","edits":"simpler","intensity":0.5}
+agent set_bass {"section":"bridge","style":"halftime"}
+agent set_part {"section":"bridge","part":"keys","instrument":"keys","comp":"held"}
+agent set_section {"section":"outro","copy_from":"a"}
+agent set_song {"title":"First Evening","order":"intro verse chorus verse chorus bridge chorus outro","ending":"fade"}
+wait 2
+shot 12-song-draft

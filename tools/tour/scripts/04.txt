@@ -1,0 +1,11 @@
+click Play
+click Listen
+wait 1
+play riff 90 4
+wait 1
+click as a new idea
+wait 2
+shot 06-idea-b
+drop /Users/lev/code/lupe/projects/rocky-groove.media/track-1-take-1.wav
+wait 3
+shot 07-dropped

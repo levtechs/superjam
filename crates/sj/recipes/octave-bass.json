@@ -1,0 +1,1 @@
+{"id":"octave-bass","name":"Octave Bass","description":"Turns single guitar notes into a bass line one octave down.","target":"guitar","slider":{"bipolar":false,"pos_label":"bass","default":1.0},"params":[{"param":"mix","points":[[0,0],[1,1]]}],"intent":{"metric":"band_low_db","direction":"up"}}

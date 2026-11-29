@@ -1,0 +1,12 @@
+/target
+node_modules
+.DS_Store
+/session
+*.cwasm
+/dist
+/listen-first
+
+# Kept on disk, not in git: the films, and the simulated reviewers' pictures and projects.
+/docs/video/*.mp4
+/docs/tour/*.mp4
+/docs/reviews/*/

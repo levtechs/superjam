@@ -1,0 +1,87 @@
+//! Pitched instruments: a sampled electric bass and synthesised electric piano,
+//! organ, clean guitar and a singing lead. Every instrument takes notes in
+//! seconds and gives one dry stereo stem; each adds a small human spread of
+//! timing and loudness that is the same for the same seed.
+
+pub mod acoustic;
+pub mod bass;
+pub mod guitar;
+pub mod keys;
+pub mod lead;
+pub mod organ;
+pub mod voice;
+mod util;
+
+use anyhow::{Result, bail};
+use std::path::PathBuf;
+
+pub use util::Rng;
+
+/// One note: start and length in seconds, MIDI key (60 = middle C, real
+/// sounding pitch, so a bass low E is 28) and velocity 1..127.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Note {
+    pub start_s: f64,
+    pub dur_s: f64,
+    pub key: u8,
+    pub vel: u8,
+}
+
+pub trait Instrument: Send + Sync {
+    fn name(&self) -> &str;
+    /// Lowest and highest key it plays (real pitch).
+    fn range(&self) -> (u8, u8);
+    /// Renders the notes into a stem `total_s` seconds long at `rate`.
+    fn render(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64) -> kit::Stem;
+}
+
+const LIST: [(&str, &str); 9] = [
+    ("bass", "sampled electric bass (Karoryfer Growlybass, a Squier Jazz Bass played with fingers, release noises included); falls back to a synth bass if the samples are missing"),
+    ("synth-bass", "a plucked synth bass used when the sampled one is missing"),
+    ("keys", "electric piano (two-operator FM with a tine), dry"),
+    ("organ", "drawbar organ (8', 4', 2 2/3' and a little percussion and key click), dry, no rotary speaker"),
+    ("guitar", "clean electric guitar straight from the pickup (plucked strings); notes that start together are strummed, alternating down and up strokes"),
+    ("lead", "a singing monophonic lead for melodies: breathy saw-and-pulse voice with delayed vibrato and glide between overlapping notes"),
+    ("acoustic-guitar", "steel-string acoustic guitar (plucked strings through a wooden body, two microphones); strums like the guitar"),
+    ("nylon-guitar", "nylon-string classical guitar, rounder and softer than the steel one; for bossa and ballads"),
+    ("voice", "a soft voice-like lead for melodies: formants that open from 'oo' toward 'ah', breathy onsets, vibrato; range C3 to C6"),
+];
+
+/// The instruments: (name, one-line description).
+pub fn list() -> Vec<(String, String)> {
+    LIST.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+/// Where the sampled instruments live.
+pub fn instruments_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("SJ_DATA") {
+        return PathBuf::from(d).join("instruments");
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("Library/Application Support/superjam/instruments")
+}
+
+/// An instrument by name. "bass" is the sampled bass, or the synth bass when
+/// the samples cannot be read (its `name()` then says "synth-bass").
+pub fn load(name: &str) -> Result<Box<dyn Instrument>> {
+    Ok(match name.trim().to_lowercase().as_str() {
+        "bass" | "electric-bass" | "growlybass" => match bass::Sampled::open(&instruments_dir().join("growlybass")) {
+            Ok(b) => Box::new(b),
+            Err(_) => Box::new(bass::Synth),
+        },
+        "synth-bass" => Box::new(bass::Synth),
+        "keys" | "epiano" | "electric-piano" | "rhodes" => Box::new(keys::Keys),
+        "organ" => Box::new(organ::Organ),
+        "guitar" | "clean-guitar" => Box::new(guitar::Guitar),
+        "lead" => Box::new(lead::Lead),
+        "acoustic-guitar" | "acoustic" | "steel-guitar" => Box::new(acoustic::Acoustic { nylon: false }),
+        "nylon-guitar" | "nylon" | "classical-guitar" => Box::new(acoustic::Acoustic { nylon: true }),
+        "voice" | "vocal" | "oo" => Box::new(voice::Voice),
+        other => bail!("no instrument called '{other}'. Instruments: {}", LIST.iter().map(|x| x.0).collect::<Vec<_>>().join(", ")),
+    })
+}
+
+/// Hz of a MIDI key.
+pub fn midi_hz(k: f64) -> f64 {
+    440.0 * 2f64.powf((k - 69.0) / 12.0)
+}

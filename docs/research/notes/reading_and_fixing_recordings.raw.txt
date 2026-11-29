@@ -1,0 +1,195 @@
+[oc started: ses_ddadc0393fffCTdzFTyfKkyHM9]
+# Research report: audio-to-notes, chords, beats, timing, capture and a listening critic
+
+**Method.** "Read" means I read the page, README, LICENSE or API JSON. "Snippet" means I saw only a search-result summary. Dates are from crates.io or the GitHub API.
+
+## 1. Audio to notes
+
+**Basic Pitch**
+
+- **Licence:** Apache-2.0. The `spotify/basic-pitch` repo was last pushed 2025-11-13, and the latest release is v0.4.0 (https://github.com/spotify/basic-pitch, read).
+- **Formats in the repo:** the saved-model folder holds a TF SavedModel, `nmp.mlpackage` (CoreML), `nmp.tflite` and `nmp.onnx`. The README confirms all four (GitHub contents API and README, read).
+- **Size:** the ONNX file is 230,444 bytes and the TFLite file is 204,448 bytes (API listing, read).
+- **Accuracy:** the paper (arXiv 2203.09893, ar5iv HTML, read) reports note-event metrics on Molina (vocals), GuitarSet, MAESTRO, Slakh and Phenicx. It claims the model beats the MI-AMT baseline on all sets except piano and synth accuracy. I could not extract the numeric guitar and voice F-scores from the page.
+- **Independent check:** in lars76's Pitch Detection Benchmark v2.1, Basic Pitch scores pitch F1@50c 0.557 and pYIN 0.506 (https://github.com/lars76/pitch-benchmark, README read). That benchmark is monophonic pitch, not note-event accuracy.
+
+**Running Basic Pitch from Rust**
+
+| Option | Licence | Evidence |
+|---|---|---|
+| `basic-pitch-rs` (AThevon, unofficial port, pushed 2026-11-23) | Apache-2.0 | Read README. It has tract and `ort` backends, is parity-tested against basic-pitch 0.4.0, and was also tested on vocadito vocals. |
+| `ort` 2.0.0-rc.15 (2026-10-19) | MIT OR Apache-2.0 | crates.io API, read |
+| `tract-onnx` 0.23.x | MIT OR Apache-2.0 | crates.io API, read |
+
+- **Speed (README, Apple M2 Pro):** one 2 s window takes 31 ms on one core with tract and 9.8 ms with `ort`. A 60 s file takes 0.19 s with tract on 10 threads and 0.37 s with `ort`.
+- **Caveat:** the port is a third-party project, and the author reports its own parity and performance numbers.
+
+**Monophonic pitch trackers**
+
+| Tracker | Licence | Notes |
+|---|---|---|
+| SwiftF0 (`lars76/swift-f0`) | MIT (badge; I did not open the LICENSE) | README (read): 14,386 parameters, ONNX, 46.9–2093.75 Hz, 180× real time on one core. It claims the top F1 of 19 trackers, tied with RMVPE. That is the author's own benchmark. The ONNX file size is unverified. |
+| pYIN (`pyin` crate 1.2.0, Sytronik) | MIT | crates.io API and README, read. Port of librosa's pYIN, built on ndarray, last updated 2024-07-21. |
+| CREPE (`marl/crepe`) | MIT | README, read. It has tiny/small/medium/large/full capacities. Official weights are TF/Keras. Rust or ONNX ports are unverified. |
+| RMVPE (`yxlllc/RMVPE`) | No licence file found | README (read) documents an ONNX export that needs PyTorch nightly. ONNX forks list NOASSERTION. |
+| FCPE (CNChTu) | MIT | Licence read; the rest is unverified. |
+| `pitch-core`, `swipe-rs` | Not checked | Pure-DSP SWIPE'/pYIN crates, seen in listings only. |
+
+**Guitar-specific transcription**
+
+- **High-resolution guitar transcription** (arXiv 2402.15258, ICASSP 2024; abstract read): it claims state of the art zero-shot on GuitarSet.
+  - The repo `xavriley/HighResolutionGuitarTranscription` has no licence in the API (null).
+  - Its README looks like a copied project-page template with a CC BY-SA website licence.
+  - I did not confirm that weights are published or what licence they carry.
+- **MT3:** `magenta/mt3` code is Apache-2.0 (LICENSE read). The weights' licence is unstated.
+- **`cwitkowitz/guitar-transcription-continuous`:** MIT (read).
+- **FretNet and TabCNN:** I found no confirmed licence or weights.
+- **GuitarSet:** CC BY 4.0 (secondary source).
+
+## 2. Chords and key
+
+| Tool | Licence | Result |
+|---|---|---|
+| Chordino / NNLS-Chroma (`c4dm`) | GPL-2.0 (LICENSE read) | The MIREX 2010 submission scored an overlap ratio of 0.7963 (snippet). A C++ Vamp plugin, so it needs GPL compliance or a rewrite. |
+| crema (`bmcfee`) | BSD-2-Clause | README read. Python/Keras, last push 2024-05-05. |
+| autochord | Apache-2.0 | README read. It runs the NNLS-Chroma Vamp plugin (GPL) and then a TF Bi-LSTM-CRF. It recognises 25 classes (major, minor, N) at 67.33% test accuracy. Python plus TF. |
+| ChordMini (`ptnghia-j/ChordMiniApp`) | App is MIT | Snippet only. It bundles Chord-CNN-LSTM and BTC checkpoints through a Python backend. Checkpoint licences are unverified. |
+| BTC-ISMIR19 | Not found | Repo path unverified. |
+
+- **Training-free chroma templates:** I found no guitar-specific benchmark. A MIREX 2009 template entry scored 57% weighted overlap on a mixed-genre set (snippet).
+- **Rust:** I found nothing mature. A practical route is your own chroma and template or HMM code. Another is exporting a model such as BTC to ONNX and running it with `ort`, which I did not verify.
+
+## 3. Beat, downbeat and tempo
+
+**Beat This!** (`CPJKU/beat_this`)
+- **Version:** v1.1.0, released 2026-04-14 (README and release page, read).
+- **Licence:** MIT for code and weights. The README warns that some training files are copyrighted or under limited CC licences.
+- **Size and training data:** about 20 M parameters, with 30 s mono input at 22.05 kHz and 50 fps (paper, arXiv 2407.21658, read). Checkpoints are about 78 MB (`final0`–`final2`) and about 8.1 MB (`small0`–`small2`). The training data includes solo-instrument sets (GuitarSet, Filosax, ASAP, Groove MIDI).
+- **ONNX:** no official ONNX file.
+  - `danigb/beat-this-rs` (crate `beat-this` 1.1.0, MIT, updated 2026-10-02) is pure Rust on rten. Its README (read) says the small ONNX model and the mel model are committed in the repo. The README also says the port was produced with Claude.
+  - `shiwano/beat-this-onnx` (MIT) and `kithara-beat` (alpha) appeared in listings only.
+
+**Other options**
+
+| Tool | Licence | Notes |
+|---|---|---|
+| madmom | Code BSD-style; **models and data CC BY-NC-SA 4.0** | LICENSE read. Non-commercial, so it is unsuitable if you may ever sell the app. |
+| BeatNet | LICENSE file is CC-BY-4.0 | Python library. I did not verify the weights' licence. |
+| aubio | GPL-3.0 | `aubio-rs` was last updated in 2021. |
+| `beat-track-rs` | Not checked | Ellis 2007 dynamic-programming tracker, seen in a listing only. |
+
+**Beat tracking without drums**
+- I found no solo-guitar or voice benchmark.
+- arXiv 2611.14971 (abstract read) says a generative tracker has the smallest F-measure drop when drums are removed from the input. The page gave me no figure for the discriminative trackers.
+- arXiv 2605.12287 (snippet) reports Beat This! at F=0.627 on SMC, a hard set.
+- Beat This! includes solo-instrument training data, so it is the best-supported candidate. Expect it to need validating on your own loose-timing recordings.
+
+## 4. Fixing timing
+
+**How DAWs do it** (mostly search summaries, not full pages)
+- **Ableton:** the manual (https://www.ableton.com/en/manual/audio-clips-tempo-and-warping/, read) says transients are auto-detected and Warp Markers pin them to the timeline. The default mode is Beats.
+- **Logic Flex Time:** six algorithms: Slicing, Rhythmic, Monophonic, Polyphonic, Speed, Tempophone (Apple support, snippet).
+- **Pro Tools Elastic Audio:** Polyphonic, Rhythmic, Monophonic, X-Form, Varispeed, plus élastique Pro (snippet).
+- **Reaper:** stretch markers, with élastique, Rubber Band or SoundTouch as the algorithm (https://reaper.blog/2017/10/extreme-time-stretching/, snippet).
+- **Underlying pattern:** detect transients, then either slice and crossfade or time-stretch between markers. Slicing suits percussive sources. Stretching suits sustained or monophonic ones.
+
+**Stretch limits**
+- **signalsmith-stretch README (read):** best between 0.75× and 1.5×.
+- **Blog rule of thumb (snippet):** about 0.9–1.1× for speech and up to about 2× for music. It is not a measured study.
+- **Röbel's transient-preserving stretch paper (http://www.mp3-tech.org/programmer/docs/roebel_transients.pdf, snippet):** targets ratios above 2×.
+- Fixing loose timing mostly means small shifts, which stay inside the safe range.
+
+| Library | Licence | Rust | Notes |
+|---|---|---|---|
+| signalsmith-stretch | MIT, last push 2026-10-22 | `signalsmith-stretch` 0.1.3 (colinmarc, MIT, 2025-09-18) | crates.io and GitHub, read |
+| Rubber Band | GPL-2.0, commercial licence otherwise | `rubberband` 0.1.5 (GPL-2.0-or-later) | Licence read |
+| SoundTouch | LGPL-2.1 | Not checked | https://www.surina.net/soundtouch/license.html, read |
+| Bungee | MPL-2.0 | Not checked | Phase-vocoder based |
+| `wsola` crate | MIT | Native Rust | Simple algorithm, lower quality |
+
+I found no published listening comparison between them.
+
+## 5. Always-on / retroactive capture
+
+- **Ableton Capture MIDI** (https://help.ableton.com/hc/en-us/articles/360000776450-Capture-MIDI, read):
+  - It always listens on armed or monitored tracks.
+  - If the transport is stopped and there are no clips, it sets the tempo from the average tempo of the captured MIDI and starts playback.
+  - Otherwise the tempo is unchanged.
+  - When the buffer hits 16,384 events, the oldest 1,024 are dropped.
+- **Logic Flashback Capture** (Sound on Sound, snippet):
+  - Audio capture needs playback running and a record-enabled track.
+  - The buffer holds up to about 3 minutes.
+  - MIDI capture works while stopped.
+  - Logic discards MIDI events from before a 20-second pause (snippet).
+- **Loopy Pro** (https://loopypro.com/manual/, snippet): the retrospective buffer is sized to the clock-master cycle, with Quantized and Immediate modes.
+- **Enso** (snippet): loop length comes from the first recording or a preset length.
+- **Mobius** (snippet): Auto Record uses a preset number of bars.
+- **Takeaway:** these precedents derive tempo from MIDI, or take the loop length from the user or a preset. I found none that estimates tempo from free-played audio with no click. That part is yours to design (Beat This! or onset statistics).
+- **Take comping** (Logic take folders, Reaper lanes) was not researched beyond what the listings above showed.
+
+## 6. Listening critic
+
+**(a) Gemini audio API** (https://ai.google.dev/gemini-api/docs/audio.md.txt and the pricing page, read)
+- **Formats:** WAV, MP3, AIFF, AAC, OGG, FLAC, MPEG, M4A, L16, Opus, ALAW, MULAW, WebM.
+- **Limits:** the maximum is 9.5 h per prompt, and inline requests are capped at 20 MB (larger files go through the Files API).
+- **Downsampling:** to 16 Kbps, with multichannel audio merged to mono.
+- **Cost:** 32 tokens per second, so 1 minute is 1,920 tokens. Clip offsets bill only the clipped part.
+- **Prices per 1M input tokens:**
+  - Gemini 4 Hydrogen $1.50, Neon $3.00.
+  - Gemini 4 Carbon and Argon $2.00 until 2026-11-30, then $4.00.
+  - Gemini 3.8 and 3.6 Flash $0.75 until 2026-12-31, then $1.50.
+  - Gemini 3.5 Flash-Lite $0.30.
+  - Gemini 3.5 Transcribe $0.003 per minute.
+- **Worked example:** a 60 s clip is about 1,920 tokens, roughly $0.0006 on Flash-Lite and $0.003 on Hydrogen.
+- **Caveats:**
+  - The pages did not show a separate audio price for most models.
+  - The 16 Kbps downsampling means fine timbre and mix detail is lost.
+
+**(b) Can audio LLMs judge mix or timbre?** (All from a search summary, not read as pages.)
+- **MusicListenBench** (arXiv 2611.29375): audio LLMs struggle with fine differences.
+  - Timbre is the only task where most models beat chance.
+  - GPT-Audio-mini answers "same" to most timbre pairs.
+  - The summary says Gemini "3.8 Flash" has among the lowest error rates on EQ pairs (29.9%). The summary itself flags that model label as odd.
+- **MixJudge** (arXiv 2610.30783): reports that audio-LLM scores do not reliably solve individual critic tasks.
+- I found no study that directly tests Gemini or GPT-4o on mix quality.
+- **Conclusion:** treat an audio LLM as a coarse critic at best.
+
+**(c) Audiobox Aesthetics** (https://github.com/facebookresearch/audiobox-aesthetics, README read)
+- **Licence:** code and weights are CC-BY-4.0, including the HF model card.
+- **Last push:** 2025-06-05.
+- **Architecture:** a WavLM-style encoder with 12 transformer layers and 768 hidden dimensions (arXiv 2502.05139, read). I found no total parameter count.
+- **Running it:** Python/PyTorch only (`checkpoint.pt`). I found no ONNX export or Rust port, so you would have to export it yourself.
+- **Evidence on music (arXiv 2502.05139, read):** on PAM-music, its production-quality score (PQ) correlates with overall quality (OVL) at PCC 0.464, and with the annotators' production-quality score at 0.587.
+- **Text-to-music studies (arXiv 2504.21815 and 2603.22677; snippets):** correlation with human preference is low (r≈0.2–0.26).
+- **Cyanite review** (https://cyanite.ai/blog/meta-audiobox-aesthetics-review/, snippet): says the PQ labels are mismatched at track level.
+- **MuQ-Eval** (arXiv 2603.22677, abstract read): an open-source head on frozen MuQ-310M features, with utterance-level SRCC 0.838 against expert ratings on AI-generated music. Its licence and Rust route are unverified.
+- **Conclusion:** the evidence on mixes is weak. All of these models were tuned on generated or general audio, not on hobbyist guitar mixes.
+
+## Practical shortlist, all permissively licensed
+
+- **Notes:** Basic Pitch ONNX through `basic-pitch-rs`. It handles polyphonic guitar and voice.
+- **Monophonic pitch:** SwiftF0 ONNX, or the `pyin` crate.
+- **Beats:** Beat This! ONNX through `beat-this-rs`.
+- **Time-stretch:** `signalsmith-stretch` (MIT).
+- **Avoid in a shippable product:** madmom's models (NC), Chordino, aubio and Rubber Band (GPL).
+
+## Could not verify
+
+- Numeric Basic Pitch F-scores on GuitarSet and Molina.
+- The licence and availability of weights for the 2024 high-resolution guitar model, FretNet, TabCNN and the MT3 checkpoints.
+- Licences for RMVPE, BTC-ISMIR19 and ChordMini's checkpoints. I found no licence file at the paths I tried.
+- The SwiftF0 ONNX file size, and whether its training data restricts commercial use.
+- BeatNet's weights licence, and whether madmom's NC terms cover weights I might bundle.
+- Any Rust crate for chords.
+- Any benchmark of beat tracking on solo guitar or voice.
+- A measured stretch-artefact threshold, and any quality comparison between the stretch libraries.
+- Beat Detective internals and exact Logic or Pro Tools algorithm behaviour. The Apple pages returned only a nav shell, so those items rest on snippets.
+- Take-comping UI details, and how Enso or Mobius work out loop length beyond what the snippets said.
+- The MusicListenBench and MixJudge numbers, which came from a search summary.
+- Audio-specific Gemini pricing, and the Gemini 4 model names (read on the models page, not cross-checked).
+- Any Audiobox Aesthetics ONNX export or Rust port, and its parameter count.
+- A GitHub API rate limit cut some licence checks short, so I used raw LICENSE files where I could.
+
+[oc session: ses_ddadc0393fffCTdzFTyfKkyHM9 | tokens in=2 out=6454]
+
+[exited with code 0]

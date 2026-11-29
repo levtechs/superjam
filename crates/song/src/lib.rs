@@ -1,0 +1,25 @@
+//! Songs: sections with chords and parts, an order, and a render that plays
+//! the band straight through it, tails ringing across the borders.
+//!
+//! - `model`: the song as JSON (ticks, 960 per quarter note).
+//! - `theory`: chord names, guitar shapes and keyboard voicings.
+//! - `perform`: what each player does, in seconds (drums from real drummers'
+//!   recordings, bass from the band styles, comping over the chords).
+//! - `render`: stems per source and the session's mixer.
+//! - `picture`: the song spectrogram with section borders and part lanes.
+//! - `store`: versions kept in the session folder, undo.
+
+pub mod balance;
+pub mod draft;
+pub mod model;
+pub mod perform;
+pub mod picture;
+pub mod playtab;
+pub mod render;
+pub mod store;
+pub mod takes;
+pub mod theory;
+
+pub use model::{BassPart, DrumPart, NotePart, Section, Song, TPQ, Take, WNote};
+pub use perform::{Performance, Placed, perform};
+pub use render::{SongRender, render_song, section_loops};

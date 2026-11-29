@@ -1,0 +1,1442 @@
+//! The background thread. It owns the session, watches it for changes made
+//! by agents, builds new mixers (compiling takes time, so not in the window
+//! thread) and carries out the human's actions through the same tools the
+//! agents use, so agents are told what the human did.
+
+use pedal::manifest::{OptionSpec, SliderSpec};
+use render::mix::{Mix, levels};
+use render::sources::{SOURCES, TARGETS};
+use anyhow::Context as _;
+use render::sources::Loops;
+use serde_json::{Value, json};
+use sj::ctx::Ctx;
+use sj::session::{Session, Slot, State};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, SystemTime};
+
+pub enum Job {
+    /// Run a tool as the human.
+    Call { name: String, args: Value },
+    /// Look at the session again now.
+    Refresh,
+    Quit,
+    /// Keep a stretch of what was played.
+    Keep(Box<KeepJob>),
+    /// Keep an idea again from what was played: at another tempo, or all of
+    /// it and not only the cleanest pass.
+    Rekeep { section: String, bpm: Option<f64>, best_pass: bool },
+    /// Play the whole song (true) or the loop (false).
+    WholeSong(bool),
+    /// Take back the last thing the person did that can be taken back: a
+    /// removed, discarded or moved block, or a change to the song. After a
+    /// song change, `then_loop` is the section to loop again.
+    Undo { then_loop: Option<String> },
+    /// Put back a built-in part the person had put their own take in place of.
+    PutPart { section: String, lane: String },
+}
+
+/// Where the built-in parts a person replaced with their own take are
+/// remembered, so they can be brought back after the window was closed.
+pub fn replaced_path(dir: &std::path::Path) -> PathBuf {
+    dir.join("replaced-parts.json")
+}
+
+/// The remembered parts, keyed "section/part".
+pub fn replaced_parts(dir: &std::path::Path) -> std::collections::BTreeMap<String, Value> {
+    std::fs::read_to_string(replaced_path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Remembers a built-in part of a section just before it is taken out.
+pub fn remember_part(dir: &std::path::Path, section: &str, lane: &str) -> anyhow::Result<()> {
+    let song = song::store::load(dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
+    let sec = song.section(section).ok_or_else(|| anyhow::anyhow!("that part of the song is gone"))?;
+    let part = if lane == "bass" { serde_json::to_value(&sec.bass)? } else { serde_json::to_value(sec.parts.get(lane))? };
+    if part.is_null() {
+        return Ok(());
+    }
+    let mut all = replaced_parts(dir);
+    all.insert(format!("{section}/{lane}"), part);
+    std::fs::write(replaced_path(dir), serde_json::to_string_pretty(&all)?)?;
+    Ok(())
+}
+
+/// A stretch of the tape to keep.
+pub struct KeepJob {
+    pub audio: Vec<f32>,
+    /// The rough stretch, seconds into `audio`.
+    pub rough: (f64, f64),
+    /// Where `audio` starts on the tape.
+    pub tape_from: u64,
+    /// guitar, lead, or bass (a bass made from the guitar).
+    pub lane: String,
+    pub genre: Option<String>,
+    pub tighten: bool,
+    /// The tempo of the beat that was sounding, and a bar line of it
+    /// (seconds into `audio`).
+    pub known_bpm: Option<f64>,
+    pub bar_line: Option<f64>,
+    /// The idea that was playing: the take goes on top of it.
+    pub onto: Option<String>,
+    /// Where the loop was (frames into it) when `audio` began, and how long
+    /// the loop is, when it was sounding.
+    pub loop_at: Option<(f64, f64)>,
+    /// Set when the sound came from a file, not from the tape: the file's name.
+    pub from_file: Option<String>,
+}
+
+/// "a", "a and b", "a, b and c".
+fn list_words(w: &[&str]) -> String {
+    match w.len() {
+        0 => String::new(),
+        1 => w[0].to_string(),
+        n => format!("{} and {}", w[..n - 1].join(", "), w[n - 1]),
+    }
+}
+
+/// Chords written for `old_bars` bars, laid over `new_bars` bars covering the
+/// same stretch of time (the tempo was read again, so the bar lines moved).
+/// Every chord cut down to its root with a fifth ("Cm7" becomes "C5"), bar lines and repeats kept.
+pub fn roots_only(chords: &str) -> String {
+    chords
+        .split_whitespace()
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(l) if ('A'..='G').contains(&l) => {
+                    let acc = match c.next() {
+                        Some(a) if a == '#' || a == 'b' => a.to_string(),
+                        _ => String::new(),
+                    };
+                    format!("{l}{acc}5")
+                }
+                _ => w.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn refit_chords(chords: &str, old_bars: u32, new_bars: u32, beats: u32) -> String {
+    let beats = beats.max(1) as usize;
+    let mut bars: Vec<Vec<String>> = Vec::new();
+    for bar in chords.split('|') {
+        let toks: Vec<String> = bar.split_whitespace().map(|t| t.to_string()).collect();
+        if toks.is_empty() {
+            continue;
+        }
+        if toks.len() == 1 && toks[0] == "%" {
+            let prev = bars.last().cloned().unwrap_or_else(|| vec!["%".to_string()]);
+            bars.push(prev);
+        } else {
+            bars.push(toks);
+        }
+    }
+    if bars.is_empty() {
+        return chords.to_string();
+    }
+    // One chord per beat of the old bars (they repeat when fewer were written).
+    let mut per_beat: Vec<String> = Vec::new();
+    for b in 0..old_bars as usize {
+        let toks = &bars[b % bars.len()];
+        for k in 0..beats {
+            per_beat.push(toks[(k * toks.len() / beats).min(toks.len() - 1)].clone());
+        }
+    }
+    let total_new = new_bars as usize * beats;
+    let mut out = Vec::new();
+    for b in 0..new_bars as usize {
+        let at = |k: usize| {
+            let j = b * beats + k;
+            let i = ((j as f64 + 0.5) / total_new as f64 * per_beat.len() as f64) as usize;
+            per_beat[i.min(per_beat.len() - 1)].clone()
+        };
+        let row: Vec<String> = (0..beats).map(at).collect();
+        let half = beats / 2;
+        if row.iter().all(|c| *c == row[0]) {
+            out.push(row[0].clone());
+        } else if half > 0 && beats % 2 == 0 && row[..half].iter().all(|c| *c == row[0]) && row[half..].iter().all(|c| *c == row[half]) {
+            out.push(format!("{} {}", row[0], row[half]));
+        } else {
+            out.push(row.join(" "));
+        }
+    }
+    out.join(" | ")
+}
+
+/// Assumed delay between the loop sounding and the playing reaching the tape.
+pub const ROUND_TRIP_S: f64 = 0.025;
+
+pub enum Event {
+    /// The set of blocks or the loop changed: here is the new mixer.
+    Built { view: View, mix: Box<Mix> },
+    /// Only sliders, options or levels changed.
+    Updated { view: View },
+    /// A human action finished.
+    Called { name: String, text: String, is_error: bool },
+    Activity(Vec<LogLine>),
+    Problem(String),
+    /// A stretch of the tape became (part of) an idea.
+    Kept { section: String, from: u64, to: u64 },
+    /// An agent pressed Play or Stop, or moved the playhead.
+    Transport(sj::transport::Request),
+    /// What Undo would now take back after a keep (None: nothing).
+    CanUndo(Option<String>),
+}
+
+/// What is needed to take back a phrase that was just kept.
+struct KeepUndo {
+    /// The song's version before and after the keep (0 before: there was no song).
+    before: u64,
+    after: u64,
+    /// The ideas as they were.
+    ideas: Vec<jam::Idea>,
+    /// The idea the keep made, if it made one, and what was looping before it.
+    new_idea: Option<String>,
+    loop_before: Option<String>,
+}
+
+/// A kept idea as the window shows it.
+#[derive(Clone)]
+pub struct IdeaView {
+    pub idea: jam::Idea,
+    pub bars: u32,
+    pub tempo: f64,
+    pub chords: String,
+    /// The drummer's groove and the bass style in use now.
+    pub groove: Option<String>,
+    pub bass: Option<String>,
+    /// A drum part or a bass line that is not one of the ready-made choices
+    /// (edited by hand in the Drums tab, or written by an agent).
+    pub own_drums: bool,
+    pub own_bass: bool,
+    /// Recorded takes in it: (lane, take id, bars long).
+    pub takes: Vec<(String, String, f64)>,
+}
+
+#[derive(Clone, Default)]
+pub struct SecView {
+    pub id: String,
+    pub start_s: f64,
+    pub dur_s: f64,
+    pub bars: u32,
+    pub tempo: f64,
+    pub chords: String,
+}
+
+/// The song laid out in time, for drawing.
+#[derive(Clone, Default)]
+pub struct SongView {
+    pub rev: u64,
+    pub title: String,
+    pub key: String,
+    pub total_s: f64,
+    /// In play order.
+    pub sections: Vec<SecView>,
+    /// Per lane, events as [start s, length s, key, velocity].
+    pub lanes: Vec<(String, Vec<[f32; 4]>)>,
+    /// Recorded takes: lane, start s, length s, name.
+    pub takes: Vec<(String, f32, f32, String)>,
+    /// For each of `takes`, in the same order: the section it is in and its id.
+    pub take_ids: Vec<(String, String)>,
+    /// For each of `takes`: whether it repeats as a loop.
+    pub take_loops: Vec<bool>,
+    /// The play order, by section id (a section can come more than once).
+    pub order: Vec<String>,
+    /// Every section there is, in the order they were made.
+    pub all: Vec<String>,
+    /// Why the notes could not be worked out, when they could not (the parts are still drawn).
+    pub note: Option<String>,
+    /// How the song ends: "ring" or "fade".
+    pub ending: String,
+}
+
+#[derive(Clone)]
+pub struct OptView {
+    pub spec: OptionSpec,
+    pub value: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+#[derive(Clone)]
+pub struct BlockView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: u32,
+    /// The version the human accepted, if any.
+    pub accepted: Option<u32>,
+    pub draft: bool,
+    pub by: String,
+    pub slider: f32,
+    pub spec: SliderSpec,
+    pub options: Vec<OptView>,
+}
+
+#[derive(Clone, Default)]
+pub struct ChainView {
+    pub target: &'static str,
+    pub blocks: Vec<BlockView>,
+}
+
+/// Song changes an agent made that the person has not kept or undone yet.
+#[derive(Clone, Debug, Default)]
+pub struct DraftView {
+    pub by: String,
+    /// Short plain lines: "chorus: drums changed", "bridge added".
+    pub changes: Vec<String>,
+    /// Ids of the sections that differ from the kept song.
+    pub sections: Vec<String>,
+    /// False when there was no song before these changes.
+    pub can_go_back: bool,
+}
+
+#[derive(Clone)]
+pub struct View {
+    pub rev: u64,
+    /// One per entry of `TARGETS`, same order as the mixer's chains.
+    pub chains: Vec<ChainView>,
+    /// Level per source in dB, in `SOURCES` order.
+    pub gains_db: Vec<f32>,
+    /// The whole kit's and the whole mix's level in dB.
+    pub group_db: [f32; 2],
+    pub mute: Vec<bool>,
+    pub solo: Option<String>,
+    pub bpm: f64,
+    pub beats: f64,
+    pub frames: usize,
+    pub rate: u32,
+    pub about: String,
+    /// Lowest and highest sample of the dry mix per column, for the picture.
+    pub overview: Arc<Vec<[f32; 2]>>,
+    /// Sources that make no sound in this loop.
+    pub silent: Vec<bool>,
+    pub ideas: Vec<IdeaView>,
+    /// The song section that is the loop, if one is.
+    pub section: Option<String>,
+    pub song: Option<Arc<SongView>>,
+    /// The whole song is playing, not a loop.
+    pub whole: bool,
+    pub song_draft: Option<DraftView>,
+    /// The style asked of the practice drummer, if one was.
+    pub practice_style: Option<String>,
+    /// The drums of the looping section, for the Drums panel.
+    pub drums: Option<std::sync::Arc<crate::ui::drums::DrumsView>>,
+}
+
+impl View {
+    pub fn blocks(&self) -> impl Iterator<Item = (usize, usize, &BlockView)> {
+        self.chains.iter().enumerate().flat_map(|(c, ch)| ch.blocks.iter().enumerate().map(move |(b, bl)| (c, b, bl)))
+    }
+
+    /// Where a block's load is reported by the audio thread.
+    pub fn slot_of(&self, chain: usize, block: usize) -> usize {
+        self.chains[..chain].iter().map(|c| c.blocks.len()).sum::<usize>() + block
+    }
+
+    pub fn levels(&self) -> ([f32; SOURCES.len()], [bool; SOURCES.len()]) {
+        let mut s = render::mix::Setup::default();
+        for (i, name) in SOURCES.iter().enumerate() {
+            s.gains_db.insert(name.to_string(), self.gains_db[i]);
+            if self.mute[i] {
+                s.mute.insert(name.to_string());
+            }
+        }
+        s.solo = self.solo.clone();
+        levels(&s)
+    }
+}
+
+#[derive(Clone)]
+pub struct LogLine {
+    pub t_ms: u128,
+    pub by: String,
+    pub text: String,
+    pub bad: bool,
+}
+
+pub struct Handle {
+    pub jobs: Sender<Job>,
+    pub events: Receiver<Event>,
+    /// True while the thread is rebuilding the sound after a change it noticed.
+    pub working: Arc<std::sync::atomic::AtomicBool>,
+    /// What the window is doing, as it last said. Agents read it from a file kept from this.
+    pub pulse: Arc<std::sync::Mutex<sj::transport::Window>>,
+}
+
+/// Starts the thread. `wake` is called after every event so the window redraws.
+pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static) -> anyhow::Result<Handle> {
+    let session = Session::open(session)?;
+    let (jobs, job_rx) = channel::<Job>();
+    let (ev_tx, events) = channel::<Event>();
+    let working = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = working.clone();
+    let pulse = Arc::new(std::sync::Mutex::new(sj::transport::Window::default()));
+    {
+        let (weak, dir, tx, wake) = (Arc::downgrade(&pulse), session.dir.clone(), ev_tx.clone(), wake.clone());
+        std::thread::Builder::new().name("superjam-pulse".into()).spawn(move || pulse_thread(weak, dir, tx, wake))?;
+    }
+    std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_keep: None, song_view: None, whole_loops: None, working: flag };
+        b.run(job_rx);
+    })?;
+    Ok(Handle { jobs, events, working, pulse })
+}
+
+/// Keeps the note agents read about the window, and passes on what they ask
+/// of it. It has its own thread so that neither stops while a song is being
+/// rebuilt. It ends when the window lets go of its handle.
+fn pulse_thread(pulse: std::sync::Weak<std::sync::Mutex<sj::transport::Window>>, dir: PathBuf, tx: Sender<Event>, wake: impl Fn()) {
+    use sj::transport as tp;
+    // Whatever was asked before this window opened is history.
+    let mut seen = tp::read_request(&dir).map(|r| r.seq).unwrap_or(0);
+    let mut stamp = mtime(&tp::request_path(&dir));
+    let mut last: Option<(std::time::Instant, tp::Window)> = None;
+    loop {
+        let Some(p) = pulse.upgrade() else { break };
+        let mut w = p.lock().map(|w| w.clone()).unwrap_or_default();
+        drop(p);
+        let now = mtime(&tp::request_path(&dir));
+        if now != stamp {
+            stamp = now;
+            if let Some(r) = tp::read_request(&dir) {
+                if r.seq > seen {
+                    seen = r.seq;
+                    if tp::now_ms().saturating_sub(r.t_ms) < 10_000 {
+                        if tx.send(Event::Transport(r)).is_err() {
+                            break;
+                        }
+                        wake();
+                    }
+                }
+            }
+        }
+        // Written when something other than the moving playhead changed, and a few times a second anyway.
+        let due = match &last {
+            Some((t, old)) => t.elapsed() > Duration::from_millis(300) || (old.playing, &old.what, old.seq_done, old.getting_ready, old.listening) != (w.playing, &w.what, w.seq_done, w.getting_ready, w.listening),
+            None => true,
+        };
+        if due {
+            w.t_ms = tp::now_ms();
+            let _ = tp::write_window(&dir, &w);
+            last = Some((std::time::Instant::now(), w));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct Builder {
+    ctx: Ctx,
+    tx: Sender<Event>,
+    wake: Box<dyn Fn() + Send>,
+    /// What the last mixer was built from.
+    key: String,
+    rev: Option<u64>,
+    log_len: u64,
+    overview: Option<(String, Arc<Vec<[f32; 2]>>, Vec<bool>)>,
+    /// The last problem reported, so it is not repeated every poll.
+    said: String,
+    whole: bool,
+    /// When the song and the ideas were last written.
+    stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
+    /// The blocks of each sound the last removal, discard or move changed, as they were before it.
+    undo_chains: Vec<(String, Vec<Slot>, Vec<(String, u32)>)>,
+    /// The song version before the person's last song change, while that can still be taken back.
+    undo_song: Option<u64>,
+    undo_keep: Option<KeepUndo>,
+    song_view: Option<(u64, Arc<SongView>)>,
+    whole_loops: Option<(u64, Arc<Loops>)>,
+    working: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn mtime(p: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+impl Builder {
+    fn send(&self, e: Event) {
+        let _ = self.tx.send(e);
+        (self.wake)();
+    }
+
+    fn run(&mut self, jobs: Receiver<Job>) {
+        self.look();
+        loop {
+            match jobs.recv_timeout(Duration::from_millis(120)) {
+                Ok(Job::Quit) | Err(RecvTimeoutError::Disconnected) => return,
+                // Each answer is sent after the window has the new picture, so
+                // the message and what is on screen never disagree.
+                Ok(Job::Call { name, args }) => {
+                    let blocks = matches!(name.as_str(), "remove_block" | "reject" | "move_block");
+                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song");
+                    let dir = self.ctx.session.dir.clone();
+                    let chains_before = if blocks { self.ctx.session.load().ok().map(|s| s.chains) } else { None };
+                    let song_before = if songs { song::store::load(&dir).ok().flatten().map(|s| s.rev) } else { None };
+                    let out = sj::tools::call(&mut self.ctx, &name, &args, Some("human".to_string()));
+                    if !out.is_error {
+                        if blocks || songs {
+                            self.undo_keep = None;
+                        }
+                        if let Some(before) = chains_before {
+                            if let Ok(after) = self.ctx.session.load() {
+                                let ids = |v: Option<&Vec<Slot>>| v.map(|v| v.iter().map(|s| (s.block.clone(), s.version)).collect::<Vec<_>>()).unwrap_or_default();
+                                self.undo_song = None;
+                                self.undo_chains = before
+                                    .into_iter()
+                                    .filter(|(t, v)| ids(Some(v)) != ids(after.chains.get(t)))
+                                    .map(|(t, v)| {
+                                        let now = ids(after.chains.get(&t));
+                                        (t, v, now)
+                                    })
+                                    .collect();
+                            }
+                        }
+                        if songs {
+                            let now = song::store::load(&dir).ok().flatten();
+                            if let (Some(before), Some(now)) = (song_before, now) {
+                                if now.rev != before {
+                                    self.undo_song = Some(before);
+                                    self.undo_chains.clear();
+                                }
+                            }
+                        }
+                        // What the person adds is theirs: no "draft" to approve.
+                        if name == "create_block" {
+                            let _ = self.ctx.session.update(|st| {
+                                for slots in st.chains.values_mut() {
+                                    for s in slots.iter_mut() {
+                                        if s.by == "human" && s.accepted.is_none() {
+                                            s.accepted = Some(s.version);
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                    }
+                    self.look();
+                    self.send(Event::Called { name, text: out.text, is_error: out.is_error });
+                }
+                Ok(Job::PutPart { section, lane }) => {
+                    let r = self.put_part(&section, &lane);
+                    self.undo_keep = None;
+                    self.undo_song = None;
+                    self.look();
+                    let (text, is_error) = match r {
+                        Ok(()) => (format!("The built-in {lane} plays in this part again. Your take is still there, on top of it."), false),
+                        Err(e) => (format!("Could not bring the built-in {lane} back: {e:#}."), true),
+                    };
+                    self.send(Event::Called { name: "put_part".into(), text, is_error });
+                }
+                Ok(Job::Undo { then_loop }) => {
+                    let r = self.undo(then_loop);
+                    self.look();
+                    let (text, is_error) = match r {
+                        Ok(()) => ("Undone.".to_string(), false),
+                        Err(e) => (format!("Could not undo: {e:#}."), true),
+                    };
+                    self.send(Event::Called { name: "undo".into(), text, is_error });
+                }
+                Ok(Job::Keep(job)) => {
+                    let from = job.tape_from;
+                    let file = job.from_file.clone();
+                    let kind = if job.lane == "voice" { "singing".to_string() } else { job.lane.clone() };
+                    let rate = render::RATE as f64;
+                    let r = self.keep(*job);
+                    self.look();
+                    match r {
+                        Ok((section, text, span)) => {
+                            // A file has no place on the tape.
+                            let (a, b) = if file.is_some() { (u64::MAX, u64::MAX) } else { (from + (span.0 * rate) as u64, from + (span.1 * rate) as u64) };
+                            self.send(Event::Kept { section, from: a, to: b });
+                            let what = self.undo_keep.as_ref().map(|k| match &k.new_idea {
+                                Some(id) => format!("the new idea {}", id.to_uppercase()),
+                                None => format!("the {kind} you just kept"),
+                            });
+                            self.send(Event::CanUndo(what));
+                            let text = match &file {
+                                Some(name) => format!("From {name}: {}", text),
+                                None => text,
+                            };
+                            self.send(Event::Called { name: "keep".into(), text, is_error: false });
+                        }
+                        Err(e) => self.send(Event::Called { name: "keep".into(), text: format!("Not kept: {e:#}."), is_error: true }),
+                    }
+                }
+                Ok(Job::Rekeep { section, bpm, best_pass }) => {
+                    let (text, is_error) = match self.rekeep(&section, bpm, best_pass) {
+                        Ok(t) => (t, false),
+                        Err(e) => (format!("Not changed: {e:#}."), true),
+                    };
+                    if !is_error {
+                        // The take's sound file was written again, so an older version of the song
+                        // would not fit it: nothing before this can be taken back.
+                        self.undo_keep = None;
+                        self.undo_song = None;
+                        self.undo_chains.clear();
+                        self.send(Event::CanUndo(None));
+                    }
+                    self.look();
+                    self.send(Event::Called { name: "keep".into(), text, is_error });
+                }
+                Ok(Job::WholeSong(on)) => {
+                    self.whole = on;
+                    self.rev = None;
+                    self.look();
+                    self.send(Event::Called { name: "whole".into(), text: String::new(), is_error: false });
+                }
+                Ok(Job::Refresh) | Err(RecvTimeoutError::Timeout) => {}
+            }
+            self.look();
+        }
+    }
+
+    /// Takes back the person's last block removal, discard or move, or their
+    /// last change to the song, when nothing has changed since.
+    /// Puts back a built-in part the person had replaced with their own take.
+    fn put_part(&mut self, section: &str, lane: &str) -> anyhow::Result<()> {
+        let dir = self.ctx.session.dir.clone();
+        let mut all = replaced_parts(&dir);
+        let part = all.remove(&format!("{section}/{lane}")).ok_or_else(|| anyhow::anyhow!("that part is not remembered any more"))?;
+        let mut song = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
+        let before = song.rev;
+        let sec = song.section_mut(section).ok_or_else(|| anyhow::anyhow!("that part of the song is gone"))?;
+        if lane == "bass" {
+            sec.bass = Some(serde_json::from_value(part)?);
+        } else {
+            sec.parts.insert(lane.to_string(), serde_json::from_value(part)?);
+        }
+        let saved = song::store::save(&dir, song, &format!("the human brought the built-in {lane} back in {section}"))?;
+        song::draft::after_change(&dir, before, saved.rev, "human")?;
+        std::fs::write(replaced_path(&dir), serde_json::to_string_pretty(&all)?)?;
+        Ok(())
+    }
+
+    fn undo(&mut self, then_loop: Option<String>) -> anyhow::Result<()> {
+        let dir = self.ctx.session.dir.clone();
+        if let Some(k) = self.undo_keep.take() {
+            let human = || Some("human".to_string());
+            let now = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
+            anyhow::ensure!(now.rev == k.after, "the song has changed since then");
+            if k.new_idea.is_some() {
+                // Back to what was looping before the idea took over.
+                let back = k.loop_before.clone().unwrap_or_default();
+                let _ = sj::tools::call(&mut self.ctx, "set_song_loop", &json!({"section": back}), human());
+            }
+            if k.before > 0 {
+                let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), human());
+                anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the song could not be stepped back"));
+            } else if let Some(id) = &k.new_idea {
+                let out = sj::tools::call(&mut self.ctx, "remove_from_song", &json!({"section": id}), human());
+                anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the idea could not be removed"));
+            }
+            jam::save_ideas(&dir, &k.ideas)?;
+            return Ok(());
+        }
+        if let Some(before) = self.undo_song.take() {
+            let now = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
+            anyhow::ensure!(now.parent == before, "the song has changed since then");
+            let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), Some("human".to_string()));
+            anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the song could not be stepped back"));
+            if let Some(sec) = then_loop {
+                let _ = sj::tools::call(&mut self.ctx, "set_song_loop", &json!({"section": sec}), Some("human".to_string()));
+            }
+            return Ok(());
+        }
+        let saved = std::mem::take(&mut self.undo_chains);
+        anyhow::ensure!(!saved.is_empty(), "there is nothing to undo");
+        self.ctx.session.update(|st| {
+            for (t, _, now) in &saved {
+                let cur: Vec<(String, u32)> = st.chains.get(t).map(|v| v.iter().map(|s| (s.block.clone(), s.version)).collect()).unwrap_or_default();
+                anyhow::ensure!(&cur == now, "the blocks have changed since then");
+            }
+            for (t, slots, _) in &saved {
+                st.chains.insert(t.clone(), slots.clone());
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Reads the session and tells the window what changed.
+    fn look(&mut self) {
+        self.look_inner();
+        if self.working.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            (self.wake)();
+        }
+    }
+
+    fn look_inner(&mut self) {
+        self.activity();
+        let st = match self.ctx.session.load() {
+            Ok(s) => s,
+            Err(e) => return self.problem(format!("could not read the session: {e:#}")),
+        };
+        let dir = self.ctx.session.dir.clone();
+        let stamp = (mtime(&song::store::current_path(&dir)), mtime(&dir.join("ideas.json")), mtime(&song::draft::path(&dir)));
+        if self.rev == Some(st.rev) && stamp == self.stamp {
+            return;
+        }
+        if std::env::var_os("SJ_TRACE").is_some() {
+            eprintln!("look: rev {:?} -> {}, stamp changed {}", self.rev, st.rev, stamp != self.stamp);
+        }
+        // Something changed: say so while the sound is rebuilt (not on every retry of a standing problem).
+        if self.said.is_empty() {
+            self.working.store(true, std::sync::atomic::Ordering::Relaxed);
+            (self.wake)();
+        }
+        let song = match song::store::load(&dir) {
+            Ok(s) => s,
+            Err(e) => return self.problem(format!("the song cannot be read: {e:#}")),
+        };
+        if song.is_none() {
+            self.whole = false;
+        }
+        let mut key = structure_key(&st);
+        if self.whole || st.loop_cfg.section.is_some() {
+            key.push_str(&format!("|song {} whole {}", song.as_ref().map(|s| s.rev).unwrap_or(0), self.whole));
+        }
+        let same = key == self.key;
+        if std::env::var_os("SJ_TRACE").is_some() {
+            eprintln!("look: song rev {:?}, same {same}, key {key}", song.as_ref().map(|s| s.rev));
+        }
+        let loops = match (self.whole, &song) {
+            (true, Some(s)) => self.whole_song(s),
+            _ => self.ctx.loops(&st),
+        };
+        let loops = match loops {
+            Ok(l) => l,
+            Err(e) => return self.problem(format!("{e:#}")),
+        };
+        match self.view(&st, &loops, song.as_ref(), &key) {
+            Ok(view) => {
+                if std::env::var_os("SJ_TRACE").is_some() {
+                    eprintln!("look: view ok, draft {}, sections {:?}", view.song_draft.is_some(), view.song.as_ref().map(|s| s.sections.len()));
+                }
+                if same {
+                    self.rev = Some(st.rev);
+                    self.stamp = stamp;
+                    self.send(Event::Updated { view });
+                    return;
+                }
+                let built = self.ctx.setup(&st).and_then(|setup| Mix::new(loops, &setup));
+                match built {
+                    Ok(mix) => {
+                        self.key = key;
+                        self.rev = Some(st.rev);
+                        self.stamp = stamp;
+                        self.said.clear();
+                        self.send(Event::Built { view, mix: Box::new(mix) });
+                    }
+                    Err(e) => self.problem(format!("{e:#}")),
+                }
+            }
+            Err(e) => self.problem(format!("{e:#}")),
+        }
+    }
+
+    /// Every part of the whole song, ready to play through the blocks.
+    fn whole_song(&mut self, song: &song::Song) -> anyhow::Result<Arc<Loops>> {
+        if let Some((rev, l)) = &self.whole_loops {
+            if *rev == song.rev {
+                return Ok(l.clone());
+            }
+        }
+        let perf = song::perform(song)?;
+        let tracks = song::render::stems(song, &perf, render::RATE)?;
+        let first = perf.placed.first().context("the song has no sections in its order")?;
+        let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
+        let l = Arc::new(Loops { rate: render::RATE, frames: tracks[0].l.len(), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
+        self.whole_loops = Some((song.rev, l.clone()));
+        Ok(l)
+    }
+
+    /// The song laid out in time. Worked out once per song version.
+    fn song_view(&mut self, song: &song::Song) -> Option<Arc<SongView>> {
+        if let Some((rev, v)) = &self.song_view {
+            if *rev == song.rev {
+                return Some(v.clone());
+            }
+        }
+        let out = sj::tools::call(&mut self.ctx, "get_song_events", &json!({}), Some("window".to_string()));
+        let bad = out.is_error;
+        let Some(d) = out.data.filter(|_| !bad) else {
+            // The notes could not be worked out. Still draw the parts, and say why.
+            let why = out.text.lines().next().unwrap_or("").trim().to_string();
+            return Some(Arc::new(Self::bare_song_view(song, why)));
+        };
+        let f = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let mut v = SongView { rev: song.rev, title: song.title.clone(), key: song.key.clone(), total_s: f(&d, "end_s").max(0.1), order: song.order.clone(), all: song.sections.iter().map(|s| s.id.clone()).collect(), ..Default::default() };
+        for p in d.get("sections").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
+            let id = p.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let chords = song.section(&id).map(|s| s.chords.clone()).unwrap_or_default();
+            v.sections.push(SecView { start_s: f(p, "start_s"), dur_s: f(p, "dur_s"), bars: f(p, "bars") as u32, tempo: f(p, "tempo"), chords, id });
+        }
+        for lane in ["kick", "snare", "hats", "cymbals", "toms", "bass", "guitar", "keys", "lead", "voice"] {
+            let ev: Vec<[f32; 4]> = d
+                .get("lanes")
+                .and_then(|l| l.get(lane))
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().map(|e| [f(e, "t_s") as f32, f(e, "dur_s") as f32, f(e, "key") as f32, f(e, "vel") as f32]).collect())
+                .unwrap_or_default();
+            v.lanes.push((lane.to_string(), ev));
+        }
+        for t in d.get("takes").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
+            let s = |k: &str| t.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            v.takes.push((s("lane"), f(t, "start_s") as f32, f(t, "dur_s") as f32, s("name")));
+            v.take_ids.push((s("section"), s("id")));
+            v.take_loops.push(t.get("looped").and_then(|x| x.as_bool()).unwrap_or(false));
+        }
+        v.ending = song.ending.clone();
+        let v = Arc::new(v);
+        self.song_view = Some((song.rev, v.clone()));
+        Some(v)
+    }
+
+    /// The song's parts laid end to end from the model alone, with no notes.
+    fn bare_song_view(song: &song::Song, why: String) -> SongView {
+        let ids: Vec<String> = if song.order.is_empty() { song.sections.iter().map(|x| x.id.clone()).collect() } else { song.order.clone() };
+        let mut v = SongView { rev: song.rev, title: song.title.clone(), key: song.key.clone(), order: song.order.clone(), all: song.sections.iter().map(|x| x.id.clone()).collect(), ..Default::default() };
+        let mut at = 0.0;
+        for id in ids {
+            let Some(sec) = song.section(&id) else { continue };
+            let beats = sec.bars as f64 * sec.meter[0] as f64 * 4.0 / (sec.meter[1].max(1) as f64);
+            let dur = beats * 60.0 / sec.tempo.max(20.0);
+            v.sections.push(SecView { start_s: at, dur_s: dur, bars: sec.bars, tempo: sec.tempo, chords: sec.chords.clone(), id });
+            at += dur;
+        }
+        v.total_s = at.max(0.1);
+        v.ending = song.ending.clone();
+        v.note = Some(if why.is_empty() { "The notes of this song could not be worked out.".to_string() } else { why });
+        v
+    }
+
+    /// Makes a bass part out of a kept guitar take (the owner has no bass).
+    fn to_bass(dir: &std::path::Path, take: &mut jam::Take) -> anyhow::Result<String> {
+        let x = render::sources::load_wav_mono(&dir.join(&take.file), render::RATE)?;
+        let made = bass::from_take(&x, render::RATE, &bass::Options::default())?;
+        let replay = take.single_line && !made.bass_notes.is_empty() && made.replayed.l.iter().any(|v| v.abs() > 1e-4);
+        let file = format!("takes/{}-bass.wav", take.id);
+        let mut stem = if replay { made.replayed.clone() } else { made.shifted.clone() };
+        stem.l.resize(x.len(), 0.0);
+        stem.r.resize(x.len(), 0.0);
+        render::sources::write_wav(&dir.join(&file), &stem, render::RATE)?;
+        take.file = file;
+        Ok(if replay {
+            format!("Played again on the sampled bass ({} notes read).", made.bass_notes.len())
+        } else {
+            "Moved down an octave and shaped like a bass.".to_string()
+        })
+    }
+
+    fn keep(&mut self, job: KeepJob) -> anyhow::Result<(String, String, (f64, f64))> {
+        let dir = self.ctx.session.dir.clone();
+        let genre = job.genre.clone();
+        let opts = jam::Options { genre: genre.clone(), known_bpm: job.known_bpm, tighten: job.tighten, bar_line: job.bar_line, ..Default::default() };
+        let mut take = jam::keep(&job.audio, render::RATE, job.rough, &opts, &dir)?;
+        let span = (take.from_s, take.to_s);
+        let lane = job.lane.clone();
+        // A take played over a loop may have started at any of its bars; turn
+        // it so that it sits where it was played.
+        if let (Some(_), Some((at, len)), Some(bpm)) = (&job.onto, job.loop_at, job.known_bpm) {
+            let rate = render::RATE as f64;
+            let bar = rate * 60.0 / bpm * 4.0;
+            let pos = (at + (take.from_s - ROUND_TRIP_S) * rate).rem_euclid(len.max(1.0));
+            let bars_in_loop = (len / bar).round().max(1.0) as i64;
+            let first = ((pos / bar).round() as i64).rem_euclid(bars_in_loop);
+            jam::rotate(&dir, &take, first as u32)?;
+        }
+        let mut more = String::new();
+        if lane == "bass" {
+            more = Self::to_bass(&dir, &mut take)?;
+        }
+        // Kept at the drummer's tempo: check that the playing really was at that tempo.
+        let mut own_tempo: Option<f64> = None;
+        if let Some(known) = job.known_bpm {
+            let rate = render::RATE as f64;
+            let a = ((job.rough.0 - 0.3).max(0.0) * rate) as usize;
+            let b = (((job.rough.1 + 0.3) * rate) as usize).min(job.audio.len());
+            if b > a + render::RATE as usize * 2 {
+                let read = analyze::analyze(&job.audio[a..b], render::RATE, &analyze::AnalyzeOptions::default());
+                if let Some(grid) = read.grid {
+                    let fits = |bpm: f64| [0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
+                    let top: Vec<f64> = grid.candidates.iter().take(3).map(|c| c.bpm).collect();
+                    if !top.is_empty() && !top.iter().any(|c| fits(*c)) {
+                        own_tempo = Some(top[0].round());
+                    }
+                }
+            }
+        }
+        if take.tightened && take.moved_ms.0 > 28.0 && job.known_bpm.is_some() && own_tempo.is_none() {
+            more = format!("That one was loose: notes were moved by {:.0} ms on average, so playing it again may sound better. {more}", take.moved_ms.0);
+        }
+        let cur = song::store::load(&dir)?;
+        let mut ideas = jam::load_ideas(&dir);
+        let ideas_before = ideas.clone();
+        let loop_before = self.ctx.session.load().ok().and_then(|st| st.loop_cfg.section.clone());
+        let onto = job.onto.as_ref().filter(|id| cur.as_ref().map(|s| s.section(id).is_some()).unwrap_or(false)).cloned();
+        let (section, mut text) = match onto {
+            Some(id) => {
+                let mut song = cur.context("the song is gone")?;
+                let sec = song.sections.iter_mut().find(|s| s.id == id).context("that idea is gone")?;
+                let had = sec.bars;
+                // An idea came from the person's own playing; anything else is a part somebody wrote.
+                let is_idea = ideas.iter().any(|i| i.section == id);
+                let word = if is_idea { "idea" } else { "part" };
+                if let Some(own) = own_tempo {
+                    more = format!("It sounded like you played at about {own:.0} bpm, but the {word} is at {:.0}: it was fitted to that. {more}", sec.tempo);
+                }
+                jam::layer(sec, &take, &lane)?;
+                let mut new_key = None;
+                if sec.chords.trim().is_empty() && lane == "guitar" && !take.single_line && !take.chords.trim().is_empty() {
+                    sec.chords = refit_chords(&take.chords, take.bars.max(1), sec.bars.max(1), sec.meter[0].max(1) as u32);
+                    let style = ideas.iter().find(|i| i.section == id).and_then(|i| i.band.bass.first()).map(|b| b.name.clone());
+                    if let (None, Some(style)) = (&sec.bass, style) {
+                        sec.bass = serde_json::from_value(json!({ "style": style })).ok();
+                    }
+                    more = format!("The chords were read from it ({}), and a bass player joined. {more}", sec.chords);
+                    new_key = Some((take.key.clone(), take.key_sure));
+                }
+                // Say what happened to a take that is not the idea's length.
+                let bars = |n: u32| format!("{n} bar{}", if n == 1 { "" } else { "s" });
+                // A last note ringing over the bar line is not an extra bar.
+                let past = take.onsets.iter().filter(|o| o.0 >= (had * take.beats_per_bar) as f64 + 0.5).count();
+                // Nor is one landing note or chord on the next "one".
+                // And playing along with a loop, spilling into the next time round by
+                // up to a bar is how everybody ends a phrase: not worth three sentences.
+                let _ = past;
+                let tail_only = sec.bars == had && take.bars > had && (past == 0 || take.bars == had + 1);
+                if tail_only {
+                } else if take.bars > had && sec.bars == had {
+                    more = format!("You played {} and the {word} is {} long, so only the first {} are used. {more}", bars(take.bars), bars(had), bars(had));
+                } else if take.bars > had {
+                    more = format!("The {word} is now {} long to fit it. {more}", bars(take.bars));
+                } else if take.bars < had {
+                    more = format!("It is {} long and repeats under the {word}'s {}. {more}", bars(take.bars), bars(had));
+                }
+                if let Some((n, of)) = take.pass {
+                    more = format!("You played it {of} times; pass {n}, the cleanest, is used. {more}");
+                }
+                let before = song.rev;
+                let saved = song::store::save(&dir, song, &format!("the human added a {lane} take to {id}"))?;
+                // The person's own change: not a draft waiting for the person.
+                song::draft::after_change(&dir, before, saved.rev, "human")?;
+                self.undo_keep = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before.clone(), new_idea: None, loop_before: None });
+                self.undo_song = None;
+                self.undo_chains.clear();
+                if let Some(i) = ideas.iter_mut().find(|i| i.section == id) {
+                    i.layers.push(take.clone());
+                    // The idea's key is the one its chords were read in.
+                    if let Some((key, sure)) = new_key {
+                        i.take.key = key;
+                        i.take.key_sure = sure;
+                    }
+                }
+                jam::save_ideas(&dir, &ideas)?;
+                let shown = if tail_only { had } else { take.bars };
+                let said = if is_idea { format!("Added on top of idea {}: {} of {lane}.", id.to_uppercase(), bars(shown)) } else { format!("Kept your {lane} take on \"{id}\": {}.", bars(shown)) };
+                (id.clone(), said)
+            }
+            None => {
+                let band = jam::band_for(&take, genre.as_deref(), 4)?;
+                let id = jam::next_idea_id(cur.as_ref());
+                // A sung or single-note line does not say what the chords are, and a guess
+                // gives the bass wrong notes: the idea starts with the drummer only.
+                let melody_only = lane == "voice" || (lane == "lead" && take.single_line);
+                let bass_style = if lane == "bass" || melody_only { None } else { band.bass.first().map(|b| b.name.clone()) };
+                let mut sec = jam::section(&id, &take, &lane, band.grooves.first(), bass_style.as_deref(), genre.as_deref())?;
+                if melody_only {
+                    sec.chords = String::new();
+                    sec.bass = None;
+                }
+                // A single-note riff gives root notes, not major or minor: a guessed third
+                // would put wrong notes in the bass, so only the roots are kept.
+                let roots = (!melody_only && take.single_line && lane != "bass").then(|| roots_only(&sec.chords));
+                if let Some(r) = &roots {
+                    sec.chords = r.clone();
+                }
+                let before = cur.as_ref().map(|s| s.rev).unwrap_or(0);
+                let song = jam::into_song(cur, sec, &take, genre.as_deref().unwrap_or("rock"));
+                let saved = song::store::save(&dir, song, &format!("the human kept idea {id}"))?;
+                song::draft::after_change(&dir, before, saved.rev, "human")?;
+                self.undo_keep = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before.clone(), new_idea: Some(id.clone()), loop_before: loop_before.clone() });
+                self.undo_song = None;
+                self.undo_chains.clear();
+                let mut says = take.says();
+                if melody_only {
+                    says = says.replacen(&format!(": {}.", take.chords), ". No chords yet, so only the drummer plays along: play chords on top and they are read from that, or type them on the card.", 1);
+                }
+                if let Some(r) = &roots {
+                    says = says.replacen(&format!(": {}.", take.chords), &format!(": {r} (a single-note line, so the band follows its root notes)."), 1);
+                }
+                // The status line stays short: the timing details are on the card.
+                says = says.split(". ").filter(|s| !s.starts_with("Timing tightened")).collect::<Vec<_>>().join(". ");
+                if !says.ends_with('.') {
+                    says.push('.');
+                }
+                says = says.replacen("Kept ", &format!("New idea {}: kept ", id.to_uppercase()), 1);
+                if let Some(own) = own_tempo {
+                    if !take.other_tempos.iter().any(|t| (t - own).abs() < 1.5) {
+                        take.other_tempos.insert(0, own);
+                    }
+                    says = format!("{says} It sounded like you played at about {own:.0} bpm, not the drummer's {:.0}: it was kept at the drummer's tempo. If it sounds wrong, set it right with \"Tempo wrong?\" on the card.", job.known_bpm.unwrap_or(0.0));
+                }
+                ideas.push(jam::Idea { section: id.clone(), take, lane, genre, band, layers: vec![] });
+                jam::save_ideas(&dir, &ideas)?;
+                let out = sj::tools::call(&mut self.ctx, "set_song_loop", &json!({"section": id}), Some("human".to_string()));
+                if out.is_error {
+                    anyhow::bail!("{}", out.text);
+                }
+                (id, says)
+            }
+        };
+        if !more.trim().is_empty() {
+            text.push(' ');
+            text.push_str(more.trim());
+        }
+        self.rev = None;
+        Ok((section, text, span))
+    }
+
+    fn rekeep(&mut self, section: &str, bpm: Option<f64>, best_pass: bool) -> anyhow::Result<String> {
+        let dir = self.ctx.session.dir.clone();
+        let mut ideas = jam::load_ideas(&dir);
+        let i = ideas.iter().position(|i| i.section == section).context("that idea is gone")?;
+        let idea = ideas[i].clone();
+        let played = render::sources::load_wav_mono(&dir.join(&idea.take.played_file), render::RATE)?;
+        // Quiet before and after, as on the tape.
+        let lead = render::RATE as usize / 2;
+        let mut audio = vec![0.0f32; lead];
+        audio.extend_from_slice(&played);
+        audio.extend(std::iter::repeat(0.0).take(render::RATE as usize));
+        let opts = jam::Options { genre: idea.genre.clone(), known_bpm: bpm, tighten: idea.take.tightened, best_pass, ..Default::default() };
+        let mut take = jam::keep(&audio, render::RATE, (0.0, audio.len() as f64 / render::RATE as f64), &opts, &dir)?;
+        if idea.lane == "bass" {
+            Self::to_bass(&dir, &mut take)?;
+        }
+        let mut band = jam::band_for(&take, idea.genre.as_deref(), 4)?;
+        let bass_style = if idea.lane == "bass" { None } else { band.bass.first().map(|b| b.name.clone()) };
+        let mut new = jam::section(section, &take, &idea.lane, band.grooves.first(), bass_style.as_deref(), idea.genre.as_deref())?;
+        let mut song = song::store::load(&dir)?.context("the song is gone")?;
+        let sec = song.sections.iter_mut().find(|s| s.id == section).context("that idea is no longer in the song")?;
+        // What the person set by hand stays: only the reading of the playing changes.
+        let mut stays = Vec::new();
+        if sec.chords.trim() != idea.take.chords.trim() && !sec.chords.trim().is_empty() {
+            new.chords = refit_chords(&sec.chords, sec.bars.max(1), new.bars.max(1), sec.meter[0].max(1) as u32);
+            stays.push("chords");
+        }
+        let groove_of = |d: &Option<song::DrumPart>| d.as_ref().and_then(|d| d.groove.clone()).filter(|g| !g.is_empty());
+        if sec.drums.is_none() != idea.band.grooves.is_empty() || groove_of(&sec.drums) != idea.band.grooves.first().map(|g| g.id.clone()) {
+            new.drums = sec.drums.clone();
+            if let Some(g) = groove_of(&sec.drums).and_then(|id| idea.band.grooves.iter().find(|g| g.id == id).cloned()) {
+                if band.grooves.iter().all(|x| x.id != g.id) {
+                    band.grooves.push(g);
+                }
+            }
+            stays.push("drummer");
+        }
+        let style_of = |b: &Option<song::BassPart>| b.as_ref().and_then(|b| b.style.clone()).filter(|g| !g.is_empty());
+        if idea.lane != "bass" && (sec.bass.is_none() != idea.band.bass.is_empty() || style_of(&sec.bass) != idea.band.bass.first().map(|b| b.name.clone())) {
+            new.bass = sec.bass.clone();
+            if let Some(b) = style_of(&sec.bass).and_then(|n| idea.band.bass.iter().find(|b| b.name == n).cloned()) {
+                if band.bass.iter().all(|x| x.name != b.name) {
+                    band.bass.push(b);
+                }
+            }
+            stays.push("bass");
+        }
+        *sec = new;
+        let before = song.rev;
+        let saved = song::store::save(&dir, song, &format!("the human kept idea {section} again"))?;
+        song::draft::after_change(&dir, before, saved.rev, "human")?;
+        let mut says = take.says();
+        if !stays.is_empty() {
+            says.push_str(&format!(" Your {} stayed as you set {}.", list_words(&stays), if stays.len() == 1 && stays[0] != "chords" { "it" } else { "them" }));
+        }
+        ideas[i] = jam::Idea { take, band, layers: vec![], ..idea };
+        jam::save_ideas(&dir, &ideas)?;
+        self.rev = None;
+        Ok(says)
+    }
+
+    fn problem(&mut self, text: String) {
+        if std::env::var_os("SJ_TRACE").is_some() {
+            eprintln!("problem: {text}");
+        }
+        if text != self.said {
+            self.said = text.clone();
+            self.send(Event::Problem(text));
+        }
+    }
+
+    fn view(&mut self, st: &State, loops: &Arc<Loops>, song: Option<&song::Song>, key: &str) -> anyhow::Result<View> {
+        let loop_key = format!("{} {key}", serde_json::to_string(&st.loop_cfg)?);
+        if self.overview.as_ref().map(|o| o.0 != loop_key).unwrap_or(true) {
+            let (o, silent) = overview(loops, 1600);
+            self.overview = Some((loop_key, Arc::new(o), silent));
+        }
+        let mut ideas = Vec::new();
+        if let Some(song) = song {
+            for idea in jam::load_ideas(&self.ctx.session.dir) {
+                let Some(sec) = song.section(&idea.section) else { continue };
+                ideas.push(IdeaView {
+                    bars: sec.bars,
+                    tempo: sec.tempo,
+                    chords: sec.chords.clone(),
+                    groove: sec.drums.as_ref().and_then(|d| d.groove.clone()).filter(|g| !g.is_empty()),
+                    bass: sec.bass.as_ref().and_then(|b| b.style.clone()).filter(|g| !g.is_empty()),
+                    own_drums: sec.drums.as_ref().map(|d| d.groove.as_deref().unwrap_or("").is_empty()).unwrap_or(false),
+                    own_bass: sec.bass.as_ref().map(|b| b.style.as_deref().unwrap_or("").is_empty()).unwrap_or(false),
+                    takes: sec.takes.iter().map(|t| (t.lane.clone(), t.id.clone(), t.len_bars.unwrap_or(sec.bars as f64))).collect(),
+                    idea,
+                });
+            }
+        }
+        let song_view = song.and_then(|s| self.song_view(s));
+        let (_, ov, silent) = self.overview.clone().unwrap();
+        let mut chains = Vec::new();
+        for t in TARGETS {
+            let mut blocks = Vec::new();
+            for s in st.chains.get(t).map(|v| v.as_slice()).unwrap_or(&[]) {
+                let def = self.ctx.def(&s.block, s.version)?;
+                let m = &def.manifest;
+                let options = m
+                    .options
+                    .iter()
+                    .map(|o| {
+                        let (min, max) = if o.choices.is_empty() { (o.min.unwrap_or(0.0), o.max.unwrap_or(1.0)) } else { (0.0, o.choices.len().saturating_sub(1) as f32) };
+                        let value = s.options.get(&o.id).copied().or(o.default).unwrap_or(min).clamp(min, max);
+                        OptView { spec: o.clone(), value, min, max }
+                    })
+                    .collect();
+                blocks.push(BlockView {
+                    id: s.block.clone(),
+                    name: m.name.clone(),
+                    description: m.description.clone(),
+                    version: s.version,
+                    accepted: s.accepted,
+                    draft: s.is_draft(),
+                    by: s.by.clone(),
+                    slider: s.slider,
+                    spec: m.slider.clone(),
+                    options,
+                });
+            }
+            chains.push(ChainView { target: t, blocks });
+        }
+        let setup = render::mix::Setup { gains_db: st.gains_db.clone(), ..Default::default() };
+        let ideas_of: Vec<String> = jam::load_ideas(&self.ctx.session.dir).iter().map(|i| i.section.clone()).collect();
+        let song_draft = match (song, song::draft::pending(&self.ctx.session.dir)) {
+            (Some(cur), Ok(Some((d, old)))) => Some(DraftView {
+                by: d["by"].as_str().unwrap_or("your agent").to_string(),
+                changes: draft_words(old.as_ref(), cur, &ideas_of),
+                sections: old.as_ref().map(|o| song::draft::changed_sections(o, cur)).unwrap_or_else(|| cur.sections.iter().map(|s| s.id.clone()).collect()),
+                can_go_back: d["accepted_rev"].as_u64().unwrap_or(0) != 0,
+            }),
+            _ => None,
+        };
+        Ok(View {
+            rev: st.rev,
+            chains,
+            gains_db: SOURCES.iter().map(|s| setup.gain_db(s)).collect(),
+            group_db: [st.gains_db.get("drums").copied().unwrap_or(0.0), st.gains_db.get("master").copied().unwrap_or(0.0)],
+            mute: SOURCES.iter().map(|s| st.mute.contains(*s)).collect(),
+            solo: st.solo.clone(),
+            bpm: loops.bpm,
+            beats: loops.beats,
+            frames: loops.frames,
+            rate: loops.rate,
+            about: loops.about.clone(),
+            overview: ov,
+            silent,
+            ideas,
+            section: if self.whole { None } else { st.loop_cfg.section.clone() },
+            song: song_view,
+            whole: self.whole,
+            practice_style: st.loop_cfg.style.clone(),
+            song_draft,
+            drums: if self.whole { None } else { crate::ui::drums::view_for(song, st.loop_cfg.section.as_deref()) },
+        })
+    }
+
+    /// Sends the tail of the session's log when it has grown.
+    fn activity(&mut self) {
+        let path = self.ctx.session.dir.join("log.jsonl");
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if len == self.log_len {
+            return;
+        }
+        self.log_len = len;
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let names: std::collections::BTreeMap<String, String> = self.ctx.session.load().map(|s| s.blocks.iter().map(|(k, e)| (k.clone(), e.name.clone())).collect()).unwrap_or_default();
+        // Newest first; what an agent did several times in a row is one line.
+        let mut lines: Vec<LogLine> = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
+        for raw in text.lines().rev().take(1500) {
+            let Ok(v) = serde_json::from_str::<Value>(raw) else { continue };
+            if let Some(l) = log_line(&v, &names) {
+                match lines.last() {
+                    Some(prev) if prev.by == l.by && prev.text == l.text => *counts.last_mut().unwrap() += 1,
+                    _ => {
+                        if lines.len() >= 60 {
+                            break;
+                        }
+                        lines.push(l);
+                        counts.push(1);
+                    }
+                }
+            }
+        }
+        for (l, n) in lines.iter_mut().zip(&counts) {
+            if *n > 1 {
+                l.text = format!("{} ({n} times)", l.text);
+            }
+        }
+        self.send(Event::Activity(lines));
+    }
+}
+
+/// Two states with the same key can share a mixer.
+fn structure_key(st: &State) -> String {
+    let mut k = serde_json::to_string(&st.loop_cfg).unwrap_or_default();
+    for (t, slots) in &st.chains {
+        for s in slots {
+            k.push_str(&format!("|{t}:{}@{}", s.block, s.version));
+        }
+    }
+    k
+}
+
+fn overview(loops: &render::sources::Loops, cols: usize) -> (Vec<[f32; 2]>, Vec<bool>) {
+    let n = loops.frames.max(1);
+    let mut out = vec![[0.0f32; 2]; cols];
+    let mut silent = Vec::new();
+    for (i, t) in loops.tracks.iter().enumerate() {
+        let g = pedal::db_to_lin(render::sources::default_gain_db(SOURCES[i]));
+        let mut any = false;
+        for (c, o) in out.iter_mut().enumerate() {
+            let (a, b) = (c * n / cols, ((c + 1) * n / cols).min(n));
+            let (mut lo, mut hi) = (0.0f32, 0.0f32);
+            for k in a..b {
+                let v = 0.5 * (t.l[k] + t.r[k]) * g;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            any |= hi - lo > 1e-4;
+            o[0] += lo;
+            o[1] += hi;
+        }
+        silent.push(!any);
+    }
+    (out, silent)
+}
+
+/// One line of the session log as a sentence, or `None` for lines that only
+/// repeat another (every build is also logged as a call).
+fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Option<LogLine> {
+    let t_ms = v["t"].as_u64().unwrap_or(0) as u128;
+    let by = v["by"].as_str().unwrap_or("agent").to_string();
+    // The panel is about agents: what the person clicked and what the window
+    // read for its own pictures are not news.
+    if by == "human" || by == "window" {
+        return None;
+    }
+    // What an agent did to the window itself (Play, Stop, the playhead), in the tool's own words.
+    if let Some(w) = v["window"].as_str() {
+        return Some(LogLine { t_ms, by, text: w.to_string(), bad: false });
+    }
+    let named = |id: &str| names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| id.to_string());
+    let sec_name = v["section"].as_str().map(|s| format!("\"{s}\""));
+    let sec = sec_name.as_ref().map(|s| format!(" of {s}")).unwrap_or_default();
+    let blk = v["block"].as_str().map(|s| format!(" \"{}\"", named(s))).unwrap_or_default();
+    if let Some(tool) = v["tool"].as_str() {
+        let block = v["block"].as_str().map(named).unwrap_or_else(|| "a block".to_string());
+        let ver = v["version"].as_u64().unwrap_or(1);
+        let ok = v["ok"].as_bool().unwrap_or(false);
+        let what = if tool == "revise_block" { "revised" } else { "made" };
+        let text = if ok {
+            format!("{what} \"{block}\" for the {}{}", v["target"].as_str().unwrap_or("?"), if ver > 1 { format!(" (version {ver})") } else { String::new() })
+        } else {
+            let stage = v["stage"].as_str().unwrap_or("build");
+            let why = match stage {
+                "compile" => "the code had a mistake",
+                "check" => "it did not pass the sound check",
+                "manifest" => "its description did not match its code",
+                _ => "it did not work",
+            };
+            format!("tried \"{block}\": {why}, so nothing was added")
+        };
+        return Some(LogLine { t_ms, by, text, bad: !ok });
+    }
+    let call = v["call"].as_str()?;
+    let bad = v["error"].as_bool().unwrap_or(false);
+    let text = match call {
+        "create_block" | "revise_block" | "get_state" | "get_song" | "get_song_events" | "get_song_options" | "part_for_playing" | "transport" => return None,
+        "render_and_measure" => "measured the sound".to_string(),
+        "probe_block" => "tested a block with test tones".to_string(),
+        "search_library" => match v["query"].as_str() {
+            Some(q) => format!("searched the library for \"{q}\""),
+            None => "searched the library".to_string(),
+        },
+        "get_faust_doc" => "read the manual".to_string(),
+        "get_guide" => "read the guide".to_string(),
+        "set_slider" => format!("moved the slider of{blk}"),
+        "set_option" => format!("changed a setting of{blk}"),
+        "move_block" => format!("reordered the blocks ({})", blk.trim()),
+        "remove_block" => format!("removed the block{blk}"),
+        "set_mix" => "changed the mix".to_string(),
+        "set_loop" => "changed the loop".to_string(),
+        "accept" => format!("kept the draft{blk}"),
+        "reject" => format!("discarded the draft{blk}"),
+        "export_wav" | "export_song_wav" => "exported a sound file".to_string(),
+        "set_song" => "set up the song".to_string(),
+        "set_section" => match &sec_name {
+            Some(s) => format!("wrote the section {s}"),
+            None => "wrote a section".to_string(),
+        },
+        "find_grooves" => "looked through the drummers' grooves".to_string(),
+        "set_drums" => format!("changed the drums{sec}"),
+        "set_bass" => format!("changed the bass{sec}"),
+        "set_part" => format!("wrote a part{}", sec.replace(" of ", " for ")),
+        "set_take" => format!("placed a recording{}", sec.replace(" of ", " in ")),
+        "remove_from_song" => format!("removed something{}", sec.replace(" of ", " from ")),
+        "undo_song" => "stepped the song back".to_string(),
+        "render_song" => "listened to the song by its measurements".to_string(),
+        "set_song_loop" => match &sec_name {
+            Some(s) => format!("made {s} the loop"),
+            None => "changed what loops".to_string(),
+        },
+        "accept_song" => "kept the song changes".to_string(),
+        "reject_song" => "undid the song changes".to_string(),
+        "read_recording" => "read a recording".to_string(),
+        "keep_phrase" => "kept a phrase from a recording".to_string(),
+        "bass_from_take" => "made a bass part from a guitar take".to_string(),
+        other if bad => format!("tried \"{}\", which is not something SuperJam can do", other.replace('_', " ")),
+        other => other.replace('_', " "),
+    };
+    if bad && text.starts_with("tried \"") {
+        return Some(LogLine { t_ms, by, text, bad });
+    }
+    Some(LogLine { t_ms, by, text: if bad { format!("{text} (failed)") } else { text }, bad })
+}
+
+/// What an agent changed in the song, in words a guitarist would use.
+pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String]) -> Vec<String> {
+    let name = |id: &str| if ideas.iter().any(|i| i == id) { format!("idea {}", id.to_uppercase()) } else { format!("\"{id}\"") };
+    let mut out = vec![];
+    let Some(old) = old else {
+        let mut plays = vec![];
+        if new.sections.iter().any(|s| s.drums.is_some()) {
+            plays.push("drums");
+        }
+        if new.sections.iter().any(|s| s.bass.is_some()) {
+            plays.push("bass");
+        }
+        out.push(format!("wrote a song with {} part{}{}", new.sections.len(), if new.sections.len() == 1 { "" } else { "s" }, if plays.is_empty() { String::new() } else { format!(" ({})", plays.join(" and ")) }));
+        return out;
+    };
+    let same = |a: &serde_json::Value, b: &serde_json::Value| a == b;
+    let v = |x: &dyn erased::Json| x.json();
+    if old.ending != new.ending {
+        out.push(match new.ending.as_str() {
+            "fade" => "the song now fades out at the end".to_string(),
+            "ring" => "the song now ends on a ringing last chord".to_string(),
+            other => format!("the ending is now '{other}'"),
+        });
+    }
+    for s in &new.sections {
+        let Some(o) = old.sections.iter().find(|o| o.id == s.id) else {
+            let mut with: Vec<String> = vec![];
+            if s.drums.is_some() {
+                with.push("drums".into());
+            }
+            if s.bass.is_some() {
+                with.push("bass".into());
+            }
+            with.extend(s.parts.keys().cloned());
+            let mut mine: Vec<String> = s.takes.iter().map(|t| if t.lane == "voice" { "your singing".to_string() } else { format!("your {}", t.lane) }).collect();
+            mine.dedup();
+            with.extend(mine);
+            let mut lacks: Vec<&str> = vec![];
+            if s.drums.is_none() {
+                lacks.push("drums");
+            }
+            if s.bass.is_none() {
+                lacks.push("bass");
+            }
+            if s.chords.trim().is_empty() {
+                lacks.push("chords");
+            }
+            let nothing = with.is_empty();
+            let with = if nothing { " with nothing playing in it yet".to_string() } else { format!(" with {}", list_words(&with.iter().map(|w| w.as_str()).collect::<Vec<_>>())) };
+            let lacks = if nothing || lacks.is_empty() { String::new() } else { format!(", but no {}", lacks.join(" or ")) };
+            // Chords that nothing plays are a hole a person can only hear: say so.
+            let chordless = !nothing && !s.chords.trim().is_empty() && !["guitar", "keys", "lead"].iter().any(|l| s.parts.contains_key(*l)) && !s.takes.iter().any(|t| t.lane != "voice");
+            let lacks = if chordless { format!("{lacks}; nobody plays its chords yet (ask for a guitar or keys part, or play it yourself)") } else { lacks };
+            out.push(format!("new part {}: {} bars at {:.0} bpm{with}{lacks}", name(&s.id), s.bars, s.tempo));
+            continue;
+        };
+        let mut what: Vec<String> = vec![];
+        if o.bars != s.bars || o.meter != s.meter {
+            what.push(format!("now {} bars", s.bars));
+        }
+        if o.tempo != s.tempo {
+            what.push(format!("now {:.0} bpm", s.tempo));
+        }
+        if o.chords != s.chords {
+            what.push("new chords".into());
+        }
+        if !same(&v(&o.drums), &v(&s.drums)) {
+            what.push(if s.drums.is_none() { "drums taken out".into() } else if o.drums.is_none() { "drums added".into() } else { "different drums".into() });
+        }
+        if !same(&v(&o.bass), &v(&s.bass)) {
+            what.push(if s.bass.is_none() { "bass taken out".into() } else if o.bass.is_none() { "bass added".into() } else { "different bass".into() });
+        }
+        for k in o.parts.keys().chain(s.parts.keys().filter(|k| !o.parts.contains_key(*k))) {
+            match (o.parts.get(k), s.parts.get(k)) {
+                (Some(a), Some(b)) if !same(&v(a), &v(b)) => what.push(format!("different {k}")),
+                (Some(_), None) => what.push(format!("{k} taken out")),
+                (None, Some(_)) => what.push(format!("{k} added")),
+                _ => {}
+            }
+        }
+        if !same(&v(&o.takes), &v(&s.takes)) {
+            what.push("your recordings moved or changed".into());
+        }
+        if !what.is_empty() {
+            out.push(format!("{}: {}", name(&s.id), what.join(", ")));
+        }
+    }
+    for o in &old.sections {
+        if !new.sections.iter().any(|s| s.id == o.id) {
+            out.push(format!("{} taken out", name(&o.id)));
+        }
+    }
+    if old.order != new.order {
+        out.push(format!("the parts now play in this order: {}", new.order.iter().map(|id| name(id).replace('"', "")).collect::<Vec<_>>().join(", ")));
+    }
+    if old.title != new.title && !new.title.is_empty() {
+        out.push(format!("the song is now called \"{}\"", new.title));
+    }
+    if old.key != new.key {
+        out.push(format!("the key is now {}", new.key));
+    }
+    if out.is_empty() {
+        out.push("small changes to the song".into());
+    }
+    out
+}
+
+mod erased {
+    /// Anything that can be turned into JSON, to compare two values of the same kind.
+    pub trait Json {
+        fn json(&self) -> serde_json::Value;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn json(&self) -> serde_json::Value {
+            serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+        }
+    }
+}

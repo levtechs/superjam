@@ -1,0 +1,1 @@
+{"id":"tighten","name":"Tighten","description":"Shortens the ring after each hit.","target":"snare","slider":{"bipolar":false,"pos_label":"tighter","default":0.5},"params":[{"param":"depth_db","points":[[0,0],[1,24]]}],"options":[{"id":"length","label":"Length","param":"open_ratio","min":1.5,"max":8,"default":3,"unit":""}],"intent":{"metric":"sustain_ms","direction":"down"}}

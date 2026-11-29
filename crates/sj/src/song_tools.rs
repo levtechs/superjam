@@ -1,0 +1,1692 @@
+//! Song tools: an agent writes a whole song (sections, chords, drums, bass,
+//! comping and melodies) and renders it through the session's block chains.
+//! The song lives in the session folder as `song.json`, every version kept as
+//! `song-<rev>.json`.
+
+use crate::ctx::Ctx;
+use crate::session::now_ms;
+use crate::tools::{Out, ToolDef};
+use anyhow::{Context, Result, anyhow, bail};
+use render::RATE;
+use serde_json::{Map, Value, json};
+use song::model::{self, COMPS, NOTE_PARTS, TPQ};
+use std::collections::BTreeMap;
+use song::{BassPart, DrumPart, NotePart, Section, Song, Take, store};
+
+const NAMES: [&str; 18] =
+    ["part_for_playing", "accept_song", "reject_song", "set_take", "get_song_events", "export_song_wav", "get_song", "set_song", "set_section", "find_grooves", "set_drums", "set_bass", "set_part", "remove_from_song", "undo_song", "render_song", "set_song_loop", "get_song_options"];
+
+pub fn has(name: &str) -> bool {
+    NAMES.contains(&name)
+}
+
+fn schema(props: Value, required: &[&str]) -> Value {
+    let mut p = props;
+    p["as"] = json!({"type": "string", "description": "Your name, when several agents share the session."});
+    json!({"type": "object", "properties": p, "required": required})
+}
+
+pub fn defs() -> Vec<ToolDef> {
+    let sec = json!({"type": "string", "description": "The section's id, for example verse, chorus, bridge, intro, outro."});
+    let level = json!({"type": "number", "description": "The part's level in this section in dB, -40 to +12 (0 = as played). Changes only loudness, not how hard it is played; use it to balance parts."});
+    let notes = json!({"type": "string", "description": "Written notes, one per line or separated by ';': 'BAR.BEAT[.SIXTEENTH] KEY LENGTH [VELOCITY]', for example '1.1 E4 1/4 90; 1.2.3 G4+B4 1/8; 2.1 A4 1/2.'. Bars and beats count from 1; KEY is a note name with octave (C4 = middle C) or a MIDI number, '+' joins a chord; LENGTH is 1, 1/2, 1/4, 1/8, 1/16, with 't' for a triplet and '.' for dotted. Replaces the part's notes; give '' to clear them."});
+    vec![
+        ToolDef {
+            name: "get_song",
+            description: "The song so far: facts, the order with start times, and every section's bars, tempo, meter, chords and parts with all their settings. Give `section` to also see its drums as a tab and its written notes; add `grid: true` to see that section bar by bar on a sixteenth grid, one row per lane (kick, snare, hats, bass, guitar, keys, lead, voice, takes), to check that a riff sits with the kick without rendering. Call this first; when there is no song yet it says how to start.",
+            schema: schema(json!({"section": sec, "grid": {"type": "boolean", "description": "With `section`: show it as a sixteenth grid per bar."}, "bars": {"type": "string", "description": "With grid: which bars, e.g. '1-4' (default the first 8)."}}), &[]),
+        },
+        ToolDef {
+            name: "set_song",
+            description: "Sets the song's facts and the order its sections play in. Only what you give changes. `order` is a list of section ids, repeats allowed, e.g. 'intro verse chorus verse chorus bridge chorus outro'.",
+            schema: schema(
+                json!({
+                    "title": {"type": "string"},
+                    "key": {"type": "string", "description": "e.g. E, A minor, Bb."},
+                    "style": {"type": "string", "description": "One word for the feel the drummer humanises tab drums with: rock, funk, jazz, bossa, pop, blues, ..."},
+                    "seed": {"type": "integer", "description": "Changes every human variation (timing, loudness, round robins, which takes of a groove) while keeping the notes."},
+                    "order": {"description": "Section ids in play order, as a list or a string separated by spaces.", "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+                    "ending": {"type": "string", "description": "ring (a last chord rings out, default), stop (dead stop after the last bar) or fade (fades over the last section)."}
+                }),
+                &[],
+            ),
+        },
+        ToolDef {
+            name: "set_section",
+            description: "Creates a section or changes one: bars, tempo, meter and chords. A new section is appended to the order unless you set the order yourself. `copy_from` starts it as a copy of another section (all its parts), which is the quick way to make a second verse or a bigger last chorus.",
+            schema: schema(
+                json!({
+                    "section": sec,
+                    "bars": {"type": "integer", "description": "1 to 64."},
+                    "tempo": {"type": "number", "description": "bpm, 40 to 260. Sections may differ."},
+                    "meter": {"type": "string", "description": "e.g. 4/4, 3/4, 6/8, 12/8."},
+                    "chords": {"type": "string", "description": "One entry per bar separated by '|', e.g. 'E | C#m | A | B'. Several chords in a bar share it evenly ('A B'); '.' holds the previous chord for a beat share ('C#m . . B' = three beats C#m, one B); '%' repeats the previous bar; 'N.C.' is no chord. The bars repeat when the list is shorter than the section. Names: C, Cm, C7, Cmaj7, Cm7, C9, C6, Csus4, Cdim, C5 (power chord), C/G (bass note)..."},
+                    "copy_from": {"type": "string", "description": "An existing section id to copy everything from first."},
+                    "rename": {"type": "string", "description": "A new id for this section; the order follows."}
+                }),
+                &[],
+            ),
+        },
+        ToolDef {
+            name: "find_grooves",
+            description: "Searches 1,150 real drummers' recorded grooves by words (style, tempo, feel: 'rock 120 driving', 'half time ballad 70', 'bossa', 'shuffle', 'funk busy'). Returns ids to give set_drums. A recorded groove plays as the drummer played it, which is what makes the drums sound human.",
+            schema: schema(json!({"words": {"type": "string"}, "n": {"type": "integer", "description": "How many, default 8."}}), &["words"]),
+        },
+        ToolDef {
+            name: "set_drums",
+            description: "Sets a section's drums. Give a recorded groove (`groove` id from find_grooves, or `words` to pick the best match), or a `tab` you write. Then shape it: `edits` (half time, double time, ride, simpler, busier, swing, softer), `fill` (end: a fill in the last bar before a different section, default; none; every 4), `crash` on the downbeat after another section, `intensity` 0 to 1 (how hard: verse 0.5, chorus 0.8), and the feel (`tightness`, `dynamics`, `feel`, each 0 to 1). Only what you give changes.",
+            schema: schema(
+                json!({
+                    "section": sec,
+                    "groove": {"type": "string", "description": "A groove id from find_grooves."},
+                    "words": {"type": "string", "description": "Words to find a groove with, used when no id is given."},
+                    "start_bar": {"type": "integer", "description": "Where in the recording to start (bars from 0)."},
+                    "tab": {"type": "string", "description": "A drum tab: header 'tempo 120 meter 4/4 grid 4 bars 1' then rows like 'HH|x-x-x-x-x-x-x-x-|', 'SN|----X-------X---|', 'BD|X-------X-x-----|' (x hit, X accent, g ghost). The tab loops over the section and is humanised in the song's style."},
+                    "edits": {"description": "Edits in order, as a list or a string separated by commas.", "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+                    "fill": {"type": "string"},
+                    "crash": {"type": "boolean"},
+                    "intensity": {"type": "number"},
+                    "tightness": {"type": "number"},
+                    "dynamics": {"type": "number"},
+                    "feel": {"type": "number"},
+                    "level_db": level
+                }),
+                &["section"],
+            ),
+        },
+        ToolDef {
+            name: "set_bass",
+            description: "Sets a section's bass. A `style` plays the chords' roots and passing notes locked to the kick drum (root8 eighths, root5, walking, bossa, funk16, onedrop, halftime, waltz), or write `notes` yourself. Only what you give changes.",
+            schema: schema(
+                json!({
+                    "section": sec,
+                    "style": {"type": "string"},
+                    "notes": notes,
+                    "follow_kick": {"type": "boolean", "description": "Place notes with the kick drum (default true). root8, root5, walking and waltz keep their own pulse when the kick is too sparse for it (under 3 notes a bar, as over a half-time groove)."},
+                    "busier": {"type": "boolean"},
+                    "simpler": {"type": "boolean"},
+                    "octave_jumps": {"type": "boolean"},
+                    "octave": {"type": "integer", "description": "Octaves up (1) or down (-1) from where the style sits (around E1 to E3); also moves written notes."},
+                    "vel": {"type": "integer", "description": "How hard, 1 to 127 (default 90). Written notes are scaled by vel/90. Changes the tone more than the loudness; for loudness use level_db."},
+                    "level_db": level
+                }),
+                &["section"],
+            ),
+        },
+        ToolDef {
+            name: "set_part",
+            description: "Sets a section's guitar, keys or lead part: a comping pattern played over the chords (`comp`), written `notes`, or both. `instrument` picks the sound (guitar, keys = electric piano, organ, lead). Only what you give changes. get_song_options lists the patterns.",
+            schema: schema(
+                json!({
+                    "section": sec,
+                    "part": {"type": "string", "description": "guitar, keys or lead (the three mixer channels)."},
+                    "instrument": {"type": "string"},
+                    "comp": {"type": "string", "description": "A pattern name, or '' for none."},
+                    "notes": notes,
+                    "vel": {"type": "integer", "description": "How hard, 1 to 127 (default 90). Written notes are scaled by vel/90. Changes the tone more than the loudness; for loudness use level_db."},
+                    "level_db": level,
+                    "octave": {"type": "integer", "description": "Moves the comping up or down by octaves (-2 to 2)."}
+                }),
+                &["section", "part"],
+            ),
+        },
+        ToolDef {
+            name: "set_take",
+            description: "Places a recorded take (a WAV file: a guitar part, a sung or played line) into a section, playing into one lane (guitar, lead, bass, keys or voice) from a bar of the section. It plays as recorded, so it should have been played at the section's tempo. Give `take` (an id) to change one already placed; only what you give changes. A take sits beside the section's written parts; remove the part with remove_from_song if the take replaces it.",
+            schema: schema(
+                json!({
+                    "section": sec,
+                    "take": {"type": "string", "description": "The take's id (new or existing), e.g. gtr1."},
+                    "lane": {"type": "string", "description": "guitar, lead, bass, keys or voice (a lane for sung takes)."},
+                    "file": {"type": "string", "description": "The WAV, relative to the session folder (e.g. takes/t3.wav) or absolute. Mono or stereo, any rate."},
+                    "at_bar": {"type": "number", "description": "Where it starts, in bars from the section's first downbeat (0 = bar 1; 2.5 = half way through bar 3)."},
+                    "src_start_s": {"type": "number", "description": "Where in the file to start, seconds (to skip a count-in)."},
+                    "len_bars": {"type": "number", "description": "How many bars it plays; default the whole file, or to the section's end when looped."},
+                    "looped": {"type": "boolean", "description": "Repeat it as a loop of whole bars (the file's length rounded to bars), with crossfaded joins."},
+                    "gain_db": {"type": "number"},
+                    "name": {"type": "string", "description": "What it is, e.g. 'rhythm guitar take 2'."}
+                }),
+                &["section"],
+            ),
+        },
+        ToolDef {
+            name: "remove_from_song",
+            description: "Removes a part from a section (`part`: drums, bass, guitar, keys or lead), a recorded take (`take`: its id), or the whole section (neither), which also takes it out of the order.",
+            schema: schema(json!({"section": sec, "part": {"type": "string"}, "take": {"type": "string"}}), &["section"]),
+        },
+        ToolDef {
+            name: "undo_song",
+            description: "Goes back to the song before the last change (every version is kept). Give `rev` to go to a particular version; get_song shows the current one.",
+            schema: schema(json!({"rev": {"type": "integer"}}), &[]),
+        },
+        ToolDef {
+            name: "accept_song",
+            description: "Marks the current song version as accepted. A song change by an agent is a draft until then: it plays at once, and the version the human last accepted is remembered (get_song shows a pending draft and what changed). Normally the human decides this by listening: call it yourself only when the human asked you to, or when your instructions say to accept on your own.",
+            schema: schema(json!({}), &[]),
+        },
+        ToolDef {
+            name: "reject_song",
+            description: "Throws away the pending song draft: the song goes back to the version the human last accepted, saved as a new version (undo_song brings the draft back).",
+            schema: schema(json!({}), &[]),
+        },
+        ToolDef {
+            name: "render_song",
+            description: "Plays the band straight through the song (or only `sections`) through the session's block chains and the master. Returns measurements per section with the level of each part as heard (after its blocks and mixer level), one picture (the spectrogram with section borders, a lane per part showing where it plays, and loudness per section) and writes the WAV to the session's renders folder. Also the balance: octave bands against pink noise, bass against kick below 120 Hz, loudness jumps between sections.",
+            schema: schema(
+                json!({"sections": {"description": "Only these sections, in song order (a list or a string separated by spaces).", "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}, "name": {"type": "string", "description": "A name for the WAV file."}}),
+                &[],
+            ),
+        },
+        ToolDef {
+            name: "set_song_loop",
+            description: "Makes one section of the song the loop that blocks are built, measured and checked against (instead of the standard loop). Give '' to go back to the standard loop; set_loop does that too.",
+            schema: schema(json!({"section": sec}), &["section"]),
+        },
+        ToolDef {
+            name: "get_song_events",
+            description: "Every note and drum hit the band will play, as data, without rendering audio (fast; for drawing a timeline or checking the arrangement). Sections in play order with start times; per lane (kick, snare, hats, cymbals, toms, bass, guitar, keys, lead) the events with time, length, key and velocity. Give `since` (a song version) to learn which sections changed after it. The events are in the answer's data: on the command line run `sj call --json get_song_events '{}'` to print them; get_song with `grid` shows a section as text.",
+            schema: schema(json!({"since": {"type": "integer", "description": "A song version to compare with."}}), &[]),
+        },
+        ToolDef {
+            name: "export_song_wav",
+            description: "Renders the song through the session's chains and writes it (or the part from `start_s` lasting `len_s` seconds) to a WAV, in the session's renders folder or at `path`. Returns the path. `bypass` leaves some blocks out (a list of block ids, or true for all) without changing the session. Brings the song to -16 LUFS unless `loudness` says otherwise, and reports the balance against pink, bass against kick and loudness per section. Use render_song to also get measurements and the picture.",
+            schema: schema(json!({"start_s": {"type": "number"}, "len_s": {"type": "number"}, "name": {"type": "string"}, "path": {"type": "string", "description": "Where to write the WAV (absolute, or relative to the session folder); folders are made. Default renders/<name>.wav."}, "bypass": crate::tools::bypass_schema(), "loudness": {"description": "Target loudness in LUFS over the whole song (default -16; the peak stays under -1 dBFS), or \"as is\" to keep the level.", "anyOf": [{"type": "number"}, {"type": "string"}]}, "gain_db": {"type": "number", "description": "Use this gain (dB) instead of a loudness target, e.g. to match an export made before."}}), &[]),
+        },
+        ToolDef {
+            name: "part_for_playing",
+            description: "A part the band plays (bass, guitar, keys or lead) in one section, written out for the person to play it themselves: a chord chart (one cell per bar), tab on a sixteenth grid (bass tab for bass; guitar tab in standard tuning for guitar, lead and keys) and a one-line summary. Uses what the band really plays the first time through the section, so a bass style or a comping pattern comes out as notes too. Read-only; hand the text to the person as it is (it is fixed-width).",
+            schema: schema(json!({"section": sec, "lane": {"type": "string", "description": "bass, guitar, keys or lead."}}), &["section", "lane"]),
+        },
+        ToolDef {
+            name: "get_song_options",
+            description: "Lists the instruments, comping patterns and bass styles a song can use.",
+            schema: schema(json!({}), &[]),
+        },
+    ]
+}
+
+/// A song tool run for the caller named in `as` (or "agent").
+pub fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
+    let who = s(a, "as").unwrap_or_else(|| "agent".to_string());
+    call_by(ctx, name, a, &who)
+}
+
+/// A song tool run for `who` ("human" changes move the accepted version along).
+pub fn call_by(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
+    let before = store::load(&ctx.session.dir).ok().flatten().map(|s| s.rev).unwrap_or(0);
+    let mut out = match name {
+        "accept_song" => return accept_song(ctx, who),
+        "reject_song" => return reject_song(ctx),
+        _ => call_inner(ctx, name, a)?,
+    };
+    let after = store::load(&ctx.session.dir).ok().flatten().map(|s| s.rev).unwrap_or(0);
+    if after != before {
+        song::draft::after_change(&ctx.session.dir, before, after, who)?;
+    }
+    if after != before || matches!(name, "get_song" | "render_song") {
+        if let Some((d, _)) = song::draft::pending(&ctx.session.dir)? {
+            out.text.push_str(&format!("\n{}", song::draft::line(&d)));
+        }
+    }
+    Ok(out)
+}
+
+fn accept_song(ctx: &mut Ctx, who: &str) -> Result<Out> {
+    let pend = song::draft::pending(&ctx.session.dir)?;
+    let (old, now) = song::draft::accept(&ctx.session.dir)?;
+    let what = pend.and_then(|(d, _)| d["changes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("; "))).unwrap_or_default();
+    let text = if old == now {
+        format!("Song version {now} was already the accepted one.")
+    } else {
+        format!("Song version {now} is accepted (it was {old}){}.{}", if who == "human" { "" } else { " — accepted by an agent" }, if what.is_empty() { String::new() } else { format!("\nKept: {what}") })
+    };
+    Ok(Out { text, data: Some(json!({"accepted_rev": now, "was": old})), ..Default::default() })
+}
+
+fn reject_song(ctx: &mut Ctx) -> Result<Out> {
+    let pend = song::draft::pending(&ctx.session.dir)?;
+    let (draft, song) = song::draft::reject(&ctx.session.dir)?;
+    let ch = pend.map(|(d, _)| d["changes"].clone()).unwrap_or(Value::Null);
+    Ok(Out {
+        text: format!("The draft (version {draft}) is rejected: the song is back to the accepted version, saved as version {}. undo_song brings the draft back.\n{}", song.rev, song_line(&song)),
+        data: Some(json!({"rev": song.rev, "rejected_rev": draft, "undone": ch})),
+        ..Default::default()
+    })
+}
+
+fn call_inner(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
+    match name {
+        "get_song" => get(ctx, a),
+        "get_song_events" => events(ctx, a),
+        "part_for_playing" => part_for_playing(ctx, a),
+        "export_song_wav" => export(ctx, a),
+        "get_song_options" => Ok(ok(options())),
+        "find_grooves" => find(a),
+        "undo_song" => undo(ctx, a),
+        "render_song" => render(ctx, a),
+        "set_song_loop" => set_loop(ctx, a),
+        _ => change(ctx, name, a),
+    }
+}
+
+/// A WAV path the caller asked for: absolute, or relative to the session folder; its
+/// folder is made and ".wav" is added when missing.
+/// Keeps the newest `keep` WAVs that this tool named itself (`<prefix><rev>-<ms>.wav`)
+/// and deletes older ones; a file with any other name (one the caller chose) is never touched.
+fn prune_renders(dir: &std::path::Path, prefix: &str, just_wrote: &std::path::Path, keep: usize) -> usize {
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            let rest = n.strip_prefix(prefix)?.strip_suffix(".wav")?;
+            let mut parts = rest.split('-');
+            let ok = parts.next()?.chars().all(|c| c.is_ascii_digit()) && parts.next()?.chars().all(|c| c.is_ascii_digit()) && parts.next().is_none();
+            ok.then(|| (e.metadata().and_then(|m| m.modified()).ok().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut n = 0;
+    for (_, f) in files.into_iter().skip(keep) {
+        if f != just_wrote && std::fs::remove_file(&f).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+pub fn out_path(session: &std::path::Path, p: &str) -> Result<std::path::PathBuf> {
+    let p: std::path::PathBuf = match p.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(rest)).unwrap_or_else(|| p.into()),
+        None => p.into(),
+    };
+    let mut path = if p.is_absolute() { p } else { session.join(p) };
+    if path.extension().is_none() {
+        path.set_extension("wav");
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("cannot make the folder {}", d.display()))?;
+    }
+    Ok(path)
+}
+
+fn check_level(a: &Value) -> Result<()> {
+    if let Some(v) = a.get("level_db").filter(|v| !v.is_null()) {
+        let d = v.as_f64().ok_or_else(|| anyhow!("level_db is a number of dB, e.g. -3"))?;
+        if !(-40.0..=12.0).contains(&d) {
+            bail!("level_db runs from -40 to +12 dB (got {d})");
+        }
+    }
+    Ok(())
+}
+
+fn ok(text: impl Into<String>) -> Out {
+    Out { text: text.into(), ..Default::default() }
+}
+
+fn s(a: &Value, k: &str) -> Option<String> {
+    a.get(k).and_then(|v| v.as_str()).map(|x| x.trim().to_string())
+}
+
+fn list(a: &Value, k: &str) -> Option<Vec<String>> {
+    match a.get(k)? {
+        Value::String(t) => Some(t.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).map(String::from).collect()),
+        Value::Array(v) => Some(v.iter().filter_map(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()),
+        _ => None,
+    }
+}
+
+fn load(ctx: &Ctx) -> Result<Option<Song>> {
+    store::load(&ctx.session.dir)
+}
+
+fn need(ctx: &Ctx) -> Result<Song> {
+    load(ctx)?.ok_or_else(|| anyhow!("there is no song yet. Start with set_song (title, key, style) and set_section for each section"))
+}
+
+fn new_song() -> Song {
+    Song { title: "Untitled".into(), key: "E".into(), style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None }
+}
+
+fn sec_mut<'a>(song: &'a mut Song, id: &str) -> Result<&'a mut Section> {
+    let ids: Vec<String> = song.sections.iter().map(|s| s.id.clone()).collect();
+    song.section_mut(id).ok_or_else(|| anyhow!("no section '{id}'. Sections: {}. Create it with set_section first", if ids.is_empty() { "none yet".into() } else { ids.join(", ") }))
+}
+
+/// Lays the given keys of `a` over a part's JSON, so only what is given changes.
+fn overlay<T: serde::Serialize + serde::de::DeserializeOwned>(old: Option<&T>, a: &Value, keys: &[&str], what: &str) -> Result<T> {
+    let mut v = match old {
+        Some(o) => serde_json::to_value(o)?,
+        None => Value::Object(Map::new()),
+    };
+    for k in keys {
+        if let Some(x) = a.get(*k) {
+            if x.is_null() {
+                v.as_object_mut().unwrap().remove(*k);
+            } else {
+                v[*k] = x.clone();
+            }
+        }
+    }
+    serde_json::from_value(v).map_err(|e| anyhow!("the {what} settings do not fit: {e}"))
+}
+
+fn change(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
+    let mut song = match load(ctx)? {
+        Some(s) => s,
+        None if matches!(name, "set_song" | "set_section") => new_song(),
+        None => return Err(need(ctx).unwrap_err()),
+    };
+    let id = s(a, "section").unwrap_or_default();
+    if name != "set_song" && id.is_empty() {
+        bail!("give `section`, the name of the section to make or change (for example \"verse\")");
+    }
+    check_level(a)?;
+    let (note, next) = match name {
+        "set_song" => set_song(&mut song, a)?,
+        "set_section" => set_section(&mut song, &id, a)?,
+        "set_drums" => set_drums(&mut song, &id, a)?,
+        "set_bass" => set_bass(&mut song, &id, a)?,
+        "set_part" => set_part(&mut song, &id, a)?,
+        "set_take" => set_take(&mut song, &id, a, &ctx.session.dir)?,
+        "remove_from_song" => remove(&mut song, &id, a)?,
+        other => bail!("no song tool named '{other}'"),
+    };
+    let song = store::save(&ctx.session.dir, song, &note)?;
+    // Only what changed: the section that was touched, or the song line.
+    let shown = s(a, "rename").filter(|r| !r.is_empty() && name == "set_section").unwrap_or(id.clone());
+    let body = match song.section(&shown) {
+        Some(sec) if name != "set_song" => section_text(sec, song.dir.as_deref()),
+        _ => song_line(&song),
+    };
+    let mut text = format!("{note} (song version {}).\n{body}", song.rev);
+    if matches!(name, "set_section" | "set_song") {
+        text.push_str(&check_text(&song));
+    }
+    if !next.is_empty() {
+        text.push_str(&format!("\nNext: {next}"));
+    }
+    Ok(ok(text))
+}
+
+fn set_song(song: &mut Song, a: &Value) -> Result<(String, String)> {
+    let mut did = vec![];
+    if let Some(t) = s(a, "title") {
+        song.title = t;
+        did.push("title");
+    }
+    if let Some(k) = s(a, "key") {
+        let tonic = k.split_whitespace().next().unwrap_or("");
+        song::theory::parse_chord(tonic).map_err(|_| anyhow!("'{k}' is not a key; write E, A minor, Bb, F# major"))?;
+        song.key = k;
+        did.push("key");
+    }
+    if let Some(t) = s(a, "style") {
+        song.style = t.to_lowercase();
+        did.push("style");
+    }
+    if let Some(n) = a.get("seed").and_then(|v| v.as_u64()) {
+        song.seed = n;
+        did.push("seed");
+    }
+    if let Some(e) = s(a, "ending") {
+        if !["ring", "stop", "fade"].contains(&e.as_str()) {
+            bail!("ending is ring, stop or fade");
+        }
+        song.ending = e;
+        did.push("ending");
+    }
+    if let Some(o) = list(a, "order") {
+        for id in &o {
+            if song.section(id).is_none() {
+                bail!("the order names '{id}' but there is no such section. Create it with set_section, or use one of: {}", ids(song));
+            }
+        }
+        song.order = o;
+        did.push("order");
+    }
+    if did.is_empty() {
+        bail!("nothing to set: give title, key, style, seed, order or ending");
+    }
+    let next = if song.sections.is_empty() { "create the sections with set_section (bars, tempo, chords)" } else { "render_song to hear the change" };
+    Ok((format!("Set the song's {}", did.join(", ")), next.into()))
+}
+
+fn ids(song: &Song) -> String {
+    song.sections.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// What a section holds, in words ("chords, drums, bass, guitar, levels").
+fn copied_text(sec: Option<&Section>) -> String {
+    let Some(sec) = sec else { return String::new() };
+    let mut w: Vec<String> = vec![];
+    if !sec.chords.is_empty() {
+        w.push("chords".into());
+    }
+    if sec.drums.is_some() {
+        w.push("drums".into());
+    }
+    if sec.bass.is_some() {
+        w.push("bass".into());
+    }
+    for k in sec.parts.keys() {
+        w.push(k.clone());
+    }
+    if !sec.takes.is_empty() {
+        w.push("takes".into());
+    }
+    let lv = sec.drums.as_ref().map(|d| d.level_db != 0.0).unwrap_or(false) || sec.bass.as_ref().map(|b| b.level_db != 0.0).unwrap_or(false) || sec.parts.values().any(|p| p.level_db != 0.0) || sec.takes.iter().any(|t| t.gain_db != 0.0);
+    if lv {
+        w.push("part levels (level_db and take gain: the copy starts with the same boosts and cuts)".into());
+    }
+    if w.is_empty() { String::new() } else { format!(": {}", w.join(", ")) }
+}
+
+/// A tempo for text: at most one decimal ("117.1", "120").
+pub fn bpm(t: f64) -> String {
+    let r = (t * 10.0).round() / 10.0;
+    if (r - r.round()).abs() < 1e-9 { format!("{}", r as i64) } else { format!("{r:.1}") }
+}
+
+/// The tempo most sections of the order have (ties: the first one).
+fn common_tempo(song: &Song) -> Option<f64> {
+    let mut counts: Vec<(f64, usize)> = vec![];
+    for id in &song.order {
+        if let Some(sec) = song.section(id) {
+            match counts.iter_mut().find(|(t, _)| (*t - sec.tempo).abs() < 0.01) {
+                Some(c) => c.1 += 1,
+                None => counts.push((sec.tempo, 1)),
+            }
+        }
+    }
+    counts.iter().fold(None, |best: Option<(f64, usize)>, c| if best.map(|b| c.1 > b.1).unwrap_or(true) { Some(*c) } else { best }).map(|b| b.0)
+}
+
+/// Things worth a look in the order, one plain line each: parts with nothing in them, and tempos
+/// that jump by more than 15% from both neighbours.
+pub fn check_lines(song: &Song) -> Vec<String> {
+    let mut out = vec![];
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, id) in song.order.iter().enumerate() {
+        let Some(sec) = song.section(id) else { continue };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let has_parts = !sec.parts.is_empty() || !sec.takes.is_empty();
+        let mut missing = vec![];
+        if sec.chords.trim().is_empty() {
+            missing.push("chords");
+        }
+        if sec.drums.is_none() && !sec.takes.iter().any(|t| t.lane == "drums") {
+            missing.push("drums");
+        }
+        if sec.bass.is_none() && !sec.takes.iter().any(|t| t.lane == "bass") {
+            missing.push("bass");
+        }
+        if sec.chords.trim().is_empty() {
+            let silent: Vec<&str> = [("bass", sec.bass.as_ref().map(|b| b.notes.is_empty()).unwrap_or(false)), ("guitar", sec.parts.get("guitar").map(|p| p.notes.is_empty()).unwrap_or(false)), ("keys", sec.parts.get("keys").map(|p| p.notes.is_empty()).unwrap_or(false)), ("lead", sec.parts.get("lead").map(|p| p.notes.is_empty()).unwrap_or(false))].into_iter().filter(|x| x.1).map(|x| x.0).collect();
+            if !silent.is_empty() {
+                out.push(format!("'{id}': the {} will be silent until the section has chords (set_section chords) or the part has written notes.", silent.join(" and the ")));
+            }
+        }
+        if missing.len() == 3 && !has_parts {
+            out.push(format!("'{id}' has nothing in it yet (no chords, drums, bass or other parts)."));
+        } else if !missing.is_empty() {
+            out.push(format!("'{id}' has no {}.", missing.join(", no ")));
+        }
+        let near = |j: Option<usize>| j.and_then(|j| song.order.get(j)).and_then(|o| song.section(o)).map(|o| o.tempo);
+        let (p, n) = (near(i.checked_sub(1)), near(Some(i + 1)));
+        let far = |o: Option<f64>| o.map(|t| (sec.tempo - t).abs() / t > 0.15);
+        let nb: Vec<bool> = [far(p), far(n)].into_iter().flatten().collect();
+        if !nb.is_empty() && nb.iter().all(|x| *x) {
+            let side: Vec<String> = [p, n].iter().flatten().map(|t| format!("{t} bpm")).collect();
+            out.push(format!("'{id}' is at {} bpm but its neighbours are at {}: more than 15% apart. Set tempo if that is not meant.", bpm(sec.tempo), side.join(" and ")));
+        }
+    }
+    out
+}
+
+fn check_text(song: &Song) -> String {
+    let l = check_lines(song);
+    if l.is_empty() { String::new() } else { format!("\nCheck:\n{}", l.iter().map(|x| format!("  - {x}")).collect::<Vec<_>>().join("\n")) }
+}
+
+fn set_section(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
+    let mut did = vec![];
+    if song.section(id).is_none() {
+        let mut sec = match s(a, "copy_from") {
+            Some(from) => song.section(&from).cloned().ok_or_else(|| anyhow!("no section '{from}' to copy. Sections: {}", ids(song)))?,
+            None => {
+                // A new section sits next to the last part of the order: it takes that tempo and meter,
+                // else the most common tempo of the order. The answer says which.
+                let mut n = Section::new(id);
+                if a.get("tempo").is_none() {
+                    let neighbour = song.order.last().and_then(|o| song.section(o)).or(song.sections.last());
+                    if let Some(last) = neighbour {
+                        n.tempo = last.tempo;
+                        n.meter = last.meter;
+                        did.push(format!("took {} bpm from '{}', the part it sits next to", bpm(last.tempo), last.id));
+                    } else if let Some(t) = common_tempo(song) {
+                        n.tempo = t;
+                        did.push(format!("took {} bpm, the most common tempo in the song", bpm(t)));
+                    }
+                }
+                n
+            }
+        };
+        sec.id = id.to_string();
+        let copied = if s(a, "copy_from").is_some() { format!("; copied from '{}' ({}; tempo {} bpm kept, set tempo to change it)", s(a, "copy_from").unwrap_or_default(), copied_text(Some(&sec)).trim_start_matches(": "), bpm(sec.tempo)) } else { String::new() };
+        song.sections.push(sec);
+        song.order.push(id.to_string());
+        did.insert(0, format!("created section '{id}' and added it to the end of the order{copied}"));
+    } else if let Some(from) = s(a, "copy_from") {
+        let src = song.section(&from).cloned().ok_or_else(|| anyhow!("no section '{from}' to copy. Sections: {}", ids(song)))?;
+        let sec = sec_mut(song, id)?;
+        *sec = Section { id: id.to_string(), ..src };
+        did.push(format!("copied '{from}' into '{id}'{}", copied_text(song.section(id))));
+    }
+    let sec = sec_mut(song, id)?;
+    if let Some(n) = a.get("bars").and_then(|v| v.as_u64()) {
+        if !(1..=64).contains(&n) {
+            bail!("bars runs from 1 to 64");
+        }
+        sec.bars = n as u32;
+        did.push(format!("{n} bars"));
+    }
+    if let Some(t) = a.get("tempo").and_then(|v| v.as_f64()) {
+        if !(40.0..=260.0).contains(&t) {
+            bail!("tempo runs from 40 to 260 bpm");
+        }
+        sec.tempo = t;
+        did.push(format!("{t} bpm"));
+    }
+    if let Some(m) = s(a, "meter") {
+        let (n, d) = m.split_once('/').ok_or_else(|| anyhow!("meter is written like 4/4, 3/4 or 6/8"))?;
+        let (n, d): (u8, u8) = (n.trim().parse().map_err(|_| anyhow!("meter is written like 4/4"))?, d.trim().parse().map_err(|_| anyhow!("meter is written like 4/4"))?);
+        if !(1..=15).contains(&n) || ![2, 4, 8, 16].contains(&d) {
+            bail!("meter: 1 to 15 beats over 2, 4, 8 or 16");
+        }
+        sec.meter = [n, d];
+        did.push(format!("meter {m}"));
+    }
+    if let Some(c) = s(a, "chords") {
+        model::parse_chord_bars(&c).context("the chords cannot be read; write one bar per '|', e.g. 'E | C#m | A B | %'")?;
+        sec.chords = c;
+        did.push("chords".into());
+    }
+    if let Some(r) = s(a, "rename") {
+        if r != id {
+            if song.section(&r).is_some() {
+                bail!("there is already a section '{r}'");
+            }
+            sec_mut(song, id)?.id = r.clone();
+            for o in &mut song.order {
+                if o == id {
+                    *o = r.clone();
+                }
+            }
+            did.push(format!("renamed to '{r}'"));
+        }
+    }
+    if did.is_empty() {
+        bail!("nothing to set: give bars, tempo, meter, chords, copy_from or rename");
+    }
+    let sec = song.section(&s(a, "rename").unwrap_or(id.to_string())).unwrap();
+    let mut next = vec![];
+    if sec.chords.is_empty() {
+        next.push("give it chords");
+    }
+    if sec.drums.is_none() {
+        next.push("set_drums");
+    }
+    if sec.bass.is_none() {
+        next.push("set_bass");
+    }
+    if sec.parts.is_empty() {
+        next.push("set_part for guitar or keys");
+    }
+    let next = if next.is_empty() { "render_song".to_string() } else { next.join(", ") };
+    Ok((format!("Section '{}': {}", sec.id, did.join(", ")), next))
+}
+
+fn set_drums(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
+    let mut a = a.clone();
+    let edits = match a.get("edits") {
+        Some(Value::String(t)) => Some(t.split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>()),
+        _ => list(&a, "edits"),
+    };
+    if let Some(e) = edits {
+        a["edits"] = json!(e);
+    }
+    // A new source replaces the others.
+    let sec = sec_mut(song, id)?;
+    let mut old = sec.drums.clone();
+    if let Some(o) = &mut old {
+        if a.get("groove").is_some() || a.get("words").is_some() {
+            o.tab = None;
+            if a.get("groove").is_none() {
+                o.groove = None;
+                o.start_bar = None;
+            } else if a.get("words").is_none() {
+                o.words.clear();
+            }
+        }
+        if a.get("tab").is_some() {
+            o.groove = None;
+            o.words.clear();
+        }
+    }
+    // Words with no id: the best-matching recorded groove in the section's meter is picked.
+    let mut picked: Option<String> = None;
+    if a.get("groove").is_none() && a.get("tab").is_none() {
+        if let Some(w) = s(&a, "words").filter(|w| !w.trim().is_empty()) {
+            let (meter, tempo) = {
+                let sec = song.section(id).ok_or_else(|| anyhow!("no section '{id}'"))?;
+                ((sec.meter[0], sec.meter[1]), sec.tempo)
+            };
+            let has_tempo = w.split_whitespace().any(|x| x.parse::<f64>().is_ok());
+            let q = if has_tempo { w.clone() } else { format!("{w} {tempo:.0}") };
+            let found = find(&json!({"words": q, "n": 12}))?;
+            let ix = song::perform::index()?;
+            let ids: Vec<String> = found.data.as_ref().and_then(|d| d.as_array()).map(|v| v.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect()).unwrap_or_default();
+            let best = ids.into_iter().find(|g| ix.find(g).map(|f| (f.meter.0, f.meter.1) == meter).unwrap_or(false));
+            match best {
+                Some(g) => {
+                    a["groove"] = json!(g);
+                    picked = Some(format!("Picked groove '{g}' for the words '{w}' (find_grooves lists others)."));
+                }
+                None => bail!("no recorded groove in {}/{} matches '{w}'. Try plainer words (a style and a feel), or write a `tab`", meter.0, meter.1),
+            }
+        }
+    }
+    if let Some(t) = s(&a, "tab") {
+        band::tab::from_tab(&t).context("the tab cannot be read; start with a header like 'tempo 120 meter 4/4 grid 4 bars 1' and rows like 'BD|X-------X-------|'")?;
+    }
+    if let Some(g) = s(&a, "groove") {
+        let ix = song::perform::index()?;
+        if ix.find(&g).is_none() {
+            bail!("no groove with id '{g}'. Find one with find_grooves");
+        }
+    }
+    let part: DrumPart = overlay(old.as_ref(), &a, &["groove", "words", "start_bar", "tab", "edits", "fill", "crash", "intensity", "tightness", "dynamics", "feel", "level_db"], "drum")?;
+    if part.groove.is_none() && part.words.is_empty() && part.tab.is_none() {
+        bail!("the drums need a groove id, words to find one, or a tab");
+    }
+    let sec = sec_mut(song, id)?;
+    sec.drums = Some(part);
+    // Show what the drummer will play.
+    let sec = song.section(id).unwrap();
+    let (p, notes) = song::perform::section_drums(song, sec, sec.drums.as_ref().unwrap(), 0, false, false, song.seed).context("these drums cannot be played")?;
+    let mut note = format!("Drums for '{id}' set");
+    if let Some(p) = &picked {
+        note = format!("{p} {note}");
+    }
+    if !notes.is_empty() {
+        note.push_str(&format!(" ({})", notes.join("; ")));
+    }
+    let _ = p;
+    Ok((note, "get_song with this section shows the drums as a tab; set_bass so the bass locks to the kick".into()))
+}
+
+fn set_bass(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
+    let sec = sec_mut(song, id)?;
+    let mut a = a.clone();
+    if let Some(st) = s(&a, "style") {
+        let styles = band::bass::builtin_styles();
+        if !st.is_empty() && !styles.iter().any(|x| x.name == st) {
+            bail!("no bass style '{st}'. Styles: {}", styles.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        a["style"] = if st.is_empty() { Value::Null } else { json!(st) };
+    }
+    if let Some(t) = s(&a, "notes") {
+        a["notes"] = json!(model::parse_notes(&t, sec)?);
+    }
+    let part: BassPart = overlay(sec.bass.as_ref(), &a, &["style", "notes", "follow_kick", "busier", "simpler", "octave_jumps", "octave", "vel", "level_db"], "bass")?;
+    let mut what = if !part.notes.is_empty() { format!("{} written notes{}", part.notes.len(), notes_echo(&part.notes, sec, "bass")) } else { format!("style {}", part.style.as_deref().unwrap_or("root8")) };
+    if part.notes.is_empty() && sec.chords.trim().is_empty() {
+        what.push_str(&format!(". Saved, but the bass is silent in '{id}' until the section has chords (set_section chords) or the bass has written notes"));
+    }
+    sec.bass = Some(part);
+    Ok((format!("Bass for '{id}': {what}"), "render_song, or set_part for guitar and keys".into()))
+}
+
+/// The section as text: per bar, a sixteenth grid with a row per lane, from the
+/// performance itself (the first time the section plays), so it shows exactly what will sound.
+fn grid_text(song: &Song, id: &str, bars: Option<&str>) -> Result<String> {
+    let sec = song.section(id).ok_or_else(|| anyhow!("no section '{id}'. Sections: {}", ids(song)))?;
+    let perf = song::perform::perform(song)?;
+    let Some(p) = perf.placed.iter().find(|p| p.id == id) else {
+        bail!("section '{id}' is not in the order, so it never plays; add it with set_song {{\"order\": ...}}");
+    };
+    let (b0, b1) = match bars {
+        None => (1, sec.bars.min(8)),
+        Some(r) => {
+            let r = r.trim();
+            let (x, y) = r.split_once('-').unwrap_or((r, r));
+            let x: u32 = x.trim().parse().map_err(|_| anyhow!("bars is like \"1-4\" or \"5\""))?;
+            let y: u32 = y.trim().parse().map_err(|_| anyhow!("bars is like \"1-4\" or \"5\""))?;
+            (x.max(1), y.min(sec.bars).max(x.max(1)))
+        }
+    };
+    let six = (sec.beat_ticks() / (TPQ / 4)).max(1) as usize; // sixteenths per beat
+    let per_bar = six * sec.meter[0] as usize;
+    let n = per_bar * sec.bars as usize;
+    let slot = |t: f64| -> Option<usize> {
+        let x = ((t - p.start_s) / sec.tick_s() / (TPQ / 4) as f64).round();
+        (x >= 0.0 && (x as usize) < n).then_some(x as usize)
+    };
+    const ROWS: [&str; 11] = ["kick", "snare", "hats", "cymbals", "toms", "bass", "guitar", "keys", "lead", "voice", "takes"];
+    let mut grid: BTreeMap<&str, Vec<char>> = ROWS.iter().map(|r| (*r, vec!['.'; n])).collect();
+    let mut used: std::collections::BTreeSet<&str> = Default::default();
+    for (h, d) in perf.drums.iter().zip(&perf.drum_beats) {
+        if d.0 != p.index {
+            continue;
+        }
+        let lane = drum_lane(h.key);
+        let Some(row) = grid.get_mut(lane) else { continue };
+        if let Some(i) = slot(h.time_s) {
+            let c = if h.vel >= 100 { 'X' } else if h.vel >= 55 { 'x' } else { 'o' };
+            let old = row[i];
+            if old == '.' || (old == 'o') || (old == 'x' && c == 'X') {
+                row[i] = c;
+            }
+            used.insert(lane);
+        }
+    }
+    let letter = |k: u8| -> char {
+        const L: [char; 12] = ['C', 'c', 'D', 'd', 'E', 'F', 'f', 'G', 'g', 'A', 'a', 'B'];
+        L[(k % 12) as usize]
+    };
+    let t1 = p.start_s + p.len_s;
+    for (voice, (_, notes)) in &perf.notes {
+        let lane = song::perform::lane_of(voice);
+        let Some(lane) = ROWS.iter().find(|r| **r == lane).copied() else { continue };
+        let row = grid.get_mut(lane).unwrap();
+        // Lowest note first so a chord shows its bottom note.
+        let mut ns: Vec<&inst::Note> = notes.iter().filter(|x| x.start_s >= p.start_s - 0.08 && x.start_s < t1).collect();
+        ns.sort_by(|a, b| b.key.cmp(&a.key));
+        for x in ns {
+            let Some(i) = slot(x.start_s) else { continue };
+            let end = slot(x.start_s + x.dur_s).unwrap_or(n).max(i + 1);
+            for j in i + 1..end.min(n) {
+                if row[j] == '.' {
+                    row[j] = '=';
+                }
+            }
+            row[i] = letter(x.key);
+            used.insert(lane);
+        }
+    }
+    for k in perf.takes.iter().filter(|k| k.start_s < t1 && k.start_s + k.dur_s > p.start_s) {
+        let row = grid.get_mut("takes").unwrap();
+        let i = slot(k.start_s.max(p.start_s)).unwrap_or(0);
+        let e = slot(k.start_s + k.dur_s).unwrap_or(n);
+        for j in i..e.min(n) {
+            row[j] = if j == i || (k.start_s + k.dur_s - p.start_s) < 0.0 { '[' } else { '~' };
+        }
+        used.insert("takes");
+    }
+    let track = sec.chord_track()?;
+    let mut t = format!(
+        "\n--- {id} as a grid (bars {b0}-{b1} of {}; one column per sixteenth, the first time it plays) ---\n\
+         Drums: X loud, x normal, o ghost. Notes: the letter of the note's pitch (lower case = sharp: c is C#, f is F#), \
+         '=' while it holds; a chord shows its lowest note. takes: [ start, ~ playing.\n",
+        sec.bars
+    );
+    let head: String = (0..per_bar).map(|i| if i % six == 0 { char::from_digit((i / six + 1) as u32 % 10, 10).unwrap() } else { ' ' }).collect();
+    for bar in b0..=b1 {
+        let at = (bar as u64 - 1) * sec.bar_ticks();
+        let chords: Vec<String> = track.iter().filter(|(t, _)| *t >= at && *t < at + sec.bar_ticks()).map(|(_, c)| c.name.clone()).collect();
+        let chord = if chords.is_empty() { model::chord_at(&track, at).map(|c| c.name.clone()).unwrap_or_default() } else { chords.join(" ") };
+        t.push_str(&format!("bar {bar}  {chord}\n  {:<7} {head}\n", ""));
+        let a = (bar as usize - 1) * per_bar;
+        for r in ROWS {
+            if used.contains(r) {
+                let row: String = grid[r][a..a + per_bar].iter().collect();
+                t.push_str(&format!("  {r:<7} {row}\n"));
+            }
+        }
+    }
+    Ok(t)
+}
+
+/// The first few written notes as understood, and the ones the instrument cannot play.
+fn notes_echo(notes: &[model::WNote], sec: &Section, instrument: &str) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let text = model::notes_text(notes, sec);
+    let items: Vec<&str> = text.split(", ").collect();
+    let mut t = format!("; read as: {}{}", items[..items.len().min(4)].join(", "), if items.len() > 4 { ", ...".to_string() } else { String::new() });
+    if let Ok(i) = inst::load(instrument) {
+        let (lo, hi) = i.range();
+        let bad: Vec<String> = notes
+            .iter()
+            .filter(|n| n.key < lo || n.key > hi)
+            .take(6)
+            .map(|n| format!("{} {}", model::pos_text(n.at, sec), song::theory::key_name(n.key)))
+            .collect();
+        if !bad.is_empty() {
+            t.push_str(&format!(
+                ". WARNING: outside the {instrument}'s range {}-{} (they will sound thin or wrong; move them by an octave): {}",
+                song::theory::key_name(lo),
+                song::theory::key_name(hi),
+                bad.join(", ")
+            ));
+        }
+    }
+    t
+}
+
+fn set_part(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
+    let name = s(a, "part").unwrap_or_default();
+    if !NOTE_PARTS.contains(&name.as_str()) {
+        bail!("part is guitar, keys or lead (drums and bass have their own tools)");
+    }
+    let sec = sec_mut(song, id)?;
+    let mut a = a.clone();
+    if let Some(i) = s(&a, "instrument") {
+        if !inst::list().iter().any(|(n, _)| *n == i) && inst::load(&i).is_err() {
+            bail!("no instrument '{i}'. Instruments: {}", inst::list().iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
+        }
+    }
+    if let Some(c) = s(&a, "comp") {
+        if !c.is_empty() && !COMPS.iter().any(|(n, _)| *n == c) {
+            bail!("no pattern '{c}'. Patterns: {}", COMPS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
+        }
+        a["comp"] = if c.is_empty() { Value::Null } else { json!(c) };
+    }
+    if let Some(t) = s(&a, "notes") {
+        a["notes"] = json!(model::parse_notes(&t, sec)?);
+    }
+    let mut old = sec.parts.get(&name).cloned();
+    if old.is_none() && a.get("instrument").is_none() {
+        a["instrument"] = json!(song::perform::default_instrument(&name));
+    }
+    if let Some(o) = &mut old {
+        if a.get("instrument").is_none() {
+            a["instrument"] = json!(o.instrument);
+        }
+    }
+    let part: NotePart = overlay(old.as_ref(), &a, &["instrument", "comp", "notes", "vel", "octave", "level_db"], &name)?;
+    if part.comp.is_none() && part.notes.is_empty() {
+        bail!("the {name} part needs a comping pattern (`comp`) or `notes`; to take it out use remove_from_song");
+    }
+    let what = format!("{}{}{}", part.instrument, part.comp.as_ref().map(|c| format!(", comping {c}")).unwrap_or_default(), if part.notes.is_empty() { String::new() } else { format!(", {} written notes{}", part.notes.len(), notes_echo(&part.notes, sec, &part.instrument)) });
+    sec.parts.insert(name.clone(), part);
+    Ok((format!("{name} for '{id}': {what}"), "render_song and look at the part lanes".into()))
+}
+
+fn set_take(song: &mut Song, id: &str, a: &Value, dir: &std::path::Path) -> Result<(String, String)> {
+    let tid = s(a, "take").filter(|t| !t.is_empty()).ok_or_else(|| anyhow!("give `take`, an id for the take (e.g. gtr1)"))?;
+    let sec = sec_mut(song, id)?;
+    let old = sec.takes.iter().find(|t| t.id == tid).cloned();
+    if old.is_none() && (s(a, "file").is_none() || s(a, "lane").is_none()) {
+        bail!("take '{tid}' is new in '{id}': give `file` (a WAV in the session folder, e.g. takes/t3.wav) and `lane` (guitar, lead, bass, keys or voice)");
+    }
+    let mut a = a.clone();
+    a["id"] = json!(tid);
+    let t: Take = overlay(old.as_ref(), &a, &["id", "lane", "file", "at_bar", "src_start_s", "len_bars", "looped", "gain_db", "name"], "take")?;
+    let file_len = song::takes::check(&t, Some(dir)).map_err(|e| anyhow!("{e:#}. Files are found relative to the session folder {}", dir.display()))?;
+    let bar_s = sec.bar_ticks() as f64 * sec.tick_s();
+    let mut warn = String::new();
+    if t.at_bar >= sec.bars as f64 {
+        bail!("take '{tid}': at_bar {} is past the section's {} bars", t.at_bar, sec.bars);
+    }
+    let bars_in_file = (file_len - t.src_start_s) / bar_s;
+    if t.looped && (bars_in_file - bars_in_file.round()).abs() > 0.15 {
+        warn = format!(" The file is {bars_in_file:.2} bars at {} bpm, so the loop is taken as {} bars; if it drifts, check the tempo it was played at.", bpm(sec.tempo), bars_in_file.round().max(1.0));
+    }
+    let cover = take_cover(sec, &t, Some(dir)).map(|c| format!(": {c}")).unwrap_or_default();
+    let what = format!("take '{tid}' ({}) in the {} lane from bar {:.2}, {:.1} s of audio{}{}{}", t.file, t.lane, t.at_bar + 1.0, file_len - t.src_start_s, if t.looped { ", looped" } else { "" }, cover, warn);
+    match sec.takes.iter_mut().find(|x| x.id == tid) {
+        Some(x) => *x = t,
+        None => sec.takes.push(t),
+    }
+    Ok((format!("Placed {what} in '{id}'"), "render_song and check the take's lane and the section's loudness".into()))
+}
+
+fn remove(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
+    if let Some(t) = s(a, "take").filter(|t| !t.is_empty()) {
+        let sec = sec_mut(song, id)?;
+        let n = sec.takes.len();
+        sec.takes.retain(|x| x.id != t);
+        if sec.takes.len() == n {
+            bail!("section '{id}' has no take '{t}'. Takes: {}", sec.takes.iter().map(|x| x.id.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        return Ok((format!("Removed take '{t}' from '{id}'"), "render_song; undo_song brings it back".into()));
+    }
+    match s(a, "part") {
+        Some(p) if !p.is_empty() => {
+            let sec = sec_mut(song, id)?;
+            let gone = match p.as_str() {
+                "drums" => sec.drums.take().is_some(),
+                "bass" => sec.bass.take().is_some(),
+                other => sec.parts.remove(other).is_some(),
+            };
+            if !gone {
+                bail!("section '{id}' has no {p} part");
+            }
+            Ok((format!("Removed the {p} from '{id}'"), "render_song; undo_song brings it back".into()))
+        }
+        _ => {
+            sec_mut(song, id)?;
+            song.sections.retain(|s| s.id != id);
+            song.order.retain(|o| o != id);
+            Ok((format!("Removed section '{id}' and took it out of the order"), "undo_song brings it back".into()))
+        }
+    }
+}
+
+fn undo(ctx: &mut Ctx, a: &Value) -> Result<Out> {
+    let song = match a.get("rev").and_then(|v| v.as_u64()) {
+        Some(r) => store::restore(&ctx.session.dir, r)?,
+        None => store::undo(&ctx.session.dir)?,
+    };
+    Ok(ok(format!("Back to song version {}{}.\n\n{}\nNext: render_song to hear it.", song.rev, if song.note.is_empty() { String::new() } else { format!(" ({})", song.note) }, overview(&song))))
+}
+
+fn bars_text(sec: &Section) -> String {
+    format!("{} bars of {}/{} at {} bpm, {:.1} s", sec.bars, sec.meter[0], sec.meter[1], bpm(sec.tempo), sec.seconds())
+}
+
+fn song_line(song: &Song) -> String {
+    let mut at = 0.0;
+    let mut order = vec![];
+    for id in &song.order {
+        order.push(format!("{id} {}:{:04.1}", (at / 60.0) as u32, at % 60.0));
+        at += song.section(id).map(|s| s.seconds()).unwrap_or(0.0);
+    }
+    format!(
+        "'{}' in {}, style {}, seed {}, ending {}, version {}.\nOrder: {} (about {}:{:02}).\n",
+        song.title,
+        song.key,
+        song.style,
+        song.seed,
+        song.ending,
+        song.rev,
+        if order.is_empty() { "empty".into() } else { order.join(", ") },
+        (at / 60.0) as u32,
+        (at % 60.0) as u32
+    )
+}
+
+fn db_text(db: f32) -> String {
+    if db == 0.0 { String::new() } else { format!(", level {db:+.1} dB") }
+}
+
+/// One section as text: length, chords, and every part with every setting that is set.
+/// What a take covers: the bars it sounds in, and whether it loops, from the
+/// section's tempo and the file's length (None when the file cannot be read).
+pub fn take_cover(sec: &Section, k: &model::Take, dir: Option<&std::path::Path>) -> Option<String> {
+    let file_len = song::takes::check(k, dir).ok()?;
+    let bar_s = sec.bar_ticks() as f64 * sec.tick_s();
+    let avail = (file_len - k.src_start_s).max(0.0);
+    let file_bars = avail / bar_s;
+    let from = k.at_bar;
+    let to = match k.len_bars {
+        Some(l) => from + l,
+        None if k.looped => sec.bars as f64,
+        None => from + file_bars,
+    }
+    .min(sec.bars as f64);
+    let loops = if k.looped { format!("loops every {} bar{} to the section's end", file_bars.round().max(1.0), if file_bars.round() == 1.0 { "" } else { "s" }) } else if k.len_bars.map(|l| l > file_bars + 0.05).unwrap_or(false) { "does NOT loop (set looped: true to fill the bars)".to_string() } else { "plays once, no loop".to_string() };
+    let tail = if !k.looped && to < sec.bars as f64 - 0.01 { format!("; silent from bar {:.2} to the end (bar {})", to + 1.0, sec.bars) } else { String::new() };
+    Some(format!("covers bars {:.2} to {:.2} of {} ({:.2} bars of audio at {} bpm), {loops}{tail}", from + 1.0, to + 1.0, sec.bars, file_bars, bpm(sec.tempo)))
+}
+
+fn section_text(sec: &Section, dir: Option<&std::path::Path>) -> String {
+    let mut t = format!("[{}] {}\n  chords: {}\n", sec.id, bars_text(sec), if sec.chords.is_empty() { "none" } else { &sec.chords });
+    match &sec.drums {
+        Some(d) => {
+            let src = if let Some(g) = &d.groove {
+                format!("groove {g}{}", d.start_bar.map(|b| format!(" from bar {b}")).unwrap_or_default())
+            } else if d.tab.is_some() {
+                "a written tab".into()
+            } else {
+                format!("groove found by '{}'", d.words)
+            };
+            let mut extra = vec![format!("fill {}", d.fill), format!("intensity {}", d.intensity)];
+            if !d.edits.is_empty() {
+                extra.push(format!("edits {}", d.edits.join(", ")));
+            }
+            if !d.crash {
+                extra.push("no crash".into());
+            }
+            for (n, v) in [("tightness", d.tightness), ("dynamics", d.dynamics), ("feel", d.feel)] {
+                if let Some(v) = v {
+                    extra.push(format!("{n} {v}"));
+                }
+            }
+            if d.level_db != 0.0 {
+                extra.push(format!("level {:+.1} dB", d.level_db));
+            }
+            t.push_str(&format!("  drums: {src}; {}\n", extra.join(", ")));
+        }
+        None => t.push_str("  drums: none\n"),
+    }
+    match &sec.bass {
+        Some(b) => {
+            let what = if !b.notes.is_empty() { format!("{} written notes (vel {} scales them by vel/90)", b.notes.len(), b.vel) } else { format!("style {}, vel {}", b.style.as_deref().unwrap_or("root8"), b.vel) };
+            t.push_str(&format!(
+                "  bass: {what}, follow_kick {}, busier {}, simpler {}, octave_jumps {}{}{}\n",
+                b.follow_kick,
+                b.busier,
+                b.simpler,
+                b.octave_jumps,
+                if b.octave != 0 { format!(", octave {:+}", b.octave) } else { String::new() },
+                db_text(b.level_db)
+            ));
+        }
+        None => t.push_str("  bass: none\n"),
+    }
+    for (n, p) in &sec.parts {
+        t.push_str(&format!(
+            "  {n}: {}{}{}, vel {}{}{}{}\n",
+            p.instrument,
+            p.comp.as_ref().map(|c| format!(", comping {c}")).unwrap_or_default(),
+            if p.notes.is_empty() { String::new() } else { format!(", {} written notes", p.notes.len()) },
+            p.vel,
+            if p.notes.is_empty() { "" } else { " (scales the written notes by vel/90)" },
+            if p.octave != 0 { format!(", octave {:+}", p.octave) } else { String::new() },
+            db_text(p.level_db)
+        ));
+    }
+    for k in &sec.takes {
+        t.push_str(&format!(
+            "  take {}: {} lane, {} from bar {:.2}{}{}{}{}{}\n",
+            k.id,
+            k.lane,
+            k.file,
+            k.at_bar + 1.0,
+            k.len_bars.map(|l| format!(", {l} bars")).unwrap_or_default(),
+            if k.looped { ", looped" } else { "" },
+            if k.gain_db != 0.0 { format!(", gain {:+.1} dB", k.gain_db) } else { String::new() },
+            if k.name.is_empty() { String::new() } else { format!(" ({})", k.name) },
+            take_cover(sec, k, dir).map(|c| format!(" - {c}")).unwrap_or_else(|| " - file not readable".into())
+        ));
+    }
+    t
+}
+
+fn overview(song: &Song) -> String {
+    let mut t = song_line(song);
+    for sec in &song.sections {
+        t.push('\n');
+        t.push_str(&section_text(sec, song.dir.as_deref()));
+    }
+    t
+}
+
+fn get(ctx: &mut Ctx, a: &Value) -> Result<Out> {
+    let Some(song) = load(ctx)? else {
+        return Ok(ok(format!(
+            "There is no song yet.\n\nTo write one: set_song (title, key, style), then set_section for each section (bars, tempo, chords), \
+             find_grooves and set_drums, set_bass, set_part for guitar and keys (and a lead melody), set_song with the order, then render_song. \
+             get_guide with topic Songs explains how to make it sound like a band.\n\n{}",
+            options()
+        )));
+    };
+    let one = s(a, "section").filter(|x| !x.is_empty());
+    // With a section: the song line and that section only, then its detail.
+    let mut t = match &one {
+        Some(id) => {
+            let sec = song.section(id).ok_or_else(|| anyhow!("no section '{id}'. Sections: {}", ids(&song)))?;
+            format!("{}\n{}", song_line(&song), section_text(sec, song.dir.as_deref()))
+        }
+        None => overview(&song),
+    };
+    if let Some(id) = one {
+        let sec = song.section(&id).ok_or_else(|| anyhow!("no section '{id}'. Sections: {}", ids(&song)))?;
+        t.push_str(&format!("\n--- {id} in detail ---\n"));
+        if let Some(d) = &sec.drums {
+            let (p, notes) = song::perform::section_drums(&song, sec, d, 0, false, false, song.seed)?;
+            t.push_str(&format!("Drums as played the first time (on the grid; the real timing is kept when it plays):\n{}\n", band::tab::to_tab(&p, false)));
+            for n in notes {
+                t.push_str(&format!("  {n}\n"));
+            }
+        }
+        if let Some(b) = &sec.bass {
+            if !b.notes.is_empty() {
+                t.push_str(&format!("Bass notes: {}\n", model::notes_text(&b.notes, sec)));
+            }
+        }
+        for (n, p) in &sec.parts {
+            if !p.notes.is_empty() {
+                t.push_str(&format!("{n} notes: {}\n", model::notes_text(&p.notes, sec)));
+            }
+        }
+    }
+    if a.get("grid").and_then(Value::as_bool).unwrap_or(false) {
+        let id = s(a, "section").ok_or_else(|| anyhow!("grid needs a section: get_song {{\"section\": \"verse\", \"grid\": true}}"))?;
+        t.push_str(&grid_text(&song, &id, s(a, "bars").as_deref())?);
+    }
+    t.push_str("\nNext: change a section with set_section / set_drums / set_bass / set_part, or render_song.");
+    let mut data = serde_json::to_value(&song)?;
+    data["draft"] = song::draft::pending(&ctx.session.dir)?.map(|(d, _)| d).unwrap_or(Value::Null);
+    Ok(Out { text: t, data: Some(data), ..Default::default() })
+}
+
+fn options() -> String {
+    let mut t = String::from("Instruments:\n");
+    for (n, d) in inst::list() {
+        t.push_str(&format!("  {n}: {d}\n"));
+    }
+    t.push_str("Comping patterns (set_part comp):\n");
+    for (n, d) in COMPS {
+        t.push_str(&format!("  {n}: {d}\n"));
+    }
+    t.push_str("Bass styles (set_bass style):\n");
+    for b in band::bass::builtin_styles() {
+        t.push_str(&format!("  {}: {} ({}, {:.0} to {:.0} bpm)\n", b.name, b.label, b.genres.join(", "), b.tempo[0], b.tempo[1]));
+    }
+    t.push_str("Drum edits (set_drums edits): half time, double time, ride, simpler, busier, swing, swing 16, softer.\n");
+    t
+}
+
+/// Feel words the groove index does not know by name, scored from what it measures:
+/// the kick, snare and hat step profiles, swing, density and loudness.
+const FEEL_WORDS: [&str; 10] = ["syncopated", "driving", "laidback", "backbeat", "steady", "relaxed", "pushing", "four", "straight8", "halftime"];
+
+/// Words about the song rather than the groove: dropped from the search, said back as ignored.
+const SONG_WORDS: [&str; 16] = ["chorus", "verse", "intro", "outro", "bridge", "big", "crash", "crashes", "open", "hats", "hat", "beat", "groove", "drums", "song", "section"];
+
+fn feel_score(f: &band::index::FileInfo, w: &str) -> f32 {
+    let steps = f.kick_p.len().max(1);
+    let per_beat = ((steps as f64 / f.beats_per_bar.max(1.0)).round() as usize).max(1);
+    let at = |v: &Vec<f32>, i: usize| v.get(i).copied().unwrap_or(0.0);
+    let ks: Vec<f32> = (0..steps).map(|i| at(&f.kick_p, i) + at(&f.snare_p, i)).collect();
+    let total = ks.iter().sum::<f32>().max(1e-3);
+    // Off the eighths (the "e" and "a"), and off the beat.
+    let off16: f32 = ks.iter().enumerate().filter(|(i, _)| per_beat == 4 && i % 2 == 1).map(|(_, v)| v).sum();
+    let off8: f32 = ks.iter().enumerate().filter(|(i, _)| i % per_beat != 0).map(|(_, v)| v).sum();
+    let sync = (off16 * 1.5 + off8 * 0.5) / total;
+    let back = if f.beats_per_bar >= 4.0 { (at(&f.snare_p, per_beat) + at(&f.snare_p, 3 * per_beat)) / 2.0 } else { at(&f.snare_p, per_beat) };
+    let eighths: Vec<f32> = (0..steps).filter(|i| per_beat % 2 == 0 && i % (per_beat / 2) == 0).map(|i| at(&f.hat_p, i)).collect();
+    let hat8 = if eighths.is_empty() { 0.0 } else { eighths.iter().sum::<f32>() / eighths.len() as f32 };
+    let straight = (1.0 - f.swing.clamp(0.0, 1.0) * 2.0).max(0.1);
+    let four = (0..f.beats_per_bar as usize).map(|b| at(&f.kick_p, b * per_beat)).sum::<f32>() / f.beats_per_bar.max(1.0) as f32;
+    match w {
+        "syncopated" => 0.2 + 4.0 * sync,
+        "driving" => straight * (0.3 + hat8) * (0.3 + back) * (f.vel_mean / 80.0).clamp(0.5, 1.5) * if (2.0..5.0).contains(&f.density) { 1.2 } else { 0.7 },
+        "laidback" | "relaxed" => (2.8 / f.density.max(0.5)).clamp(0.3, 1.6) * (80.0 / f.vel_mean.max(30.0)).clamp(0.6, 1.4) * (1.0 - sync).max(0.3),
+        "backbeat" | "steady" => (0.2 + back) * (0.5 + hat8) * (1.2 - sync).max(0.2) * if f.entry.fill { 0.3 } else { 1.0 },
+        "pushing" => (0.5 + sync) * (f.density / 3.0).clamp(0.5, 1.5) * (f.vel_mean / 80.0).clamp(0.6, 1.4),
+        "four" => 0.2 + 2.0 * four,
+        "straight8" => straight * (0.3 + hat8),
+        // Snare on 3 and not on 2 and 4.
+        "halftime" => 0.05 + 4.0 * f.half_time_share * (1.2 - back).max(0.2),
+        _ => 1.0,
+    }
+}
+
+fn find(a: &Value) -> Result<Out> {
+    let words = s(a, "words").ok_or_else(|| anyhow!("give `words`, e.g. 'rock 120 driving'"))?;
+    let n = a.get("n").and_then(|v| v.as_u64()).unwrap_or(8).clamp(1, 30) as usize;
+    let ix = song::perform::index()?;
+    // Pull out the feel words the index does not know; the rest go to the word search.
+    let low = words.to_lowercase().replace("laid back", "laidback").replace("laid-back", "laidback").replace("four on the floor", "four").replace("four-on-the-floor", "four").replace("syncopation", "syncopated").replace("half time", "halftime").replace("half-time", "halftime").replace("2 and 4", "backbeat");
+    let mut feel: Vec<String> = vec![];
+    let mut rest: Vec<String> = vec![];
+    let mut ignored: Vec<String> = vec![];
+    for w in low.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()) {
+        let w = match w {
+            "drive" => "driving",
+            "funky" => "syncopated",
+            "behind" | "lazy" => "laidback",
+            "solid" | "simple-backbeat" => "steady",
+            "eighths" | "8ths" => "straight8",
+            other => other,
+        };
+        if SONG_WORDS.contains(&w) {
+            ignored.push(w.to_string());
+        } else if FEEL_WORDS.contains(&w) {
+            feel.push(w.to_string());
+        } else {
+            rest.push(w.to_string());
+        }
+    }
+    if rest.iter().all(|w| w.parse::<f64>().is_ok()) {
+        rest.push("groove".into());
+    }
+    let pool = if feel.is_empty() { n } else { (n * 8).max(60) };
+    let (mut cands, unknown) = band::follow::search_words(ix, &rest.join(" "), pool);
+    if !feel.is_empty() {
+        let mut sc: Vec<(f32, band::follow::Candidate)> = cands
+            .into_iter()
+            .map(|c| {
+                let f = &ix.files[c.file];
+                let k: f32 = feel.iter().map(|w| feel_score(f, w)).product();
+                (c.score * k, c)
+            })
+            .collect();
+        sc.sort_by(|x, y| y.0.total_cmp(&x.0));
+        cands = sc.into_iter().take(n).map(|(s, mut c)| {
+            c.score = s;
+            c
+        }).collect();
+    }
+    let mut t = format!("Grooves for '{words}':\n");
+    for c in &cands {
+        let bars = ix.files.get(c.file).map(|f| f.bars.len()).unwrap_or(0);
+        t.push_str(&format!("  {}  {} at {:.0} bpm, {bars} bars ({})\n", c.id, c.style, c.bpm, c.why));
+    }
+    if cands.is_empty() {
+        t.push_str("  none. Try fewer or plainer words: a style (rock, funk, jazz, bossa, shuffle, ...) and a tempo.\n");
+    }
+    if !feel.is_empty() {
+        t.push_str(&format!("Feel words ranked from the measured patterns: {}.", feel.join(", ")));
+        if feel.iter().any(|w| w == "laidback" || w == "relaxed") {
+            t.push_str(" (Laid back is ranked as relaxed and unhurried; to sit behind the beat as well, give set_drums feel 0.5.)");
+        }
+        t.push('\n');
+    }
+    if !ignored.is_empty() {
+        t.push_str(&format!("Ignored (about the song, not the groove's feel): {}. Crashes and fills come from set_drums (crash, fill); open hats come with the groove.\n", ignored.join(", ")));
+    }
+    if !unknown.is_empty() {
+        t.push_str(&format!(
+            "Words not understood: {}. Known: styles (rock, funk, jazz, bossa, samba, shuffle, blues, soul, pop, reggae, ...), a tempo, a meter (3/4, 6/8), \
+             busy, sparse, swung, shuffle, straight, half time (snare on 3), ride, ghost, toms, soft, loud, fills, and the feels syncopated, driving, laid back, backbeat (2 and 4), pushing, four on the floor.\n",
+            unknown.join(", ")
+        ));
+    }
+    t.push_str("\nNext: set_drums with `groove` set to an id. A groove recorded near the section's tempo sounds most natural (it is played at the section's tempo either way).");
+    Ok(Out { text: t, data: Some(json!(cands.iter().map(|c| json!({"id": c.id, "style": c.style, "bpm": c.bpm, "why": c.why})).collect::<Vec<_>>())), ..Default::default() })
+}
+
+fn set_loop(ctx: &mut Ctx, a: &Value) -> Result<Out> {
+    let id = s(a, "section").unwrap_or_default();
+    let mut st = ctx.session.load()?;
+    st.loop_cfg.section = if id.is_empty() { None } else { Some(id.clone()) };
+    if !id.is_empty() {
+        let song = need(ctx)?;
+        if song.section(&id).is_none() {
+            bail!("no section '{id}'. Sections: {}", ids(&song));
+        }
+    }
+    let loops = ctx.loops(&st)?;
+    let cfg = st.loop_cfg.clone();
+    ctx.session.update(|s| {
+        s.loop_cfg = cfg;
+        Ok(())
+    })?;
+    Ok(ok(format!(
+        "The loop is now: {}. Blocks are measured and checked against it{}.\nNext: get_state, then build or tune blocks.",
+        loops.about,
+        if id.is_empty() { " (the standard loop again)" } else { "; it follows the song as the song changes" }
+    )))
+}
+
+fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
+    let mut song = need(ctx)?;
+    if song.order.is_empty() {
+        bail!("the order is empty. Set it with set_song order");
+    }
+    if let Some(only) = list(a, "sections") {
+        for id in &only {
+            if song.section(id).is_none() {
+                bail!("no section '{id}'. Sections: {}", ids(&song));
+            }
+        }
+        let mut o: Vec<String> = song.order.iter().filter(|x| only.contains(x)).cloned().collect();
+        for id in &only {
+            if !o.contains(id) {
+                o.push(id.clone());
+            }
+        }
+        // Each asked section once, in song order, unless the order repeats it on purpose.
+        let mut seen = std::collections::BTreeSet::new();
+        o.retain(|x| seen.insert(x.clone()));
+        song.order = o;
+    }
+    let st = ctx.session.load()?;
+    let setup = ctx.setup(&st)?;
+    let r = song::render_song(&song, &setup)?;
+    let heard = song::render::heard(&r.loops, &setup)?;
+    let rate = RATE;
+    let ms = song::picture::section_measures(&r.audio, rate, &r.perf.placed);
+    let loud: Vec<f32> = ms.iter().map(|m| m.get("lufs").copied().unwrap_or(-70.0)).collect();
+    let png = song::picture::song_png(&r.audio, rate, &r.perf.placed, &r.lanes, &loud, &song.title);
+    let dur = r.audio.l.len() as f64 / rate as f64;
+    let peak = r.audio.l.iter().chain(r.audio.r.iter()).fold(0f32, |m, x| m.max(x.abs()));
+    let whole = render::measure::measures(&r.audio, rate);
+    let g = |m: &render::measure::Measures, k: &str| m.get(k).copied().unwrap_or(f32::NAN);
+    let mut t = format!(
+        "Rendered '{}' (version {}): {}:{:02} in {:.1} s. Whole song: {:.1} LUFS, peak {:.1} dBFS, crest {:.1} dB, brightness {:.0} Hz, width {:.2}{}.\n\nPer section (at, loudness, peak, brightness, low end, width; then each part's level in dB RMS as heard: after its own blocks and mixer level, before the drum group and master; 'silent (no notes)' = the part plays nothing here, the level would only be another section's tail):\n",
+        song.title,
+        song.rev,
+        (dur / 60.0) as u32,
+        (dur % 60.0) as u32,
+        r.seconds_to_render,
+        g(&whole, "lufs"),
+        20.0 * peak.max(1e-9).log10(),
+        g(&whole, "crest_db"),
+        g(&whole, "centroid_hz"),
+        g(&whole, "width"),
+        if r.limiter_hits > 0 { format!(", the master limiter caught {} peaks", r.limiter_hits) } else { String::new() }
+    );
+    let mut rows = vec![];
+    for (p, m) in r.perf.placed.iter().zip(&ms) {
+        let a0 = (p.start_s * rate as f64).round() as usize;
+        let a1 = ((p.start_s + p.len_s) * rate as f64).round() as usize;
+        let mut parts = vec![];
+        let mut levels = Map::new();
+        for (i, src) in render::sources::SOURCES.iter().enumerate() {
+            let tr = &heard[i];
+            let e: f64 = (a0..a1.min(tr.l.len())).map(|j| (tr.l[j] as f64).powi(2) + (tr.r[j] as f64).powi(2)).sum::<f64>() / (2 * (a1 - a0).max(1)) as f64;
+            let db = if e > 1e-12 { 10.0 * e.log10() } else { -120.0 };
+            let plays = plays_in(&r.perf, p, src);
+            let word = if muted(&setup, src) {
+                "muted".to_string()
+            } else if plays == Plays::NoDrums {
+                continue;
+            } else if plays == Plays::NotInGroove {
+                "not used by this groove".to_string()
+            } else if plays == Plays::Silent {
+                if lane_used(&song, src) { "silent (no notes)".into() } else { continue }
+            } else {
+                format!("{db:.0}")
+            };
+            levels.insert(src.to_string(), if word.parse::<f64>().is_ok() { json!(db) } else { json!(word) });
+            parts.push(format!("{src} {word}"));
+        }
+        t.push_str(&format!(
+            "  {:<16} {}:{:04.1}  {:6.1} LUFS  peak {:5.1}  {:5.0} Hz  low {:5.1} dB  width {:.2}  | {}\n",
+            song::picture::repeat_label(&p.id, p.nth),
+            (p.start_s / 60.0) as u32,
+            p.start_s % 60.0,
+            g(m, "lufs"),
+            g(m, "peak_db"),
+            g(m, "centroid_hz"),
+            g(m, "bass_db"),
+            g(m, "width"),
+            parts.join(", ")
+        ));
+        rows.push(json!({"section": p.id, "start_s": p.start_s, "len_s": p.len_s, "measures": m, "heard_db": levels}));
+    }
+    t.push_str(&check_text(&song));
+    if !r.perf.notes_for_agent.is_empty() {
+        t.push_str("\nNotes:\n");
+        for n in &r.perf.notes_for_agent {
+            t.push_str(&format!("  {n}\n"));
+        }
+    }
+    if !r.faults.is_empty() {
+        t.push_str(&format!("\nBlock faults: {}\n", r.faults.join("; ")));
+    }
+    let (bt, bd) = balance(&r.audio, &heard, &r.perf.placed);
+    t.push_str(&bt);
+    let dir = ctx.session.renders_dir();
+    std::fs::create_dir_all(&dir)?;
+    let name = s(a, "name").filter(|n| !n.is_empty()).unwrap_or_else(|| format!("song-{}-{}", song.rev, now_ms() as u64));
+    let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let path = dir.join(format!("{name}.wav"));
+    render::sources::write_wav(&path, &r.audio, rate)?;
+    let pruned = prune_renders(&dir, "song-", &path, 3);
+    let _ = pruned; // older automatic renders are removed; named ones and `path` files stay
+    t.push_str(&format!(
+        "\nWAV: {}\n\nThe picture: the spectrogram over time with a border and name at each section, one lane per part showing where it plays, and a loudness bar per section. \
+         Check: choruses louder than verses (2 to 4 LU), no part missing where it should play, the low end steady, no section that is a flat copy of another.\n\
+         Next: fix what the numbers show with set_drums / set_bass / set_part / set_section, then render again; undo_song steps back.",
+        path.display()
+    ));
+    Ok(Out { text: t, data: Some(json!({"rev": song.rev, "seconds": dur, "render_s": r.seconds_to_render, "wav": path.display().to_string(), "sections": rows, "balance": bd})), pictures: vec![("song.png".into(), png)], is_error: false })
+}
+
+/// The whole mix against pink noise, bass against kick below 120 Hz, and loudness per
+/// section: a text block (with a plain line for each thing far off) and the same as data.
+fn balance(mix: &kit::Stem, heard: &[kit::Stem], placed: &[song::perform::Placed]) -> (String, Value) {
+    use song::balance as b;
+    let dev = b::pink(mix, RATE);
+    let bands: Vec<String> = b::OCTAVES.iter().zip(&dev).map(|(f, d)| format!("{} {:+.1}", b::band_name(*f), d)).collect();
+    let mut t = format!("\nBalance against pink noise (octave bands, dB from the 63 Hz-4 kHz mean; within about 4 is even): {}\n", bands.join(", "));
+    let words = b::pink_words(&dev, 6.0);
+    for w in &words {
+        t.push_str(&format!("  The mix is {w}.\n"));
+    }
+    let ix = |n: &str| render::sources::source_index(n);
+    let gap = match (ix("kick"), ix("bass")) {
+        (Some(k), Some(bs)) if k < heard.len() && bs < heard.len() => b::bass_under_kick(&heard[k], &heard[bs], RATE),
+        _ => None,
+    };
+    if let Some(g) = gap {
+        if g > 6.0 {
+            t.push_str(&format!("  The bass is under the kick by {g:.0} dB below 120 Hz.\n"));
+        } else if g < -6.0 {
+            t.push_str(&format!("  The bass is over the kick by {:.0} dB below 120 Hz.\n", -g));
+        } else {
+            t.push_str(&format!("  Below 120 Hz the bass is {:.1} dB {} the kick (about level).\n", g.abs(), if g >= 0.0 { "under" } else { "over" }));
+        }
+    }
+    let mut secs = vec![];
+    let mut jumps = vec![];
+    let mut prev: Option<(String, f32)> = None;
+    for p in placed {
+        let a0 = (p.start_s * RATE as f64).round() as usize;
+        let a1 = ((p.start_s + p.len_s) * RATE as f64).round() as usize;
+        let l = b::lufs_of(mix, RATE, a0, a1);
+        if let Some((id, pl)) = &prev {
+            if pl.is_finite() && l.is_finite() && pl > &-60.0 && l > -60.0 && (l - pl).abs() > 4.0 {
+                t.push_str(&format!("  From {id} to {} the loudness jumps {:+.1} LU.\n", p.id, l - pl));
+                jumps.push(json!({"from": id, "to": p.id, "lu": l - pl}));
+            }
+        }
+        secs.push(json!({"section": p.id, "start_s": p.start_s, "lufs": l}));
+        prev = Some((p.id.clone(), l));
+    }
+    let per: Vec<String> = secs.iter().map(|v| format!("{} {:.1}", v["section"].as_str().unwrap_or(""), v["lufs"].as_f64().unwrap_or(f64::NAN))).collect();
+    t.push_str(&format!("  Loudness per section (LUFS): {}\n", per.join(", ")));
+    let pink: Map<String, Value> = b::OCTAVES.iter().zip(&dev).map(|(f, d)| (b::band_name(*f), json!(d))).collect();
+    (t, json!({"pink_db": pink, "pink_words": words, "bass_under_kick_db": gap, "section_lufs": secs, "jumps": jumps}))
+}
+
+#[derive(PartialEq)]
+enum Plays {
+    Yes,
+    Silent,
+    NotInGroove,
+    NoDrums,
+}
+
+/// Whether a source plays anything in one placed section.
+fn plays_in(perf: &song::Performance, p: &song::perform::Placed, src: &str) -> Plays {
+    let (t0, t1) = (p.start_s, p.start_s + p.len_s);
+    if render::sources::DRUM_BUSES.contains(&src) {
+        let keys: Vec<u8> = perf.drum_beats.iter().filter(|d| d.0 == p.index).map(|d| d.2).collect();
+        if keys.is_empty() {
+            return Plays::NoDrums;
+        }
+        let used = match src {
+            "kick" | "snare" | "hats" | "toms" => keys.iter().any(|k| drum_lane(*k) == src),
+            _ => true,
+        };
+        return if used { Plays::Yes } else { Plays::NotInGroove };
+    }
+    let notes = perf.notes.iter().filter(|(v, _)| song::perform::lane_of(v) == src).any(|(_, (_, n))| n.iter().any(|n| n.start_s >= t0 - 0.05 && n.start_s < t1));
+    let takes = perf.takes.iter().any(|k| k.lane == src && k.start_s < t1 && k.start_s + k.dur_s > t0);
+    if notes || takes { Plays::Yes } else { Plays::Silent }
+}
+
+/// Whether the song uses a lane anywhere (a lane the song never uses is left out of the rows).
+fn lane_used(song: &Song, src: &str) -> bool {
+    song.sections.iter().any(|sec| sec.takes.iter().any(|t| t.lane == src) || if src == "bass" { sec.bass.is_some() } else { sec.parts.contains_key(src) })
+}
+
+fn muted(setup: &render::mix::Setup, src: &str) -> bool {
+    setup.mute.contains(src) || (render::sources::DRUM_BUSES.contains(&src) && setup.mute.contains("drums"))
+}
+
+/// The mixer lane a drum key sounds on.
+fn drum_lane(key: u8) -> &'static str {
+    match key {
+        35 | 36 => "kick",
+        37 | 38 | 39 | 40 => "snare",
+        42 | 44 | 46 => "hats",
+        49 | 51 | 52 | 53 | 55 | 57 | 59 => "cymbals",
+        41 | 43 | 45 | 47 | 48 | 50 => "toms",
+        _ => "other",
+    }
+}
+
+/// A part written out as chart, tab and summary for the person to play.
+fn part_for_playing(ctx: &mut Ctx, a: &Value) -> Result<Out> {
+    let song = need(ctx)?;
+    let id = s(a, "section").filter(|x| !x.is_empty()).ok_or_else(|| anyhow!("give `section`, the section the part is in"))?;
+    let lane = s(a, "lane").or_else(|| s(a, "part")).map(|l| l.to_lowercase()).filter(|x| !x.is_empty()).ok_or_else(|| anyhow!("give `lane`: bass, guitar, keys or lead"))?;
+    if song.section(&id).is_none() {
+        bail!("no section '{id}'. Sections: {}", song.sections.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    let t = song::playtab::part_for_playing(&song, &id, &lane)?;
+    Ok(Out { text: t.text(), data: Some(json!({"section": id, "lane": lane, "notes": t.notes, "header": t.header, "summary": t.summary, "chart": t.chart, "tab": t.tab})), ..Default::default() })
+}
+
+fn events(ctx: &mut Ctx, a: &Value) -> Result<Out> {
+    let t0 = std::time::Instant::now();
+    let song = need(ctx)?;
+    if song.order.is_empty() {
+        bail!("the order is empty. Set it with set_song order");
+    }
+    let perf = song::perform(&song)?;
+    let mut bar = 0u32;
+    let placed: Vec<Value> = perf
+        .placed
+        .iter()
+        .map(|p| {
+            let v = json!({"id": p.id, "name": p.id, "nth": p.nth, "start_s": p.start_s, "dur_s": p.len_s, "start_bar": bar, "bars": p.bars, "tempo": p.tempo, "meter": format!("{}/{}", p.meter[0], p.meter[1])});
+            bar += p.bars;
+            v
+        })
+        .collect();
+    let mut lanes: std::collections::BTreeMap<String, Vec<Value>> = ["kick", "snare", "hats", "cymbals", "toms", "bass", "guitar", "keys", "lead", "voice"].iter().map(|l| (l.to_string(), vec![])).collect();
+    for h in &perf.drums {
+        lanes.entry(drum_lane(h.key).into()).or_default().push(json!({"t_s": h.time_s, "dur_s": 0.0, "key": h.key, "vel": h.vel}));
+    }
+    let mut instruments = Map::new();
+    for (voice, (inst, notes)) in &perf.notes {
+        // A lane that switches instrument has voices "keys" and "keys/organ"; events carry
+        // their instrument and stay in the lane.
+        let lane = song::perform::lane_of(voice).to_string();
+        match instruments.get_mut(&lane) {
+            Some(Value::String(s)) if s != inst => *s = format!("{s}, {inst}"),
+            Some(_) => {}
+            None => {
+                instruments.insert(lane.clone(), json!(inst));
+            }
+        }
+        let l = lanes.entry(lane).or_default();
+        for n in notes {
+            l.push(json!({"t_s": n.start_s, "dur_s": n.dur_s, "key": n.key, "vel": n.vel, "inst": inst}));
+        }
+    }
+    for l in lanes.values_mut() {
+        l.sort_by(|a, b| a["t_s"].as_f64().partial_cmp(&b["t_s"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    let mut changed = Value::Null;
+    if let Some(since) = a.get("since").and_then(|v| v.as_u64()) {
+        let p = store::version_path(&ctx.session.dir, since);
+        let old: Song = serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| format!("there is no song version {since}"))?)?;
+        let ch: Vec<&str> = song
+            .sections
+            .iter()
+            .filter(|s| old.section(&s.id).map(|o| serde_json::to_value(o).ok() != serde_json::to_value(*s).ok()).unwrap_or(true))
+            .map(|s| s.id.as_str())
+            .collect();
+        let gone: Vec<&str> = old.sections.iter().filter(|o| song.section(&o.id).is_none()).map(|o| o.id.as_str()).collect();
+        changed = json!({"since": since, "sections": ch, "removed": gone, "order": old.order != song.order, "song": old.title != song.title || old.key != song.key || old.style != song.style || old.seed != song.seed || old.ending != song.ending});
+    }
+    let counts: Vec<String> = lanes.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k} {}", v.len())).collect();
+    let text = format!(
+        "Song version {}: {} sections placed, {:.1} s of music ({:.1} s with the tail). Events per lane: {}. Worked out in {:.0} ms. The events are in the data, not this text: on the command line add --json (`sj call --json get_song_events '{{}}'`); get_song with section and grid: true shows a section as text. Two cymbals at the same moment are real: the ring ending hits two crashes together.",
+        song.rev,
+        placed.len(),
+        perf.end_s,
+        perf.total_s,
+        counts.join(", "),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(Out {
+        text,
+        data: Some(json!({"rev": song.rev, "title": song.title, "end_s": perf.end_s, "total_s": perf.total_s, "sections": placed, "lanes": lanes, "instruments": instruments, "takes": perf.takes.iter().map(|k| json!({"id": k.id, "lane": k.lane, "section": k.section, "nth": k.nth, "name": k.name, "start_s": k.start_s, "dur_s": k.dur_s, "looped": k.loop_s.is_some()})).collect::<Vec<_>>(), "changed": changed, "notes": perf.notes_for_agent})),
+        ..Default::default()
+    })
+}
+
+fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
+    let song = need(ctx)?;
+    if song.order.is_empty() {
+        bail!("the order is empty. Set it with set_song order");
+    }
+    let st = ctx.session.load()?;
+    let (st, gone) = crate::tools::bypassed(&st, a)?;
+    let setup = ctx.setup(&st)?;
+    let r = song::render_song(&song, &setup)?;
+    let n = r.audio.l.len();
+    let start = a.get("start_s").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let a0 = ((start * RATE as f64).round() as usize).min(n);
+    let a1 = match a.get("len_s").and_then(|v| v.as_f64()) {
+        Some(l) if l > 0.0 => (a0 + (l * RATE as f64).round() as usize).min(n),
+        _ => n,
+    };
+    if a1 <= a0 {
+        bail!("start_s is past the end of the song ({:.1} s)", n as f64 / RATE as f64);
+    }
+    // Loudness: taken over the whole song (not the cut), so parts of one song keep their levels;
+    // a look-ahead limiter holds the peak at -1 dBFS. `gain_db` sets the gain outright (for
+    // stems or stages that must match a mix made earlier); the limiter still guards the peak.
+    let (full, loud_text, loud_data) = match (a.get("gain_db").and_then(|v| v.as_f64()), a.get("loudness")) {
+        (Some(g), _) => {
+            let k = 10f32.powf(g as f32 / 20.0);
+            let mut x = kit::Stem { l: r.audio.l.iter().map(|v| v * k).collect(), r: r.audio.r.iter().map(|v| v * k).collect() };
+            let red = song::balance::limit(&mut x, RATE, -1.0);
+            let after = render::measure::lufs(&x, RATE);
+            let lim = if red > 0.05 { format!(", the limiter took up to {red:.1} dB off peaks") } else { String::new() };
+            (x, format!(" Gain {g:+.1} dB as asked: {after:.1} LUFS{lim}."), json!({"gain_db": g, "after_lufs": after, "limited_db": red}))
+        }
+        (None, Some(Value::String(w))) if w.trim() == "as is" => (r.audio.clone(), " Level as is (no loudness change).".to_string(), json!("as is")),
+        (None, l) => {
+            let target = match l {
+                None | Some(Value::Null) => -16.0,
+                Some(v) => v.as_f64().ok_or_else(|| anyhow::anyhow!("loudness is a number (LUFS, e.g. -16) or \"as is\""))? as f32,
+            };
+            let (x, g, now, after, red) = song::balance::to_loudness(&r.audio, RATE, target, -1.0);
+            let lim = if red > 0.05 { format!("; the limiter held the peak at -1 dBFS, taking up to {red:.1} dB off the loudest peaks") } else { "; the peak stays under -1 dBFS".to_string() };
+            let txt = format!(" Loudness: the song was {now:.1} LUFS; gain {g:+.1} dB brought it to {after:.1} LUFS (target {target:.0}, measured over the whole song){lim}.");
+            (x, txt, json!({"target_lufs": target, "before_lufs": now, "gain_db": g, "after_lufs": after, "limited_db": red}))
+        }
+    };
+    let cut = kit::Stem { l: full.l[a0..a1].to_vec(), r: full.r[a0..a1].to_vec() };
+    let heard = song::render::heard(&r.loops, &setup)?;
+    let (bt, bd) = balance(&r.audio, &heard, &r.perf.placed);
+    let path = match s(a, "path").filter(|p| !p.is_empty()) {
+        Some(p) => out_path(&ctx.session.dir, &p)?,
+        None => {
+            let dir = ctx.session.renders_dir();
+            std::fs::create_dir_all(&dir)?;
+            let name = s(a, "name").filter(|n| !n.is_empty()).unwrap_or_else(|| format!("export-{}-{}", song.rev, now_ms() as u64));
+            let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+            dir.join(format!("{name}.wav"))
+        }
+    };
+    render::sources::write_wav(&path, &cut, RATE)?;
+    if s(a, "path").filter(|p| !p.is_empty()).is_none() && s(a, "name").filter(|n| !n.is_empty()).is_none() && a.get("start_s").is_none() && a.get("len_s").is_none() {
+        prune_renders(&ctx.session.renders_dir(), "export-", &path, 3);
+    }
+    let (s0, s1) = (a0 as f64 / RATE as f64, a1 as f64 / RATE as f64);
+    Ok(Out {
+        text: format!(
+            "Wrote {} ({:.1} s to {:.1} s of song version {}{}, rendered in {:.1} s).{}\n{}",
+            path.display(),
+            s0,
+            s1,
+            song.rev,
+            if gone.is_empty() { String::new() } else { format!(", with {} off", gone.join(", ")) },
+            r.seconds_to_render,
+            loud_text,
+            bt
+        ),
+        data: Some(json!({"path": path.display().to_string(), "rev": song.rev, "start_s": s0, "len_s": s1 - s0, "rate": RATE, "bypassed": gone, "loudness": loud_data, "balance": bd})),
+        ..Default::default()
+    })
+}

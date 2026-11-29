@@ -1,0 +1,9 @@
+click Play
+wait 1
+agent create_block {"recipe":"amp-crunch","manifest":{"name":"Warm Crunch"}}
+wait 2
+agent create_block {"recipe":"transient-shaper","manifest":{"name":"Kick Punch"}}
+wait 2
+agent create_block {"recipe":"slap-echo","manifest":{"name":"Voice Slap","target":"voice"}}
+wait 2
+shot 10-agent-drafts

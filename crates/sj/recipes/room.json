@@ -1,0 +1,1 @@
+{"id":"room","name":"Room","description":"Puts the sound in a small live room.","target":"snare","slider":{"bipolar":false,"pos_label":"roomier","default":0.4},"params":[{"param":"mix","points":[[0,0],[1,0.6]]}],"options":[{"id":"size","label":"Size","param":"decay_s","min":0.2,"max":2.5,"default":0.6,"unit":"s"}],"intent":{"metric":"sustain_ms","direction":"up"}}

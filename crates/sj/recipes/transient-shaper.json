@@ -1,0 +1,1 @@
+{"id":"transient-shaper","name":"Punch","description":"Makes the very start of each hit land harder, or softer.","target":"kick","slider":{"bipolar":true,"neg_label":"softer","pos_label":"punchier","default":0.5},"params":[{"param":"attack_db","points":[[-1,-10],[0,0],[1,10]]}],"intent":{"metric":"punch_db","direction":"up"}}

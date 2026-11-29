@@ -1,0 +1,5 @@
+tab song
+wait 1
+shot 13-song-draft-tab
+click Keep song changes
+wait 1

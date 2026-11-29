@@ -1,0 +1,186 @@
+[oc started: ses_ddadc0394fffGDF0OPwd1qrbPY]
+# Research report: tone-match and DSP stack for a Rust band DAW
+
+No files were created or changed. "Read" means I read the page or API response itself. "Snippet" means I saw only a search-result summary.
+
+## Q1. Neural Amp Modeler (NAM)
+
+| Item | Finding | Source |
+|---|---|---|
+| NeuralAmpModelerCore licence | MIT (© 2023 Steven Atkinson). C++ with Eigen. The trainer repo is also MIT. | raw LICENSE files on github.com/sdatkinson (read) |
+| Architectures | A1 WaveNet (sizes standard, lite, feather, nano), LSTM, and the newer A2, which is one slimmable model with A2-Full and A2-Lite sizes. A2 is now the TONE3000 default. | tone3000.com/blog/introducing-neural-amp-modeler-nam-architecture-2-a2 (read), guitarhub.org/resources/nam-a2-open-tone-format (read) |
+| `.nam` file | Model files record their expected sample rate (trainer v0.7.0). nam-rs does no resampling and assumes 48 kHz unless the file says otherwise. | neuralampmodeler.com/post/nam-trainer-v0-7-0-is-released (read), nam-rs README (read) |
+
+**Rust inference crates.** The model-loading API is unverified for all of them.
+
+| Crate | Version / date | Licence | Notes |
+|---|---|---|---|
+| `nam-rs` (OpenSauce/nam-rs) | 0.4.0, 2026-07-27, 14k downloads | MIT | Matches NAM Core to 1e-5. Supports WaveNet, LSTM and A2. No heap allocation on the audio thread. |
+| `NeuralAmpModeler-rs` (fabiohl) | crates.io 4.0.0, 2026-11-23; Cargo.toml says 4.1.0 | Apache-2.0 | Pure Rust with a NEON backend for Apple Silicon. Includes UPOLS cab convolution, a resampler and oversampling. Created 2026-07-25, so it is young. MSRV 1.99. |
+| `valverig-nam` | 0.0.2, 2026-11-14 | MIT | Covers every architecture the reference registers. Allocation-free. No benchmark figures. |
+| `tone3000` | 0.1.0, 2026-08-12 | not read | Async client for the TONE3000 API. |
+
+Sources: crates.io API and the READMEs (read).
+
+**CPU cost per instance.**
+- nam-rs on an x86-64 desktop core: WaveNet is about 1.9 µs/sample, roughly 11× real-time at 48 kHz. LSTM is about 1.2 µs/sample (README, read).
+- NeuralAmpModeler-rs reports its headroom as a share of the real-time budget: Lite 3.9%, Feather 1.1%, Nano 0.9% (README, read). I did not find a figure for standard. A fork reports Lite 4.3%, Feather 1.5%, Nano 1.4% (snippet).
+- The trainer v0.7.0 post says nano is about half the CPU of feather. A forum quote of the trainer docs says lite is about 1.5× faster than standard and feather more than 2× faster (snippet).
+- The A2 blog (read) claims A2-Full uses 30–40% less CPU than A1-Standard. It also claims an Apple M-series MacBook can run 64 A2-Full or 200 A2-Lite at once. That is a vendor claim.
+- I found no Apple Silicon benchmark for standard models from an independent source.
+
+**Captures: TONE3000** (formerly ToneHunt).
+- Each tone carries a licence chosen by the uploader: t3k, cc-by, cc-by-sa, cc-by-nc, cc-by-nc-sa, cc-by-nd, cc-by-nc-nd or cco. Uploaders keep ownership (tone3000.com/api, read). A bundled capture library therefore needs a per-file licence filter.
+- The sharing guidelines allow analog gear, cabs, pedals and rigs. They forbid captures of commercial software without permission (tone3000.com/guides/tone-sharing-guidelines, read).
+- API base is `https://www.tone3000.com/api/v1`. Endpoints are `/tones/search`, `/tones/{id}` and `/models?tone_id=`. The rate limit is 100 requests per minute (tone3000.com/api and github.com/tone-3000/api, read).
+- Every endpoint needs an end-user OAuth2 + PKCE login, and there is no anonymous access (tone3000 crate README, read).
+- Apps use a publishable `t3k_pub_…` key as the OAuth `client_id`. Loopback redirects are accepted. You must pass `architecture` explicitly, or A2 models are excluded.
+- Independent developers use the `select_tone` and `load_tone` browser flows plus bounded list endpoints, free if they cross-promote TONE3000. Search needs Device Authorization. Companies need a commercial agreement. Terms are dated 2026-07-07.
+- **Plexi-type captures:** I did not run a search on TONE3000 itself. The site is a Next.js app and search needs a login. I cannot confirm that Plexi captures exist, although they are very likely.
+
+**Alternatives.**
+- RTNeural is BSD-3-Clause, C++. It supports Dense, GRU, LSTM and Conv1D, with Eigen, xsimd or STL backends (README, read).
+- AIDA-X is GPL-3.0 and uses RTNeural models plus cab IRs (LICENSE, read). Its GPL makes it unsuitable to embed, but its model format is usable.
+
+## Q2. Cab impulse responses and convolution
+
+**Open-licence cab IRs.** Licences here are weak.
+
+| Pack | Licence evidence | URL |
+|---|---|---|
+| Jester Dyne "Brutal" (15 IRs, Behringer cab) | CC0 per third parties. The author's own page says only "free even for commercial use" (read). | jester-dyne-productions.com/brutal-ir-pack/ |
+| Jester Dyne "Emerald" (6 IRs, Marshall 1960AX Greenback) | Free for commercial use, but no redistribution or resale. That bars bundling. | jester-dyne-productions.com/emerald-ir-pack/ |
+| itsmusician IR-Library | MIT, v2.0.0, 738 IRs. Mostly creative IRs and rooms rather than guitar cabs (read). | github.com/itsmusician/IR-Library |
+| Soundwoofer | Described as public domain. Looks stale (snippet). | not read |
+
+I found no verified CC0 or CC-BY Marshall 4x12 pack. The practical route is to let users pull IRs from TONE3000 under each IR's own licence, or to record your own.
+
+**Rust convolvers.** Latency figures below are as stated in the READMEs.
+
+| Crate | Licence | Notes |
+|---|---|---|
+| `fft-convolver` 0.4.0 (2026-06-15, 222k downloads) | MIT | Port of HiFi-LoFi FFTConvolver. Zero latency, uniform or two-stage partitioned. On a Ryzen 9900X: a 4,096-sample IR takes 3.7 µs per block, and a 65,536-sample IR takes 40.8 µs uniform or 16.1 µs two-stage. Source: github.com/neodsp/fft-convolver (read). |
+| `rt-fft-convolver` 1.0.0 (2026-11-28) | MIT | Brand new, 226 downloads. README returned 404. |
+| `rconvolve` 0.1.2 | MIT OR Apache-2.0 | Not benchmarked. |
+| `sjconv` 1.1.0 | MIT | Built for JACK. |
+| UPOLS inside NeuralAmpModeler-rs | Apache-2.0 | 1.24 µs for a 2,048-sample IR (units not stated). |
+
+## Q3. How commercial tone-match works
+
+Primary manuals were not readable: the Fractal PDF and wiki failed to fetch. Everything below the iZotope row is from snippets and forum posts.
+
+| Product | Method | Limits |
+|---|---|---|
+| Fractal Tone Match | You capture a reference signal and the preset's own output with the X and Y buttons. AVG TIME or PEAK HOLD sets the analysis window. It then applies smoothing and an Amount control. The result is a match EQ or IR that can sit after the cab, or be exported as a User Cab on the Axe-Fx III (snippets). | Forum consensus is that it matches EQ only and cannot match gain. I found no evidence for FIR or pink-noise specifics, so the algorithm detail is unverified. |
+| BIAS Amp Match | It compares the selected amp model with a target, either a miked amp or a recorded track. You pick a similar starting preset, strum to capture both, then click Match. It is a Pro-tier feature (Premier Guitar and Sweetwater snippets). | Recorded tracks must be isolated and clean. Reviewers call the cab matches poor. |
+| IK ToneX | The capture file is real guitar and bass signals, not just test tones. A neural network is trained in minutes at three quality levels. Parametric Tone Models were announced in October–November 2026 (company claim, snippets). | This is capture of a device you have, not tone-match from a song. |
+| Kemper | Sends chirps, sweeps and noise through the amp, then refines with guitar playing. A CabDriver stage separates amp from cab. Proprietary and unpublished (Sweetwater, snippet). | Not applicable to a recording. |
+| iZotope Match EQ | Takes a reference snapshot and an "apply to" snapshot, computes the difference curve, and applies it with a linear-phase EQ of over 8,000 bands. iZotope advises Amount ≤50% and matching overall tonal shape only (docs.izotope.com/ozone12/en/match-eq.html, read). | Spectral shape only. |
+
+**Common algorithm, inferred from the above:** average the long-term spectrum of the reference and of the local signal, take the smoothed difference, and realize it as an EQ or short FIR. It cannot reproduce gain structure, compression or the dynamic response of distortion. It needs an isolated guitar, since other instruments in the reference distort the spectrum. This is my inference. No source states it as a formal spec.
+
+## Q4. Recovering effect chains and reference tone transfer, 2022–2026
+
+I read the abstracts on arxiv.org. I did not read the papers' result tables.
+
+| Work | What it does | Needs training? |
+|---|---|---|
+| ST-ITO (arXiv 2410.21233, ISMIR 2024) | Searches the parameter space of any effect chain at inference time with a gradient-free optimizer. It uses a learned style metric. Works for non-differentiable and unseen effects. Code at csteinmetz1/st-ito. | The metric is pretrained. No new model is needed per chain. |
+| DeepAFx-ST (arXiv 2207.08759) | Differentiable parametric EQ and compressor. An extension adds distortion and reverb (snippet). | Needs training per setup. |
+| Diff-MST (arXiv 2407.08889) | Multitrack mixing console from a reference mix. Targets mixing, not guitar tone (snippet). | Pretrained, but not guitar-specific. |
+| DAFx24 paper 53 | Estimates the effect chain and recovers the dry signal from multi-effect guitar. I could not get its accuracy figures. | Trained models. |
+| arXiv 2604.22276 (ICASSP 2026) | A DNN predicts the dry signal and effect types. A reconstruction search then fits order and parameters. Best result came from predicting the type combination first and searching order and parameters after. | Trained DNNs plus search. |
+| arXiv 2504.04751 (DAFx25) | Unsupervised estimation of nonlinear guitar effects. Diffusion is more stable. The adversarial method is better for strong distortion. | Trained. |
+| EG-VAE (arXiv 2608.05513) | Guitar tone transfer and dry-signal recovery. It claims to beat task-specific baselines. | Trained. |
+| arXiv 2410.04702 | Zero-shot amp modelling from reference audio, with a plugin demo. A guitar-only segment from a mixed track via source separation is the reference. | Trained. |
+| Comunità et al., arXiv 2012.03216 | Classifies 13 overdrive, distortion and fuzz effects and estimates their parameters. The DAFx 2020 version reported ±5–16% error on the parameter scale (snippet). | Trained. |
+
+**No-new-model options:**
+- **ST-ITO-style search** with an existing pretrained metric. It is the only approach I found that works with arbitrary effects. It is slow and has no published guitar-from-a-song benchmark.
+- **Classic grey-box fitting.** A tone-stack parameter search, as in the Aalto paper (snippet), is also feasible.
+- **Spectral match as in Q3**, which is cheapest.
+
+There is no published work I could find on "tone from a recording" that outputs a NAM model. I found one hobby repo (ToneEngine7) that does parameter optimization on one virtual amp. Its own README says real recordings and song input are future work (snippet). I could not assess how accurate any of these are on real mixed songs.
+
+## Q5. Stem separation without Python
+
+**Demucs.**
+- The code is MIT (raw LICENSE, read). The repository is no longer maintained. The author points to a fork at adefossez/demucs (README, read).
+- **The weights are not clearly MIT.** A third-party licence review quotes the maintainer in issue #327: "The model weights are not covered by the MIT license, and are provided only for scientific purposes." (github.com/galenoferreira/xeon_split_audio docs, read; I did not open issue #327 itself.) The review concludes that Demucs weights are dev-only. An ONNX re-host labels itself MIT, but the review says re-hosters are not authoritative. This is a blocker for shipping the weights.
+- **Guitar quality.** The README says "okay quality for `guitar`, but a lot of bleeding and artifacts for the `piano` source" (read). ZFTurbo's table gives no guitar SDR for htdemucs_6s (read). I found no citable guitar SDR. A third-party source says SDR on guitar and piano is significantly lower than on the main four stems (snippet).
+
+**Runtimes.**
+
+| Option | Licence | Notes |
+|---|---|---|
+| demucs.cpp (sevagh) | MIT | Eigen with ggml-format weights for hdemucs_mmi, htdemucs, htdemucs_6s and htdemucs_ft. The 6-stem file is 53 MB in f16. Built for low memory, which costs speed (README, read). No Apple Silicon timing found. |
+| htdemucs_6s ONNX (StemSplitio, Hugging Face) | MIT-labeled | On an Apple M4 Pro CPU, one 7.8 s segment takes about 1.6 s, a real-time factor of 0.20, with about 1.1 GB RAM. CoreML is selectable (model card, read). |
+| `ort` 2.0.0-rc.15 (2026-10-19) | MIT OR Apache-2.0 | Still a release candidate. |
+| `candle-core` 0.11.1 (2026-10-31) | MIT OR Apache-2.0 | |
+| `burn` 0.23.0-pre.2 (2026-11-09) | MIT OR Apache-2.0 | Pre-release. |
+| `tract-onnx` 0.23.11 (2026-11-27) | MIT OR Apache-2.0 | |
+| `charon-audio` 0.1.2 (2026-09-26) | MIT OR Apache-2.0 | Rust ONNX separation pipeline. Young. |
+| `stem-splitter-core` 1.2.0 (2026-04-13) | MIT OR Apache-2.0 | |
+| `candle-roformer` 1.0.2 | MIT | Vocal and instrumental only. |
+
+Sources: crates.io API (read).
+
+**RoFormer family and SCNet.**
+- The MSST training code (ZFTurbo) is MIT (LICENSE, read). It supports BS-RoFormer, Mel-Band RoFormer and SCNet.
+- Weight licences are per checkpoint. The maintainer confirmed MIT for two checkpoints (BS-RoFormer ep_17 and "Mega 53"). SCNet XL was unconfirmed as of 2026-11-26 (issue #274, read).
+- The same licence review says the becruily guitar Mel-Band RoFormer checkpoints are dev-build only and may need a paid licence. I did not verify that against a primary source.
+- I found no confirmed-MIT guitar stem checkpoint. The six-stem BS-RoFormer in `hexastem` has an unverified licence.
+- I did not find speed figures for RoFormer on Apple Silicon.
+
+## Q6. Faust resources
+
+Library licences are declared inside each file.
+
+| Library | Content | Licence |
+|---|---|---|
+| `tonestacks.lib` | Guitarix project, based on D.T. Yeh. Models named: bassman, mesa, twin, princeton, jcm800, jcm2000, jtm45, mlead, m2199, ac30, ac15, soldano, sovtek, peavey, ibanez, roland, ampeg, bogner, among others. There is no `plexi` entry. `jtm45` and `jcm800` are the nearest Marshall models. A Plexi would need its component values added to the same function. | `declare license "LGPL-2.1-or-later"` (read) |
+| `tubes.lib` | Guitarix tube stages T1/T2/T3 for 12AX7, 12AT7, 12AU7, 6V6, 6DJ8 and 6C16, using precomputed tables | The header credits Guitarix, but I found no licence declaration in the file. Unverified. |
+| `wdmodels.lib` | Wave digital filter adaptors, a diode-pair model and a transformer model | LicenseRef-STK-4.3 (MIT-style), per-function (read) |
+| `aanl.lib` | Antialiased nonlinearities by first-order and second-order antiderivative methods (ADAA1/ADAA2), plus hardclip, tanh1, arctan, wavefolders and others | MIT (read) |
+| `vaeffects.lib` | Virtual-analog filters | LicenseRef-STK-4.3 (read) |
+
+- Guitarix: `trunk/COPYING` says "GPL version 2 or later", with some files under other licences (raw COPYING, read). GitHub's licence API returned none. The Guitarix `tonestack.dsp` and the faustlibraries `tonestacks.lib` credit the same origin, but the faustlibraries copy declares LGPL.
+- Faust: the latest release is 2.95.5 (2026-11-28, GitHub API). The compiler licence is unclear: GitHub reports NOASSERTION, and sources conflict between GPL and LGPL. Grame's FAQ says the compiler's licence does not apply to generated code (snippet). Library and architecture-file notices must still be kept. Read the FAQ on faustdoc.grame.fr before shipping.
+- Convolution: `filters.lib` has `fi.fir(bv)`, a direct-form FIR. I found no partitioned or FFT convolver in the Faust libraries I scanned (`signals.lib`, `misceffects.lib` and `filters.lib` show nothing). Direct-form FIR costs one multiply-add per tap per sample, so a 2,048-tap cab is about 98M MACs per second at 48 kHz. In practice you would convolve in Rust with `fft-convolver` and use Faust for everything else. My search did not turn up a Faust-specific answer, so this is my reading of the libraries.
+
+## Q7. Vocal tools
+
+| Tool | Licence | Formant handling | Rust |
+|---|---|---|---|
+| signalsmith-stretch (latest commit 2026-10-22) | MIT (README, read) | `setFormantFactor` and `setFormantBase`. The README says the correction is "not as sharp as monophonic algorithms (such as PSOLA)" and wants a rough f0 estimate. Multi-octave shifts are supported. | `signalsmith-stretch` 0.1.3 (2025-09-18, 218k downloads, MIT), a wrapper by Colin Marc; `ssstretch` 0.1.0 |
+| Rubber Band | GPL-2.0-or-later. A commercial licence is needed for anything else, and the README says you may not distribute through the Apple App Store without one (README, read). | Not read | `rubberband` 0.1.5 (2026-09-18), GPL |
+| WORLD vocoder (mmorise), v1.0.1 (2026-02-18), pushed 2026-10-09 | Modified BSD, no endorsement clause (LICENSE, read) | Analyses f0, spectral envelope and aperiodicity separately, so formants are independent of pitch. This is from my knowledge of the method, not from a page I read this session. | `rsworld` 0.1.0 (2019, MIT, a wrapper); `world-rs` 0.1.0 (2026-09-11), unchecked |
+| TD-PSOLA | `tdpsola` 0.1.0 (2020) is AGPL-3.0 and unmaintained | Preserves formants by design (crate description) | Only Rust PSOLA I found |
+| Pitch detection | `pyin` 1.2.0 (MIT), `pitch-detection` 0.3.0 (MIT/Apache-2.0) | n/a | Enough for monophonic f0 |
+
+**Tuning (blog-level guidance only).**
+- Retune speed is the main control. Slow settings keep vibrato and slides. Suggested starting ranges vary by source and should be checked by ear. Examples: about 30–50 ms for natural results, and faster for stacked harmonies so layers lock together.
+- Turn formant preservation on for large shifts.
+- Sources are vendor blogs: slatedigital.com and others (snippet).
+
+**Doubles and harmonies.** I found no source on making doubles or harmonies from a single take. My own reasoning, not researched: shift copies by small amounts, add independent micro-timing and pitch variation, and use a formant-correct shifter for harmony intervals.
+
+## Could not verify
+
+- Fractal Tone Match and BIAS Amp Match internals: the manuals did not fetch, so everything is forum and snippet level.
+- Accuracy numbers from DAFx24 paper 53, ST-ITO, EG-VAE and the other Q4 papers.
+- Any guitar-stem SDR for htdemucs_6s or the RoFormer checkpoints.
+- Demucs weight licence: confirmed only second-hand. I did not open issue #327.
+- Licences of the becruily guitar checkpoint and the SCNet XL weights.
+- Apple Silicon speed for demucs.cpp, BS-RoFormer and SCNet.
+- `tubes.lib` licence declaration.
+- Whether TONE3000 has Plexi captures, and the exact licence mix of what is available.
+- A real Apple Silicon CPU benchmark for standard NAM models. The only figures are x86 and vendor claims.
+- Whether the Rust NAM crates load every `.nam` in the wild. The 1e-5 parity claim comes from the crate's README only.
+- Rubber Band's formant behaviour.
+- Whether `world-rs` is more than a stub.
+- The Faust compiler's own licence.
+
+[oc session: ses_ddadc0394fffGDF0OPwd1qrbPY | tokens in=2 out=8119]
+
+[exited with code 0]

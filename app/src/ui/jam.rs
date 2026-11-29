@@ -1,0 +1,879 @@
+//! The Jam panel: the tape of what was just played, and the ideas kept from it.
+//!
+//! The app listens all the time. Nothing has to be armed: play, and when a
+//! phrase came out well, press K. The phrase is cut on its bar lines, its
+//! timing is tightened, its tempo, key and chords are read, and a drummer and
+//! a bass player join in. The idea then loops, ready to play over.
+
+use super::St;
+use crate::builder::{IdeaView, Job, KeepJob, View};
+use crate::engine::Msg;
+use crate::widgets::{BRAND, GOOD, dim};
+use egui::{Color32, RichText, Stroke, Ui, vec2};
+use render::sources::SOURCES;
+use serde_json::json;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+/// Where a kept phrase goes: (lane, label, what it means).
+pub const LANES: [(&str, &str, &str); 4] = [
+    ("guitar", "Guitar", "Kept as a guitar part."),
+    ("lead", "Lead", "Kept as a lead line on top of the rest."),
+    ("bass", "Bass, from my guitar", "Play the bass line on the guitar. It is kept an octave down and shaped like a bass."),
+    ("voice", "Voice", "Singing or humming into the microphone. It is kept as you sang it: the timing is not moved."),
+];
+pub const GENRES: [&str; 12] = ["any style", "rock", "funk", "jazz", "latin", "blues", "soul", "reggae", "punk", "pop", "hiphop", "country"];
+
+/// One column of the tape picture covers this many frames (10 ms).
+const BIN: u64 = 480;
+/// Seconds of tape on screen.
+const SHOWN: f64 = 40.0;
+/// Width of an idea card's inside.
+const CARD_W: f32 = 384.0;
+
+pub struct JamSt {
+    /// The part open in "Play a part myself": what is kept goes on it.
+    pub learning: Option<String>,
+    /// "Keep as" and the place chosen for the last keep, so an Undo can put both back.
+    pub last_keep: Option<(usize, bool)>,
+    /// After such an Undo: the next keep goes the other way from the usual, as the undone one did.
+    pub again_other: bool,
+    pub lane: usize,
+    pub genre: usize,
+    pub tighten: bool,
+    bins: VecDeque<[f32; 2]>,
+    /// Tape index of the first column, and of the next sample to draw.
+    bins_from: u64,
+    binned_to: u64,
+    /// Phrases found on the tape, as tape indices.
+    pub phrases: Vec<(u64, u64)>,
+    finder: Option<Receiver<Vec<(u64, u64)>>>,
+    found_at: Instant,
+    found_to: u64,
+    /// Stretches that became ideas: start, end, idea.
+    pub kept: Vec<(u64, u64, String)>,
+    select: Option<(u64, u64)>,
+    drag_from: Option<u64>,
+    pub keeping: bool,
+    level: f32,
+    chords: HashMap<String, String>,
+    sent_lane: Option<(u8, bool)>,
+    /// The idea whose card should be scrolled into view.
+    pub reveal: Option<String>,
+    /// Since when a real input has been open, and the loudest thing heard on it since.
+    live_since: Option<Instant>,
+    heard: f32,
+    /// The style picker has been set from the project once.
+    synced: bool,
+    /// Finished example projects ("Demo - ..."), looked up once: name without the prefix, folder.
+    demos: Option<Vec<(String, std::path::PathBuf)>>,
+}
+
+impl Default for JamSt {
+    fn default() -> Self {
+        Self {
+            learning: None,
+            last_keep: None,
+            again_other: false,
+            lane: 0,
+            genre: 0,
+            tighten: true,
+            bins: VecDeque::new(),
+            bins_from: 0,
+            binned_to: 0,
+            phrases: Vec::new(),
+            finder: None,
+            found_at: Instant::now(),
+            found_to: 0,
+            kept: Vec::new(),
+            select: None,
+            drag_from: None,
+            keeping: false,
+            level: 0.0,
+            chords: HashMap::new(),
+            sent_lane: None,
+            reveal: None,
+            synced: false,
+            demos: None,
+            live_since: None,
+            heard: 0.0,
+        }
+    }
+}
+
+impl St {
+    /// What to say when Listen is on and nothing, or next to nothing, comes in.
+    pub(crate) fn no_input_note(&self) -> Option<String> {
+        let since = self.jam.live_since?.elapsed().as_secs_f32();
+        let dev = self.input.as_ref().map(|i| i.device.clone()).unwrap_or_default();
+        if since > 4.0 && self.jam.heard == 0.0 {
+            Some(format!(
+                "Nothing at all is coming in from {dev}. If macOS never asked whether SuperJam may use the microphone, allow it in System Settings, Privacy & Security, Microphone, then switch Listen off and on. Otherwise pick the right input in the Sound menu."
+            ))
+        } else if since > 10.0 && self.jam.heard < 0.004 {
+            Some(format!("Almost nothing is coming in from {dev}. Turn up the instrument or the input level, or pick another input in the Sound menu."))
+        } else {
+            None
+        }
+    }
+}
+
+fn find_phrases(from: u64, x: &[f32], rate: u32) -> Vec<(u64, u64)> {
+    capture::phrase::phrases(x, rate, &jam::phrase_params()).iter().map(|p| (from + (p.start.max(0.0) * rate as f64) as u64, from + (p.end.max(0.0) * rate as f64) as u64)).collect()
+}
+
+impl St {
+    /// True while the app hears the instrument.
+    pub fn listening(&self) -> bool {
+        self.input.is_some() || self.sim.as_ref().map(|s| s.tx.is_some()).unwrap_or(false)
+    }
+
+    /// The input level, 0 to 1.
+    pub fn input_level(&self) -> f32 {
+        self.jam.level
+    }
+
+    /// Once per frame: follow the tape.
+    pub(super) fn jam_tick(&mut self) {
+        let tape = self.remote.tape.clone();
+        let (lo, hi) = tape.available();
+        if self.jam.binned_to < lo || self.jam.binned_to > hi {
+            self.jam.bins.clear();
+            self.jam.bins_from = lo - lo % BIN + if lo % BIN == 0 { 0 } else { BIN };
+            self.jam.binned_to = self.jam.bins_from;
+        }
+        let to = hi - (hi.saturating_sub(self.jam.binned_to)) % BIN;
+        if to > self.jam.binned_to {
+            if let Some(x) = tape.read(self.jam.binned_to, to) {
+                for c in x.chunks(BIN as usize) {
+                    let (mut a, mut b) = (0.0f32, 0.0f32);
+                    for v in c {
+                        a = a.min(*v);
+                        b = b.max(*v);
+                    }
+                    self.jam.bins.push_back([a, b]);
+                }
+                self.jam.binned_to = to;
+            }
+        }
+        while self.jam.bins.len() > 18_000 {
+            self.jam.bins.pop_front();
+            self.jam.bins_from += BIN;
+        }
+        if let Some(rx) = &self.jam.finder {
+            match rx.try_recv() {
+                Ok(p) => {
+                    self.jam.phrases = p;
+                    self.jam.finder = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.jam.finder = None,
+            }
+        }
+        if self.jam.finder.is_none() && hi > self.jam.found_to && self.jam.found_at.elapsed() > Duration::from_millis(500) {
+            let (from, x) = tape.read_last(60.0);
+            let rate = self.remote.rate;
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(find_phrases(from, &x, rate));
+            });
+            self.jam.finder = Some(rx);
+            self.jam.found_at = Instant::now();
+            self.jam.found_to = hi;
+        }
+        let peak = f32::from_bits(self.remote.shared.input_peak.swap(0, Relaxed));
+        self.jam.level = peak.max(self.jam.level * 0.85);
+        if self.input.is_some() {
+            self.jam.live_since.get_or_insert_with(Instant::now);
+            self.jam.heard = self.jam.heard.max(peak);
+        } else {
+            self.jam.live_since = None;
+            self.jam.heard = 0.0;
+        }
+        // What is played live goes on top of an idea's own parts, and in
+        // place of the stand-in guitar on the practice loop.
+        if let Some(view) = &self.view {
+            let name = match LANES[self.jam.lane].0 {
+                "lead" => "lead",
+                "voice" => "voice",
+                _ => "guitar",
+            };
+            let lane = SOURCES.iter().position(|s| *s == name).unwrap_or(0) as u8;
+            let adds = view.section.is_some() || view.whole;
+            if self.jam.sent_lane != Some((lane, adds)) && self.remote.send(Msg::LiveLane { lane, adds }).is_ok() {
+                self.jam.sent_lane = Some((lane, adds));
+            }
+        }
+    }
+
+    /// Keeps the selected stretch of the tape, or the last phrase played.
+    pub fn keep_now(&mut self) {
+        self.keep_as(false);
+    }
+
+    /// Where K would put a phrase played right now: on top of the idea that
+    /// is looping (its id), or `None` for a new idea.
+    pub fn keep_target(&self) -> Option<String> {
+        let view = self.view.as_ref()?;
+        if self.playing && !view.whole { view.section.clone() } else { None }
+    }
+
+    /// Keeps the selected stretch of the tape, or the last phrase played.
+    /// A phrase played along with a looping idea goes on top of that idea,
+    /// anything else becomes a new idea; `other` asks for the opposite.
+    pub fn keep_as(&mut self, other: bool) {
+        if self.jam.keeping {
+            return;
+        }
+        let other = other || std::mem::take(&mut self.jam.again_other);
+        self.jam.last_keep = Some((self.jam.lane, other));
+        let Some(view) = self.view.clone() else { return };
+        let rate = self.remote.rate as f64;
+        let tape = self.remote.tape.clone();
+        let (lo, hi) = tape.available();
+        let marked = self.jam.select.take().filter(|(a, b)| *b > a + (rate * 0.2) as u64).map(|(a, b)| (a.max(lo), b.min(hi)));
+        let mut pick = marked.or_else(|| self.jam.phrases.last().copied().filter(|p| p.1 > lo));
+        if pick.is_none() && hi > lo {
+            let (from, x) = tape.read_last(60.0);
+            pick = find_phrases(from, &x, self.remote.rate).last().copied();
+        }
+        // The last phrase is already an idea and nothing was played since.
+        if let (None, Some((a, b))) = (marked, pick) {
+            let len = b.saturating_sub(a).max(1);
+            let again = self.jam.kept.iter().any(|(ka, kb, _)| (b.min(*kb)).saturating_sub(a.max(*ka)) * 2 > len);
+            if again {
+                self.say("Nothing new since the last keep. Play something, or click a phrase on the tape to keep it again.", false);
+                return;
+            }
+        }
+        let Some((a, b)) = pick else {
+            self.say(if self.listening() { "Nothing to keep yet: play something first." } else { "Nothing to keep yet. Switch on Listen and play something." }, true);
+            return;
+        };
+        let a = a.max(lo);
+        let from = a.saturating_sub((2.0 * rate) as u64).max(lo);
+        let to = (b + (2.0 * rate) as u64).min(hi);
+        let Some(audio) = tape.read(from, to) else {
+            self.say("That playing is no longer on the tape.", true);
+            return;
+        };
+        // Was the loop sounding while this was played? Then its tempo and bar
+        // lines are known, which is far more reliable than reading them.
+        let mid = a + (b.saturating_sub(a)) / 2;
+        let along = if view.whole { None } else { tape.transport_at(a).filter(|_| tape.transport_at(mid.min(hi.saturating_sub(1))).is_some()) };
+        let (known_bpm, bar_line, onto, loop_at) = match along {
+            Some(pos) => {
+                let bar = rate * 60.0 / view.bpm * 4.0;
+                let p = pos as f64;
+                let ahead = (bar - p % bar) % bar;
+                let line = (a - from) as f64 / rate + ahead / rate + crate::builder::ROUND_TRIP_S;
+                let len = view.frames.max(1) as f64;
+                let at_start = (p - (a - from) as f64).rem_euclid(len);
+                (Some(view.bpm), Some(line), view.section.clone(), Some((at_start, len)))
+            }
+            None => (None, None, None, None),
+        };
+        // While a part is being learned ("Play a part myself"), what is kept is a take on that part.
+        let learning = self.jam.learning.clone().filter(|p| !view.whole && view.section.as_deref() == Some(p.as_str()));
+        let (known_bpm, bar_line, onto, loop_at) = match (learning, other, onto.is_some(), view.section.clone()) {
+            // Played along with the part: its tempo and bar lines are known.
+            (Some(_), _, true, _) => (known_bpm, bar_line, onto, loop_at),
+            // Played with the loop stopped: it still goes on the part, at the part's tempo, starting on its first note.
+            (Some(part), _, false, _) => (Some(view.bpm), None, Some(part), None),
+            // The other way round, when asked for.
+            // Played along with an idea, but wanted as an idea of its own.
+            (None, true, true, _) => (known_bpm, bar_line, None, None),
+            // Played alone, but meant for the selected idea: it takes that idea's tempo.
+            (None, true, false, Some(sec)) if !view.whole => (Some(view.bpm), None, Some(sec), None),
+            _ => (known_bpm, bar_line, onto, loop_at),
+        };
+        let genre = if self.jam.genre == 0 { None } else { Some(GENRES[self.jam.genre].to_string()) };
+        let job = KeepJob {
+            rough: ((a - from) as f64 / rate, (b.saturating_sub(from)) as f64 / rate),
+            audio,
+            tape_from: from,
+            lane: LANES[self.jam.lane].0.to_string(),
+            genre,
+            // A voice is kept as sung: moving its notes can be heard.
+            tighten: self.jam.tighten && LANES[self.jam.lane].0 != "voice",
+            known_bpm,
+            bar_line,
+            onto,
+            loop_at,
+            from_file: None,
+        };
+        if self.builder.jobs.send(Job::Keep(Box::new(job))).is_ok() {
+            self.busy += 1;
+            self.jam.keeping = true;
+            self.say("Keeping that…", false);
+        }
+    }
+
+    /// Keeps a recording from a sound file as a new idea, the way a phrase from the tape is kept.
+    pub fn import_file(&mut self, path: &std::path::Path) {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "the file".to_string());
+        if self.jam.keeping {
+            self.say("Still keeping the last one. Drop the file again in a moment.", true);
+            return;
+        }
+        let mut sound = match render::sources::load_sound_mono(path, render::RATE) {
+            Ok(a) if !a.is_empty() => a,
+            _ => {
+                self.say(format!("Could not read {name}. It needs to be a sound file: WAV, a voice memo (m4a), mp3, AIFF or FLAC."), true);
+                return;
+            }
+        };
+        let rate = render::RATE as usize;
+        let long = sound.len() > rate * 90;
+        sound.truncate(rate * 90);
+        // Quiet before and after, as on the tape.
+        let mut audio = vec![0.0f32; rate / 2];
+        audio.extend_from_slice(&sound);
+        audio.extend(std::iter::repeat(0.0).take(rate));
+        let genre = if self.jam.genre == 0 { None } else { Some(GENRES[self.jam.genre].to_string()) };
+        let job = KeepJob {
+            rough: (0.0, audio.len() as f64 / rate as f64),
+            audio,
+            tape_from: 0,
+            lane: LANES[self.jam.lane].0.to_string(),
+            genre,
+            tighten: self.jam.tighten && LANES[self.jam.lane].0 != "voice",
+            known_bpm: None,
+            bar_line: None,
+            onto: None,
+            loop_at: None,
+            from_file: Some(name.clone()),
+        };
+        if self.builder.jobs.send(Job::Keep(Box::new(job))).is_ok() {
+            self.busy += 1;
+            self.jam.keeping = true;
+            self.say(if long { format!("Reading the first minute and a half of {name}…") } else { format!("Reading {name}…") }, false);
+        }
+    }
+
+    /// What a part is called on the Keep buttons: "idea A", or a written part's own name.
+    fn keep_name(&self, id: &str) -> String {
+        match &self.view {
+            Some(v) => Self::section_title(v, id),
+            None => format!("idea {}", id.to_uppercase()),
+        }
+    }
+
+    pub(super) fn jam_panel(&mut self, ui: &mut Ui) {
+        let Some(view) = self.view.clone() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new(self.opening()).weak());
+            });
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Keep as").weak());
+            egui::ComboBox::from_id_salt("jam-lane").selected_text(LANES[self.jam.lane].1).show_ui(ui, |ui| {
+                for (i, l) in LANES.iter().enumerate() {
+                    ui.selectable_value(&mut self.jam.lane, i, l.1).on_hover_text(l.2);
+                }
+            });
+            ui.label(RichText::new("Band plays").weak()).on_hover_text("The style of the practice drummer you play along with, and of the drummer and bass suggested for what you keep.");
+            if !self.jam.synced {
+                self.jam.synced = true;
+                if let Some(i) = view.practice_style.as_ref().and_then(|s| GENRES.iter().position(|g| g == s)) {
+                    self.jam.genre = i;
+                }
+            }
+            let before = self.jam.genre;
+            egui::ComboBox::from_id_salt("jam-genre").selected_text(GENRES[self.jam.genre]).show_ui(ui, |ui| {
+                for (i, g) in GENRES.iter().enumerate() {
+                    ui.selectable_value(&mut self.jam.genre, i, *g);
+                }
+            });
+            if self.jam.genre != before {
+                let g = GENRES[self.jam.genre];
+                let practice = view.section.is_none() && !view.whole;
+                let (style, say) = if self.jam.genre == 0 { ("", "The practice drummer is back to the standard rock groove.".to_string()) } else { (g, format!("The practice drummer now plays {g}.")) };
+                // Stored with the project either way (it is the practice drummer's style), so it is remembered.
+                let say = if practice { say } else { format!("The next idea you keep gets a {} band.", if self.jam.genre == 0 { "matching" } else { g }) };
+                self.call_say("set_loop", json!({ "style": style }), say);
+            }
+            ui.checkbox(&mut self.jam.tighten, "Tighten timing").on_hover_text("Moves each note toward the beat when a phrase is kept. Your playing as it was is kept too.");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lane = LANES[self.jam.lane].0;
+                let usual = self.keep_target();
+                let selected = if view.whole { None } else { view.section.clone() };
+                // After an Undo of a keep that went the other way, K goes that way again.
+                let flip = self.jam.again_other;
+                let target = if flip { if usual.is_some() { None } else { selected.clone() } } else { usual };
+                let label = match (self.jam.keeping, lane, &target) {
+                    (true, _, _) => "Keeping…".to_string(),
+                    (false, "guitar", Some(id)) => format!("Keep on {}  (K)", self.keep_name(id)),
+                    (false, "guitar", None) => "Keep as new idea  (K)".to_string(),
+                    (false, l, Some(id)) => format!("Keep {l} on {}  (K)", self.keep_name(id)),
+                    (false, l, None) => format!("Keep {l} as new idea  (K)"),
+                };
+                let b = egui::Button::new(RichText::new(label).strong().color(Color32::from_gray(20))).fill(BRAND).min_size(vec2(96.0, 24.0));
+                let what = match (self.jam.select.is_some(), target.is_some()) {
+                    (true, true) => "Keeps the stretch you marked, on top of the idea that is looping.",
+                    (true, false) => "Keeps the stretch you marked as an idea of its own.",
+                    (false, true) => "Keeps the last phrase you played, on top of the idea that is looping.\nDrag on the tape to mark another stretch.",
+                    (false, false) => "Keeps the last phrase you played as an idea of its own.\nDrag on the tape to mark another stretch. Play along with a looping idea to add to it.",
+                };
+                if ui.add_enabled(!self.jam.keeping, b).on_hover_text(what).clicked() {
+                    self.keep_now();
+                }
+                // Offer the other place.
+                match (&target, &selected) {
+                    (Some(id), _) => {
+                        if ui.add_enabled(!self.jam.keeping, egui::Button::new("as a new idea").small()).on_hover_text("Keeps the phrase as an idea of its own instead. Shift+K.").clicked() {
+                            if flip {
+                                self.jam.again_other = false;
+                                self.keep_as(false);
+                            } else {
+                                self.keep_as(true);
+                            }
+                        }
+                        let _ = id;
+                    }
+                    (None, Some(id)) => {
+                        if ui.add_enabled(!self.jam.keeping, egui::Button::new(format!("on top of {}", self.keep_name(&id))).small()).on_hover_text("Adds the phrase to this idea instead, at the idea's tempo. Shift+K.").clicked() {
+                            if flip {
+                                self.jam.again_other = false;
+                                self.keep_as(false);
+                            } else {
+                                self.keep_as(true);
+                            }
+                        }
+                    }
+                    (None, None) => {}
+                }
+                if self.jam.select.is_some() && ui.small_button("Clear mark").clicked() {
+                    self.jam.select = None;
+                }
+            });
+        });
+        ui.add_space(2.0);
+        let ideas = view.ideas.len();
+        // The same height with and without ideas, so the tape does not jump.
+        let strip = (ui.available_height() * 0.3).clamp(40.0, 84.0);
+        self.tape_strip(ui, &view, strip);
+        ui.add_space(4.0);
+        if let Some(text) = self.no_input_note() {
+            ui.label(RichText::new(text).color(crate::widgets::DRAFT));
+        }
+        if ideas == 0 {
+            let text = if self.listening() {
+                "Play. When a phrase comes out well, press K: it becomes an idea, with a drummer and a bass player."
+            } else {
+                "Switch on Listen (top bar) and play. Everything is remembered for three minutes; press K to keep the last phrase."
+            };
+            ui.label(RichText::new(text).weak());
+            self.demo_row(ui);
+            return;
+        }
+        // When a project opens, the idea that is selected is brought into view.
+        let first_key = egui::Id::new(("jam-first-look", self.project.clone()));
+        if !ui.data(|d| d.get_temp::<bool>(first_key)).unwrap_or(false) {
+            ui.data_mut(|d| d.insert_temp(first_key, true));
+            if self.jam.reveal.is_none() {
+                self.jam.reveal = view.section.clone();
+            }
+        }
+        // In the order they were kept, A first; more than fit go onto the next row.
+        egui::ScrollArea::vertical().id_salt("ideas").auto_shrink([false, false]).show(ui, |ui| {
+            // As many cards side by side as fit; the rest go onto the next row.
+            let per_row = (((ui.available_width() + 8.0) / (CARD_W + 22.0)).floor() as usize).max(1);
+            for row in view.ideas.chunks(per_row) {
+                ui.horizontal_top(|ui| {
+                    for iv in row {
+                        self.idea_card(ui, &view, iv);
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    fn tape_strip(&mut self, ui: &mut Ui, view: &View, height: f32) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click_and_drag());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let p = ui.painter_at(rect);
+        let v = ui.visuals().clone();
+        p.rect_filled(rect, 4.0, v.extreme_bg_color);
+        let rate = self.remote.rate as f64;
+        let hi = self.remote.tape.written();
+        let span = SHOWN * rate;
+        let left = hi as f64 - span;
+        let x_of = |i: f64| rect.left() + rect.width() * ((i - left) / span) as f32;
+        let i_of = |x: f32| (left + ((x - rect.left()) / rect.width().max(1.0)) as f64 * span).max(0.0) as u64;
+        let band = |a: u64, b: u64| egui::Rect::from_min_max(egui::pos2(x_of(a as f64).max(rect.left()), rect.top() + 3.0), egui::pos2(x_of(b as f64).min(rect.right()), rect.bottom() - 3.0));
+        // Seconds back from now.
+        for s in (5..SHOWN as i32).step_by(5) {
+            let x = rect.right() - rect.width() * s as f32 / SHOWN as f32;
+            p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0, v.faint_bg_color));
+            p.text(egui::pos2(x + 3.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, format!("{s} s ago"), egui::FontId::proportional(9.0), v.weak_text_color());
+        }
+        let last = self.jam.phrases.len().saturating_sub(1);
+        for (n, &(a, b)) in self.jam.phrases.iter().enumerate() {
+            if (b as f64) < left {
+                continue;
+            }
+            let r = band(a, b);
+            let pick = n == last && self.jam.select.is_none();
+            p.rect_filled(r, 3.0, dim(BRAND, if pick { 0.3 } else { 0.13 }));
+            if pick {
+                p.line_segment([r.left_top(), r.right_top()], Stroke::new(2.0, BRAND));
+            }
+        }
+        for (a, b, id) in &self.jam.kept {
+            if (*b as f64) < left {
+                continue;
+            }
+            let r = band(*a, *b);
+            p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(3.0, GOOD));
+            p.text(r.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("Idea {}", id.to_uppercase()), egui::FontId::proportional(10.0), GOOD);
+        }
+        if let Some((a, b)) = self.jam.select {
+            let r = band(a, b);
+            p.rect_filled(r, 2.0, Color32::from_white_alpha(28));
+            p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.5, Color32::WHITE));
+            p.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.5, Color32::WHITE));
+        }
+        // The sound itself.
+        let mid = rect.center().y;
+        let half = rect.height() * 0.42;
+        let peak = self.jam.bins.iter().rev().take((SHOWN * 100.0) as usize).fold(0.05f32, |m, c| m.max(c[1]).max(-c[0]));
+        let px = rect.width().max(1.0) as usize;
+        let wave = if self.listening() { dim(BRAND, 0.9) } else { v.weak_text_color() };
+        for x in 0..px {
+            let (a, b) = (i_of(rect.left() + x as f32), i_of(rect.left() + x as f32 + 1.0));
+            if b <= self.jam.bins_from || a >= self.jam.binned_to {
+                continue;
+            }
+            let i0 = (a.saturating_sub(self.jam.bins_from) / BIN) as usize;
+            let i1 = (((b.saturating_sub(self.jam.bins_from)) / BIN) as usize).max(i0 + 1).min(self.jam.bins.len());
+            let (mut lo, mut top) = (0.0f32, 0.0f32);
+            for i in i0..i1 {
+                lo = lo.min(self.jam.bins[i][0]);
+                top = top.max(self.jam.bins[i][1]);
+            }
+            let xx = rect.left() + x as f32 + 0.5;
+            p.line_segment([egui::pos2(xx, mid - top / peak * half), egui::pos2(xx, mid - lo / peak * half + 1.0)], Stroke::new(1.0, wave));
+        }
+        if !self.listening() && hi == 0 {
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, "The tape is empty", egui::FontId::proportional(12.0), v.weak_text_color());
+        }
+        // Mark a stretch by dragging; click a phrase to mark it.
+        if let Some(at) = resp.interact_pointer_pos() {
+            let i = i_of(at.x);
+            if resp.drag_started() {
+                self.jam.drag_from = Some(i);
+            }
+            if resp.dragged() {
+                if let Some(d) = self.jam.drag_from {
+                    self.jam.select = Some((d.min(i), d.max(i)));
+                }
+            }
+            if resp.clicked() {
+                self.jam.select = self.jam.phrases.iter().find(|p| p.0 <= i && i <= p.1).copied();
+            }
+        }
+        if resp.drag_stopped() {
+            self.jam.drag_from = None;
+        }
+        let about = if view.whole { "the whole song" } else { "the loop" };
+        resp.on_hover_text(format!("The last {SHOWN:.0} seconds you played. The newest phrase is lit; K keeps it.\nDrag to mark another stretch, or click a phrase.\nPlayed along with {about}, a phrase keeps its tempo."));
+    }
+
+    fn idea_card(&mut self, ui: &mut Ui, view: &View, iv: &IdeaView) {
+        let id = iv.idea.section.clone();
+        let take = &iv.idea.take;
+        let looped = view.section.as_deref() == Some(id.as_str());
+        let edge = if looped { BRAND } else { ui.visuals().widgets.noninteractive.bg_stroke.color };
+        let name = format!("Idea {}", id.to_uppercase());
+        let then_loop = looped.then(|| id.clone());
+        let card = egui::Frame::group(ui.style()).stroke(Stroke::new(if looped { 1.5 } else { 1.0 }, edge)).show(ui, |ui| {
+            ui.set_width(CARD_W);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let title = ui.add(egui::Label::new(RichText::new(format!("Idea {}", id.to_uppercase())).strong().color(BRAND)).sense(egui::Sense::click()));
+                    if !looped && title.on_hover_text("Click to make this the idea that plays.").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.loop_section(&id);
+                    }
+                    ui.label(format!("{} bar{} · {:.0} bpm · {}", iv.bars, if iv.bars == 1 { "" } else { "s" }, iv.tempo, take.key));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Discard").on_hover_text("Takes this idea out of the song. Undo (bottom right, or Cmd+Z) brings it back.").clicked() {
+                            if looped {
+                                let other = view.ideas.iter().map(|i| i.idea.section.clone()).filter(|s| *s != id).last().unwrap_or_default();
+                                self.call("set_song_loop", json!({"section": other}));
+                            }
+                            self.call_undo("remove_from_song", json!({"section": id}), format!("Discarded idea {}.", id.to_uppercase()), then_loop.clone());
+                        }
+                        if looped {
+                            ui.label(RichText::new(if self.playing { "looping" } else { "selected" }).small().color(BRAND)).on_hover_text("Play plays this idea, and what you play along with it can be added on top.");
+                        } else if ui.small_button("Loop it").clicked() {
+                            self.loop_section(&id);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Chords").weak());
+                    let busy = self.busy > 0;
+                    let text = self.jam.chords.entry(id.clone()).or_insert_with(|| iv.chords.clone());
+                    // Wraps onto more lines when there are many bars; Enter still finishes the edit.
+                    let r = ui.add(egui::TextEdit::multiline(text).hint_text("none yet: play chords on top, or type them").desired_rows(1).desired_width(310.0)).on_hover_text(if take.chords_sure >= 0.5 { "One bar between each |. Change them if they are wrong; the bass follows.\nE5 means a power chord (no major or minor)." } else { "A guess: the reading was not sure. One bar between each |; the bass follows.\nE5 means a power chord (no major or minor)." });
+                    let bad_key = egui::Id::new(("chords-unreadable", id.as_str()));
+                    let mut bad: Option<String> = ui.data(|d| d.get_temp(bad_key));
+                    if r.changed() {
+                        bad = None;
+                    }
+                    if text.contains('\n') {
+                        *text = text.replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+                        r.surrender_focus();
+                    }
+                    if r.lost_focus() && *text != iv.chords {
+                        let chords = text.clone();
+                        match unreadable_chord(&chords) {
+                            Some(word) => bad = Some(word),
+                            None => {
+                                bad = None;
+                                self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: chords changed. The bass follows them."), then_loop.clone());
+                            }
+                        }
+                    } else if !r.has_focus() && !busy && bad.is_none() {
+                        *text = iv.chords.clone();
+                    }
+                    match &bad {
+                        Some(b) => {
+                            ui.data_mut(|d| d.insert_temp(bad_key, b.clone()));
+                        }
+                        None => ui.data_mut(|d| d.remove::<String>(bad_key)),
+                    }
+                });
+                let bad_key = egui::Id::new(("chords-unreadable", id.as_str()));
+                if let Some(word) = ui.data(|d| d.get_temp::<String>(bad_key)) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("\"{word}\" is not a chord I can read, so nothing changed. Write them like Em, A7, C#m or E5, with | between bars.")).small().color(crate::widgets::BAD));
+                        if ui.small_button("Put the old chords back").clicked() {
+                            self.jam.chords.insert(id.clone(), iv.chords.clone());
+                            ui.data_mut(|d| d.remove::<String>(bad_key));
+                        }
+                    });
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Drummer").weak());
+                    for (n, g) in iv.idea.band.grooves.iter().enumerate() {
+                        let on = iv.groove.as_deref() == Some(g.id.as_str());
+                        let chip = format!("{} {}", style_name(g.style.split('/').next().unwrap_or("groove")), n + 1);
+                        if ui.selectable_label(on, chip.as_str()).on_hover_text(format!("A real drummer's take, recorded at {:.0} bpm. {}", g.bpm, g.why)).clicked() && !on {
+                            self.call_undo("set_drums", json!({"section": id, "groove": g.id}), format!("{name}: the drummer now plays \"{chip}\"."), then_loop.clone());
+                        }
+                    }
+                    if iv.own_drums {
+                        let _ = ui.selectable_label(true, "your own").on_hover_text("A drum part changed by hand or by your agent. The Drums tab shows it. Pick another drummer here to replace it.");
+                    }
+                    let has_drums = iv.groove.is_some() || iv.own_drums;
+                    if ui.selectable_label(!has_drums, "none").clicked() && has_drums {
+                        self.call_undo("remove_from_song", json!({"section": id, "part": "drums"}), format!("{name}: no drummer."), then_loop.clone());
+                    }
+                });
+                if iv.idea.lane != "bass" {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Bass").weak());
+                        // Always in the same order, whichever was suggested first.
+                        let mut styles: Vec<_> = iv.idea.band.bass.iter().collect();
+                        styles.sort_by(|a, b| a.label.cmp(&b.label));
+                        for b in styles {
+                            let on = iv.bass.as_deref() == Some(b.name.as_str());
+                            if ui.selectable_label(on, short(&b.label)).on_hover_text(format!("{}. {}", b.label, b.why)).clicked() && !on {
+                                self.call_undo("set_bass", json!({"section": id, "style": b.name}), format!("{name}: the bass now plays \"{}\".", short(&b.label)), then_loop.clone());
+                            }
+                        }
+                        if iv.own_bass {
+                            let _ = ui.selectable_label(true, "written out").on_hover_text("A bass line written note by note, by your agent. Pick a style here to replace it.");
+                        }
+                        let has_bass = iv.bass.is_some() || iv.own_bass;
+                        if ui.selectable_label(!has_bass, "none").clicked() && has_bass {
+                            self.call_undo("remove_from_song", json!({"section": id, "part": "bass"}), format!("{name}: no bass player."), then_loop.clone());
+                        }
+                    });
+                }
+                // What you played, one row each; a part added on top can be taken off again.
+                if iv.takes.len() > 1 {
+                    for (n, (lane, take_id, len)) in iv.takes.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let sung = lane == "voice";
+                            ui.label(RichText::new(if n == 0 { if sung { "You sang".to_string() } else { "You played".to_string() } } else { format!("On top, {}", n) }).weak());
+                            ui.label(RichText::new(if sung && n == 0 { "a voice line" } else { lane.as_str() }).color(crate::widgets::target_colour(lane)));
+                            let bars = if (len - len.round()).abs() < 0.05 { format!("{:.0}", len) } else { format!("{:.1}", len) };
+                            ui.label(RichText::new(format!("{} bar{}", bars, if (len - 1.0).abs() < 0.05 { "" } else { "s" })).weak().small());
+                            if n > 0 && ui.small_button("Take off").on_hover_text("Removes this part from the idea. Undo brings it back.").clicked() {
+                                self.call_undo("remove_from_song", json!({"section": id, "take": take_id}), format!("{name}: the {lane} part on top is taken off."), then_loop.clone());
+                            }
+                        });
+                    }
+                }
+                // Keeping again starts from the first take alone, so it is only
+                // offered while nothing has been added on top.
+                if iv.takes.len() <= 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        let now = iv.tempo as f64;
+                        let mut pick: Option<f64> = None;
+                        ui.menu_button("Tempo wrong?", |ui| {
+                            ui.label(RichText::new(format!("It was read as {now:.0} bpm. Keep it at:")).weak().small());
+                            let mut offered: Vec<f64> = Vec::new();
+                            for (words, f) in [("Half as fast", 0.5), ("Two thirds as fast", 2.0 / 3.0), ("One and a half times as fast", 1.5), ("Twice as fast", 2.0)] {
+                                let t = now * f;
+                                if (40.0..=240.0).contains(&t) {
+                                    offered.push(t);
+                                    if ui.button(format!("{words}: {t:.0} bpm")).clicked() {
+                                        pick = Some(t);
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            for t in &take.other_tempos {
+                                if offered.iter().all(|o| (o / t - 1.0).abs() > 0.04) && (t / now - 1.0).abs() > 0.04 {
+                                    if ui.button(format!("Another reading: {t:.0} bpm")).clicked() {
+                                        pick = Some(*t);
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            let typed_key = egui::Id::new(("tempo-of-my-own", id.as_str()));
+                            let mut typed: f64 = ui.data(|d| d.get_temp(typed_key)).unwrap_or(now);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Or set it:").weak().small());
+                                let r = ui.add(egui::DragValue::new(&mut typed).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm"));
+                                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, "My tempo"));
+                                if ui.button("Keep at this tempo").clicked() && (typed - now).abs() >= 0.5 {
+                                    pick = Some(typed);
+                                    ui.close();
+                                }
+                            });
+                            ui.data_mut(|d| d.insert_temp(typed_key, typed));
+                        })
+                        .response
+                        .on_hover_text("Reading a tempo from playing alone often lands on half or double. Playing along with the drummer avoids this.");
+                        // The other likely tempos, in plain sight.
+                        let others: Vec<f64> = take.other_tempos.iter().copied().filter(|t| (t / now - 1.0).abs() > 0.04 && (40.0..=240.0).contains(t)).take(2).collect();
+                        if !others.is_empty() {
+                            ui.label(RichText::new("maybe").weak().small());
+                            for t in others {
+                                if ui.small_button(format!("{t:.0} bpm")).on_hover_text(format!("Keeps the same playing again at {t:.0} bpm. Your chords, drummer and bass stay.")).clicked() {
+                                    pick = Some(t);
+                                }
+                            }
+                        }
+                        if let Some(t) = pick {
+                            self.rekeep(&id, Some(t), true);
+                        }
+                        if let Some((n, of)) = take.pass {
+                            ui.label(RichText::new(format!("Pass {n} of {of}")).weak()).on_hover_text("You played it several times; the cleanest pass was kept.");
+                            if ui.small_button("Keep all").clicked() {
+                                self.rekeep(&id, None, false);
+                            }
+                        }
+                    });
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let mut notes = Vec::new();
+                    if take.tightened {
+                        notes.push(if take.moved_ms.0 < 15.0 { "timing tidied a little" } else { "timing tidied" }.to_string());
+                    }
+                    if take.key_sure < 0.5 {
+                        notes.push("key is a guess".to_string());
+                    }
+                    if !notes.is_empty() {
+                        ui.label(RichText::new(notes.join(" · ")).small().weak());
+                    }
+                });
+            });
+        });
+        // A freshly kept idea is brought into view.
+        if self.jam.reveal.as_deref() == Some(id.as_str()) {
+            self.jam.reveal = None;
+            ui.scroll_to_rect(card.response.rect, Some(egui::Align::TOP));
+        }
+    }
+
+    fn rekeep(&mut self, section: &str, bpm: Option<f64>, best_pass: bool) {
+        if self.builder.jobs.send(Job::Rekeep { section: section.to_string(), bpm, best_pass }).is_ok() {
+            self.busy += 1;
+            self.jam.keeping = true;
+            self.jam.chords.remove(section);
+            self.say("Keeping that again…", false);
+        }
+    }
+}
+
+/// A bass style's name, short enough for a chip: "Half-time: long root on 1…"
+/// becomes "Half-time".
+fn short(label: &str) -> &str {
+    let l = label.split(':').next().unwrap_or(label).trim();
+    if l.len() > 18 { l.split(" on ").next().unwrap_or(l).trim() } else { l }
+}
+
+/// The first word in a row of chords that is not a chord, if any.
+/// Bars are separated by |; % repeats the bar before.
+/// Whether the project has no ideas kept from the person's playing.
+pub(crate) fn has_no_ideas(project: &std::path::Path) -> bool {
+    jam::load_ideas(project).is_empty()
+}
+
+pub(crate) fn unreadable_chord(chords: &str) -> Option<String> {
+    for bar in chords.split('|') {
+        for word in bar.split_whitespace() {
+            if word == "%" || word == "-" {
+                continue;
+            }
+            if song::theory::parse_chord(word).is_err() {
+                return Some(word.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// A groove style as a person would write it.
+fn style_name(style: &str) -> String {
+    match style {
+        "neworleans" => "New Orleans".to_string(),
+        "hiphop" => "hip hop".to_string(),
+        "dance" => "dance".to_string(),
+        "afrocuban" => "Afro-Cuban".to_string(),
+        "afrobeat" => "afrobeat".to_string(),
+        "highlife" => "highlife".to_string(),
+        "middleeastern" => "Middle Eastern".to_string(),
+        other => other.to_string(),
+    }
+}
+
+impl St {
+    /// On a project with nothing in it yet: the finished examples, one click away.
+    fn demo_row(&mut self, ui: &mut egui::Ui) {
+        // Only for projects in the project list; a folder opened by hand (tests, `--session`) shows none.
+        if self.project.parent() != Some(sj::session::projects_dir().as_path()) {
+            return;
+        }
+        if self.jam.demos.is_none() {
+            let list = sj::session::projects().into_iter().filter(|p| p.name.starts_with("Demo - ") && p.dir != self.project).map(|p| (p.name.trim_start_matches("Demo - ").to_string(), p.dir)).collect();
+            self.jam.demos = Some(list);
+        }
+        let demos = self.jam.demos.clone().unwrap_or_default();
+        if demos.is_empty() {
+            return;
+        }
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Or look at a finished song first:").weak());
+            for (name, dir) in demos {
+                if ui.button(&name).on_hover_text("Opens this example project. Your own project stays as it is; come back to it through the project's name, top left.").clicked() {
+                    self.want_project = Some(dir);
+                }
+            }
+        });
+    }
+}

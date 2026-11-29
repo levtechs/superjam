@@ -1,0 +1,129 @@
+[
+  {
+    "name": "root8",
+    "label": "Steady eighths on the root",
+    "genres": ["rock", "punk", "pop", "country"],
+    "tempo": [80, 190],
+    "swing": 0.0,
+    "beats_per_bar": 4,
+    "events": [
+      {"at": 0.0, "len": 0.45, "note": "root", "vel": 104},
+      {"at": 0.5, "len": 0.45, "note": "root", "vel": 84},
+      {"at": 1.0, "len": 0.45, "note": "root", "vel": 96},
+      {"at": 1.5, "len": 0.45, "note": "root", "vel": 84, "keep": 1},
+      {"at": 2.0, "len": 0.45, "note": "root", "vel": 100},
+      {"at": 2.5, "len": 0.45, "note": "root", "vel": 84},
+      {"at": 3.0, "len": 0.45, "note": "root", "vel": 96},
+      {"at": 3.5, "len": 0.45, "note": "root", "vel": 86, "keep": 1},
+      {"at": 3.75, "len": 0.2, "note": "approach", "vel": 78, "keep": 2}
+    ]
+  },
+  {
+    "name": "root5",
+    "label": "Root and fifth",
+    "genres": ["country", "rock", "pop", "gospel", "soul"],
+    "tempo": [60, 160],
+    "swing": 0.0,
+    "beats_per_bar": 4,
+    "events": [
+      {"at": 0.0, "len": 0.95, "note": "root", "vel": 104},
+      {"at": 1.0, "len": 0.9, "note": "fifth", "vel": 88, "keep": 1},
+      {"at": 2.0, "len": 0.95, "note": "fifth", "vel": 98},
+      {"at": 3.0, "len": 0.9, "note": "root", "vel": 88, "keep": 1},
+      {"at": 3.5, "len": 0.45, "note": "approach", "vel": 80, "keep": 2},
+      {"at": 1.5, "len": 0.45, "note": "octave", "vel": 72, "keep": 2}
+    ]
+  },
+  {
+    "name": "walking",
+    "label": "Walking: chord notes on every beat with an approach note into the next chord",
+    "genres": ["jazz", "blues", "swing", "neworleans"],
+    "tempo": [70, 260],
+    "swing": 0.6,
+    "beats_per_bar": 4,
+    "events": [
+      {"at": 0.0, "len": 0.9, "note": "root", "vel": 100},
+      {"at": 1.0, "len": 0.9, "note": "chord", "vel": 88},
+      {"at": 2.0, "len": 0.9, "note": "chord", "vel": 92},
+      {"at": 3.0, "len": 0.9, "note": "approach", "vel": 88},
+      {"at": 2.667, "len": 0.3, "note": "chord", "vel": 66, "keep": 2}
+    ]
+  },
+  {
+    "name": "bossa",
+    "label": "Bossa nova: root and fifth, the fifth anticipating beat 3",
+    "genres": ["latin", "bossa", "brazilian", "samba"],
+    "tempo": [100, 160],
+    "swing": 0.0,
+    "beats_per_bar": 4,
+    "events": [
+      {"at": 0.0, "len": 1.4, "note": "root", "vel": 98},
+      {"at": 1.5, "len": 0.45, "note": "fifth", "vel": 84},
+      {"at": 2.0, "len": 1.4, "note": "fifth", "vel": 92, "keep": 1},
+      {"at": 3.5, "len": 0.45, "note": "root", "vel": 82, "keep": 1},
+      {"at": 3.0, "len": 0.45, "note": "octave", "vel": 70, "keep": 2}
+    ]
+  },
+  {
+    "name": "funk16",
+    "label": "Funk: syncopated sixteenths with octaves and dead space",
+    "genres": ["funk", "soul", "hiphop", "dance"],
+    "tempo": [80, 120],
+    "swing": 0.1,
+    "beats_per_bar": 4,
+    "events": [
+      {"at": 0.0, "len": 0.35, "note": "root", "vel": 110},
+      {"at": 0.75, "len": 0.2, "note": "root", "vel": 80},
+      {"at": 1.25, "len": 0.2, "note": "octave", "vel": 92, "keep": 1},
+      {"at": 1.5, "len": 0.2, "note": "root", "vel": 70, "keep": 2},
+      {"at": 2.0, "len": 0.3, "note": "root", "vel": 96},
+      {"at": 2.5, "len": 0.2, "note": "seventh", "vel": 84, "keep": 1},
+      {"at": 2.75, "len": 0.2, "note": "octave", "vel": 90},
+      {"at": 3.25, "len": 0.2, "note": "fifth", "vel": 78, "keep": 2},
+      {"at": 3.5, "len": 0.45, "note": "approach", "vel": 86, "keep": 1}
+    ]
+  },
+  {
+    "name": "onedrop",
+    "label": "Reggae: lazy, leaves beat 1 empty, root then fifth",
+    "genres": ["reggae", "dub"],
+    "tempo": [60, 95],
+    "swing": 0.2,
+    "beats_per_bar": 4,
+    "events": [
+      {"at": 0.5, "len": 0.9, "note": "root", "vel": 100},
+      {"at": 1.5, "len": 0.45, "note": "root", "vel": 80, "keep": 1},
+      {"at": 2.0, "len": 0.9, "note": "fifth", "vel": 94},
+      {"at": 3.0, "len": 0.45, "note": "third", "vel": 82, "keep": 2},
+      {"at": 3.5, "len": 0.45, "note": "approach", "vel": 80, "keep": 1}
+    ]
+  },
+  {
+    "name": "halftime",
+    "label": "Half-time: long root on 1, a pickup into beat 3",
+    "genres": ["rock", "hiphop", "pop", "soul"],
+    "tempo": [60, 180],
+    "swing": 0.0,
+    "beats_per_bar": 4,
+    "events": [
+      {"at": 0.0, "len": 1.9, "note": "root", "vel": 108},
+      {"at": 2.0, "len": 1.4, "note": "root", "vel": 90, "keep": 1},
+      {"at": 3.5, "len": 0.45, "note": "approach", "vel": 84, "keep": 2},
+      {"at": 1.75, "len": 0.2, "note": "fifth", "vel": 72, "keep": 2}
+    ]
+  },
+  {
+    "name": "waltz",
+    "label": "Waltz (3/4): root, fifth, fifth",
+    "genres": ["waltz", "country", "jazz"],
+    "tempo": [80, 200],
+    "swing": 0.0,
+    "beats_per_bar": 3,
+    "events": [
+      {"at": 0.0, "len": 0.9, "note": "root", "vel": 104},
+      {"at": 1.0, "len": 0.9, "note": "fifth", "vel": 82, "keep": 1},
+      {"at": 2.0, "len": 0.9, "note": "fifth", "vel": 84},
+      {"at": 2.5, "len": 0.45, "note": "approach", "vel": 76, "keep": 2}
+    ]
+  }
+]

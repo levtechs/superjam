@@ -1,0 +1,148 @@
+//! `sj`: the command line and MCP server for SuperJam.
+
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use sj::ctx::Ctx;
+use sj::session::{Session, now_ms};
+use std::path::PathBuf;
+
+const HELP: &str = "sj: SuperJam's agent side
+
+  sj mcp [--session DIR] [--as NAME]      run the MCP server on standard input and output
+  sj call TOOL ['{json arguments}']       call one tool and print its answer (pictures go to the renders folder)
+          --json                          print one JSON object instead: ok, text, data, pictures (caption, path)
+  sj tools                                list the tools
+  sj guide [TOPIC]                        print the block-writing guide
+  sj path                                 print the session folder
+  sj check                                say whether everything SuperJam needs is on this computer
+
+The session folder is --session, or $SJ_SESSION, or the project open in the SuperJam window
+(before any project was opened: ~/Library/Application Support/superjam/session).";
+
+/// Prints a line; a closed pipe (`sj call ... | head`) ends the program quietly.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        if let Err(e) = writeln!(std::io::stdout(), $($t)*) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+            return Err(e.into());
+        }
+    }};
+}
+
+fn main() -> Result<()> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut session_dir: Option<PathBuf> = None;
+    let mut who: Option<String> = std::env::var("SJ_AS").ok();
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--session" && i + 1 < args.len() {
+            session_dir = Some(PathBuf::from(args.remove(i + 1)));
+            args.remove(i);
+        } else if args[i] == "--as" && i + 1 < args.len() {
+            who = Some(args.remove(i + 1));
+            args.remove(i);
+        } else if args[i] == "--json" {
+            as_json = true;
+            args.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    let cmd = args.first().map(String::as_str).unwrap_or("help");
+    match cmd {
+        "mcp" => {
+            let mut ctx = Ctx::new(Session::open(session_dir)?);
+            sj::mcp::serve(&mut ctx, who)
+        }
+        "call" => {
+            let Some(tool) = args.get(1) else { bail!("which tool? `sj tools` lists them") };
+            let a: Value = match args.get(2) {
+                Some(s) => serde_json::from_str(s).map_err(|e| anyhow::anyhow!("the arguments are not JSON: {e}"))?,
+                None => json!({}),
+            };
+            let mut ctx = Ctx::new(Session::open(session_dir)?);
+            let out = sj::tools::call(&mut ctx, tool, &a, who);
+            let stamp = now_ms();
+            let mut saved = Vec::new();
+            for (n, (caption, png)) in out.pictures.iter().enumerate() {
+                let p = ctx.session.renders_dir().join(format!("{tool}-{stamp}-{n}.png"));
+                std::fs::write(&p, png)?;
+                saved.push((caption.clone(), p));
+            }
+            if as_json {
+                let pictures: Vec<Value> = saved.iter().map(|(c, p)| json!({ "caption": c, "path": p })).collect();
+                say!("{}", json!({ "ok": !out.is_error, "text": out.text, "data": out.data, "pictures": pictures }));
+            } else {
+                say!("{}", out.text);
+                for (caption, p) in &saved {
+                    say!("[picture] {caption}: {}", p.display());
+                }
+            }
+            if out.is_error {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        "tools" => {
+            for d in sj::tools::defs() {
+                say!("{}\n    {}\n    {}\n", d.name, d.description, d.schema["properties"]);
+            }
+            Ok(())
+        }
+        "guide" => {
+            match args.get(1) {
+                Some(t) => say!("{}", sj::guide::topic(t).unwrap_or_else(|| format!("No such section. Sections: {}", sj::guide::topics().iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(", ")))),
+                None => say!("{}", sj::guide::GUIDE),
+            }
+            Ok(())
+        }
+        "path" => {
+            say!("{}", Session::open(session_dir)?.dir.display());
+            Ok(())
+        }
+        "check" => {
+            // What SuperJam needs on this computer, one line each, with what to do when something is missing.
+            let data = render::sources::data_dir();
+            let faust = pedal::faust::faust_dir();
+            let node = std::process::Command::new(pedal::faust::node()).arg("--version").output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            let kit = data.join("kits/naked-drums/Wilkinson Audio/Naked Drums");
+            let grooves = render::sources::groove_dir();
+            let rows: Vec<(&str, bool, String, &str)> = vec![
+                ("Node (runs the Faust compiler)", node.is_some(), node.clone().unwrap_or_default(), "install Node 20 or newer"),
+                ("Faust compiler", faust.join("node_modules/@grame/faustwasm").exists(), faust.display().to_string(), "run `npm install` in tools/faust"),
+                ("Faust libraries", faust.join("libs/stdfaust.lib").exists(), faust.join("libs").display().to_string(), "run `node compile.mjs libs libs` in tools/faust"),
+                ("Drum kit (Naked Drums)", kit.join("Multi").exists(), kit.display().to_string(), "download github.com/sfzinstruments/WilkinsonAudio.NakedDrums and unpack it there"),
+                ("Drum grooves", grooves.join("info.csv").exists(), grooves.display().to_string(), "unpack the Groove MIDI Dataset (the `groove` folder with info.csv) there"),
+                ("Bass samples (Growlybass)", data.join("instruments/growlybass").exists(), data.join("instruments/growlybass").display().to_string(), "clone github.com/sfzinstruments/karoryfer.growlybass there; without it the bass is a synth"),
+            ];
+            let mut missing = 0;
+            for (name, ok, at, fix) in &rows {
+                if *ok {
+                    say!("ok       {name}: {at}");
+                } else {
+                    missing += 1;
+                    say!("MISSING  {name}: expected at {at}\n         To fix: {fix}.");
+                }
+            }
+            let sess = Session::open(session_dir)?;
+            match sj::session::current() {
+                Some(p) => say!("ok       Open project: {} ({})", sj::session::project_name(&p), p.display()),
+                None => say!("note     No project has been opened yet. The window makes one called \"First jam\" the first time it starts. Until then tools work in {}", sess.dir.display()),
+            }
+            if missing == 0 {
+                say!("Everything SuperJam needs is here.");
+                Ok(())
+            } else {
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            say!("{HELP}");
+            Ok(())
+        }
+    }
+}

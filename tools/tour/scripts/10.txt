@@ -1,0 +1,8 @@
+tab song
+wait 1
+click Play the whole song
+wait 6
+shot 14-song-playing
+click Export
+wait 4
+shot 15-export

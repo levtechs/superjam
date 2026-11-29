@@ -1,0 +1,9 @@
+{
+  "name": "superjam-faust-tools",
+  "private": true,
+  "type": "module",
+  "description": "Compiles Faust source to a wasm module plus JSON description for the superjam pedal host.",
+  "dependencies": {
+    "@grame/faustwasm": "0.23.0"
+  }
+}

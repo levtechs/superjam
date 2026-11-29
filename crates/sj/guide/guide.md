@@ -1,0 +1,337 @@
+# Writing a SuperJam block
+
+A block is one effect with one slider. You write a small Faust program and a manifest that says how the slider
+drives the program's controls. The human gets the slider, up to two small options, and a name. They cannot see
+or edit your code, so the slider has to do something clearly audible and musical over its whole range.
+
+You cannot hear. Every tool that makes or changes sound gives you measurements and a picture instead. The human
+is the judge of whether it sounds good; you are responsible for it being correct, safe and pointed in the right
+direction.
+
+## Contract
+
+- Program shape: 1 input and 1 output (the host runs one copy per channel on a stereo signal), or 2 inputs and
+  2 outputs (use this only when left and right must differ: reverb, chorus, widening).
+- Controls: declare each with `hslider("name", init, min, max, step)`. Each control is driven by exactly one of:
+  the slider (through a curve in `params`) or an option. A control nobody drives stays at its init value.
+- Slider range: -1 to 1 when `bipolar` is true, 0 to 1 otherwise.
+- Slider 0 means "no effect". The host bypasses the block exactly at 0, and your program must also be neutral
+  when its controls sit at their slider-0 values. This is checked. The usual way: a dry path plus a wet path
+  scaled by a `mix` control that is 0 at slider 0, or gains of 0 dB, ratios of 1.
+- Bipolar blocks need a real opposite: "softer .. punchier", "darker .. brighter". If the word has no natural
+  opposite ("juicy", "roomy"), make the block unipolar. Do not invent a negative half that just turns it down.
+- The slider should feel even: equal steps should sound like equal changes. Give gains in dB, frequencies and
+  times with `"scale": "log"`, and put more than two points on a curve when the ends need shaping.
+- The host adds, so do not add these yourself: smoothing of the slider (30 ms), a DC blocker, loudness matching
+  (measured per slider position so the human compares tone and not volume), protection against bad numbers,
+  and a limiter on the master.
+- Sample rate is `ma.SR`. Do not assume 48000.
+- No delay compensation exists yet. Keep any lookahead under 2 ms.
+- Cost: stay under about 5% of one core for one block. Reverbs and pitch shifters are the expensive ones.
+
+## Manifest
+
+```json
+{
+  "id": "kick-punch",
+  "name": "Kick Punch",
+  "description": "Raises or lowers the first few milliseconds of each kick hit.",
+  "target": "kick",
+  "slider": { "bipolar": true, "neg_label": "softer", "pos_label": "punchier", "default": 0.5 },
+  "params": [
+    { "param": "attack_db", "scale": "lin", "points": [[-1, -10], [0, 0], [1, 10]] }
+  ],
+  "options": [
+    { "id": "speed", "label": "Speed", "param": "fast_s", "min": 0.0002, "max": 0.002, "default": 0.0005, "unit": "s" }
+  ],
+  "intent": { "metric": "punch_db", "direction": "up" }
+}
+```
+
+- `id`: lower case with dashes. `name`: what the human sees on the pedal, two or three words.
+- `description`: one or two short sentences the human reads on the pedal. Say what they will hear, in a
+  guitarist's words ("clears the mud so the playing cuts through"). No Hz, dB or ms, and no studio terms such
+  as bus, parallel, sidechain, saturation or compression: the person has never used a recording program. The
+  same goes for option labels ("Bright", "Repeats", not "HF shelf", "Feedback").
+- `target`: where it goes. Use the narrowest target that does the job (a kick effect goes on `kick`, not `drums`).
+- `slider.default`: where the slider sits when the human first hears it. Pick a clearly audible position.
+- `params[].points`: `[slider, value]` pairs, covering the whole slider range. Bipolar curves need a point at 0.
+  Between points the value moves in a straight line (`lin`) or in equal ratios (`log`, values must be above 0).
+- `options`: at most two. Either a knob (`min`, `max`, `default`, `unit`) or a choice
+  (`"choices": ["tight", "loose"]`, the control gets the index 0, 1, ...). Options are for character, not strength.
+- `intent`: the measurement that should move with the slider, and which way when the slider goes up. Choose it
+  honestly; `create_block` fails if the measurement does not follow the slider. Leave it out only when no
+  measurement fits.
+
+## Checks
+
+`create_block` and `revise_block` compile the program, then run it at every quarter of the slider on the real
+loop. The block is only installed when all of these pass:
+
+- it compiles, has a valid shape and every control is driven once
+- no bad numbers, no silence, no runaway level, no ringing that goes on after the input stops
+- slider 0 is neutral
+- both ends of the slider change the sound audibly
+- the intent measurement follows the slider in the stated direction without reversing
+- the cost fits the budget
+
+Warnings do not block installation. Read them: they usually point at a real weakness (a slider whose first
+half does nothing, an effect that is mostly a volume change, peaks that will hit the limiter).
+
+Passing the checks means the block is safe and points the right way. It does not mean it sounds good. Say so
+to the human and tell them what to listen for.
+
+## Measurements
+
+Each is a number measured on the block's target before and after; an `intent` names one and says which way it
+should go when the slider goes up. "More" is the direction of the number going up.
+
+- `lufs`, `peak_db`, `rms_db`: level. More is louder. Never use them as an intent (comparisons are at matched loudness).
+- `crest_db`: peak minus average level. More means peakier and more open; lower is denser and more squashed.
+- `range_db`: spread between loud and quiet moments. More means more dynamic; compression lowers it, gating raises it.
+- `centroid_hz`, `tilt_db_oct`: brightness. More centroid is brighter; tilt closer to 0 is brighter.
+- `band_sub_db` (20-60 Hz), `band_low_db` (60-250), `band_lowmid_db` (250-800), `band_mid_db` (800-2500),
+  `band_presence_db` (2.5-6 kHz), `band_air_db` (6-18 kHz): each band's share of the energy. More means more of
+  the sound sits in that band.
+- `bass_db`: everything below 250 Hz against everything above it. More is heavier. Use this for weight; a band's
+  share cannot rise much when the sound is already mostly in that band (a kick is mostly low).
+- `punch_db`: level of each hit's first 25 ms over its body. More is snappier, less is softer and rounder.
+- `sustain_ms`: time for a hit to fall 20 dB. More is longer ringing (reverb, sustain, room).
+- `attack_ms`: time for a hit to reach its peak. More is a slower, softer attack.
+- `width`: 0 is mono, 1 is fully wide. More is wider.
+- `harmonics_db`: added harmonics on a clean test tone. More is more saturation.
+
+Which intent to choose:
+
+- A compressor wants `range_db` (the spread it narrows) or `crest_db` (peaks against average). They can fight: a
+  slow attack lets the peaks through so `crest_db` stays or rises while `range_db` falls, and make-up gain can lift
+  the hits. Pick `range_db` for a bus or glue compressor, `crest_db` only for a fast peak-tamer, and never both.
+- A send effect (reverb, echo, chorus) should usually have NO intent: it adds a wet sound next to the dry one and
+  most measurements barely move. If you do give one, `sustain_ms` for a reverb or `width` for a chorus, and keep
+  the wet level strong enough at the top of the slider to be measured.
+- Tone: `centroid_hz` for a brightness control, `bass_db` for weight, `punch_db` for attack.
+
+All comparisons are made at matched loudness, so a block that only makes things louder shows no change.
+
+## Faust essentials
+
+Signals flow left to right. `:` is series, `,` is parallel, `<:` splits, `:>` merges (sums), `~` is feedback.
+Function arguments come first, the signal comes last through the wire: `fi.lowpass(2, 800)` is a filter you
+connect with `:`. Always start with `import("stdfaust.lib");`.
+
+```faust
+import("stdfaust.lib");
+mix = hslider("mix", 0, 0, 1, 0.001);
+wet = fi.highpass(2, 3000) : *(4) : ma.tanh;
+process = _ <: _, (wet : *(mix)) :> _;      // dry plus a scaled wet path, neutral at mix 0
+```
+
+Exact signatures of the functions you will use most (all take their signal through the wire):
+
+- Filters: `fi.lowpass(order, hz)`, `fi.highpass(order, hz)`, `fi.peak_eq(gain_db, hz, bandwidth_hz)`,
+  `fi.peak_eq_cq(gain_db, hz, q)`, `fi.low_shelf(gain_db, hz)`, `fi.high_shelf(gain_db, hz)`,
+  `fi.resonlp(hz, q, gain)`, `fi.resonhp(hz, q, gain)`, `fi.resonbp(hz, q, gain)`, `fi.dcblocker`,
+  `fi.crossover2LR4(hz)` (one input, two outputs: low, high).
+- Level followers: `an.amp_follower_ar(attack_s, release_s)` (give it `abs` first for a peak follower),
+  `an.rms_envelope_rect(period_s)`.
+- Dynamics: `co.compressor_mono(ratio, threshold_db, attack_s, release_s)`,
+  `co.compression_gain_mono(ratio, threshold_db, attack_s, release_s)` (gives the gain, not the signal),
+  `ef.gate_mono(threshold_db, attack_s, hold_s, release_s)`.
+- Saturation: `ma.tanh`, `aa.tanh1` (same curve with less aliasing; use it for heavy drive),
+  `ef.cubicnl(drive_0_to_1, offset)`, `aa.hardclip`.
+- Delay: `de.delay(max_samples, samples)`, `de.fdelay(max_samples, samples)` (smooth, for modulation),
+  `ef.echo(max_s, s, feedback)`. Maximum sizes must be constants.
+- Reverb: `re.zita_rev1_stereo(predelay_ms, low_xover_hz, high_damp_hz, t60_low_s, t60_mid_s, 96000)` (2 in,
+  2 out, wet only), `re.mono_freeverb(fb1, fb2, damp, spread)`.
+- Pitch: `ef.transpose(window_samples, crossfade_samples, semitones)`.
+- Movement: `os.osc(hz)`, `os.oscp(hz, phase)`, `os.lf_trianglepos(hz)`.
+- Helpers: `ba.db2linear(db)`, `ba.linear2db(x)`, `si.smoo` (smooths a control), `si.smooth(pole)`,
+  `ba.sec2samp(s)`, `ma.SR`, `ma.PI`, `abs`, `min(a, b)`, `max(a, b)`, `pow(a, b)`.
+
+Traps that waste a turn:
+
+- A name can be defined once. There is no assignment.
+- `-x` at the start of an expression can be read as a subtraction from the wire; write `0 - x`.
+- Dividing by a signal that can be 0 gives bad numbers. Write `x / max(1e-6, y)`.
+- `a , b : f` groups as `a , (b : f)`. Use brackets.
+- Counting wires: `_ <: a, b :> _` needs `a` and `b` to have one input and one output each. The compiler's
+  message "the number of outputs of A must be equal to the number of inputs of B" always means a wire count.
+- A filter that is always on is not neutral at slider 0. Put it on the wet path, or drive its gain to 0 dB.
+- Feedback (`~`) with gain 1 or more runs away. Keep feedback under 0.9 and put a low-pass in the loop.
+- Function definitions with a signal argument are fine and often clearer:
+  `shape(x) = x * ba.db2linear(g * env(x));`
+- Library names are exact. If you are not sure a function exists, call `search_library` first.
+
+## Words to signal
+
+Starting points, not rules. Change them when the measurements or the human say so.
+
+- punchy, snappy: raise the first 5-30 ms of each hit (fast follower minus slow follower). Watch `punch_db`.
+- soft, smooth: the opposite of punchy.
+- fat, thick: parallel compression with a fast attack (a slow attack lets the front of each hit through and
+  makes it sharper, not fatter), gentle saturation in the lows. `crest_db` falls.
+- juicy: saturation that adds even harmonics, slight compression, a low bump and a softer top. No formal
+  definition exists; ask the human what they hear and adjust.
+- tight: shorten what rings after the hit (an expander that works relative to the hit's own peak, with a
+  follower fast enough to track the decay). `sustain_ms` falls.
+- boomy, heavy, weighty: more 60-120 Hz, a little less 250-400 Hz. `bass_db` rises.
+- crisp, crack, click: 3-6 kHz bell, or excite the top. `band_presence_db` rises.
+- airy, shiny: add harmonics above 6 kHz. `band_air_db` rises.
+- warm, dark: tilt the spectrum down. `tilt_db_oct` falls.
+- bright: tilt up.
+- roomy, big, live: short reverb on the wet path. `sustain_ms` rises, `width` rises.
+- wide: slightly different delays or modulation left and right. `width` rises.
+- crunchy, driven, gritty (guitar): high-pass, drive into a soft clipper, then a speaker-shaped filter
+  (roll off above 5 kHz). `harmonics_db` rises. An amp without the speaker filter sounds like a wasp.
+- lo-fi: band-limit (200 Hz to 4 kHz), saturate, wobble the pitch slightly.
+
+## Workflow
+
+1. `get_state` to see the loop, the targets and what is already in the chains.
+2. `search_library` for a recipe close to what the human asked for, and `get_faust_doc` for any function you
+   are unsure about.
+3. `create_block`. Read the table and the picture. If a check failed, the message says which and why.
+4. If the direction is right but the effect is weak, wrong at the ends or mostly a level change, `revise_block`.
+5. `render_and_measure` on the whole chain or the master to see the block in context.
+6. Tell the human in two or three sentences what the slider does, what each end sounds like and what to
+   listen for. They accept or reject it in the player.
+
+Stack small blocks. Three blocks that each do one thing ("Kick Punch", "Kick Weight", "Drum Room") give the
+human three sliders they understand. One block that does everything gives them a slider they do not.
+
+## Songs
+
+A song is sections (bars, tempo, meter, chords, parts) and an order to play them in. You cannot hear it, so
+write it the way a band arranges, then read the render's numbers and picture. Every change is a new version;
+`undo_song` steps back.
+
+Your song changes are a draft, like a new block: they play at once, and the version the human last accepted
+is kept. Answers and `get_song` say when a draft is pending and what it changed (`draft` in the data). The
+human decides: `accept_song` keeps it, `reject_song` goes back to the accepted version (`undo_song` then
+brings the draft back). Call `accept_song` yourself only when your instructions say to.
+
+Steps:
+1. `set_song`: title, key, style (rock, jazz, bossa, funk, pop, blues: the drummer's feel), ending (ring, stop, fade).
+2. `set_section` for each section: bars, tempo, meter, chords (`'E | C#m | A | B'`, `'A B'` splits a bar,
+   `'%'` repeats a bar, the list repeats when shorter than the section). Then `set_song` with the `order`.
+3. Drums: `find_grooves` with words (`'rock 120 driving'`), then `set_drums` with the id. A recorded groove is a
+   real drummer and sounds human; prefer it over a tab. Pick a groove within about 10 bpm of the section.
+   Use one groove for verses and another for choruses, or the same groove with `intensity` and `edits`.
+4. `set_bass`: a style that locks to the kick (root8 for rock, root5, walking for jazz, bossa, funk16, halftime).
+   `octave: 1` moves it up an octave (styles sit around E1 to E3). Over a sparse kick (half time) root8,
+   root5, walking and waltz keep their own pulse instead of following the kick.
+5. `set_part` for guitar, keys, lead: a comping pattern over the chords (`get_song_options` lists them) or
+   written notes. A lead melody is written notes. Instruments (`get_song_options`): guitar (electric),
+   acoustic-guitar (steel), nylon-guitar (bossa, ballads), keys, organ, lead (synth), voice (a soft "oo"
+   lead). A part can change instrument from section to section.
+6. `render_song`, read it, fix, render again.
+
+Arrangement shapes that work:
+- Rock: intro (4) verse (8 to 16) chorus (8) verse chorus bridge (8) chorus chorus outro (4), 2 to 4 minutes.
+- Jazz: head (AABA or 12-bar blues), solos over the same form, head again. Walking bass, ride cymbal,
+  keys comping with `charleston` or `stabs`.
+- Bossa: 16 or 32-bar form at 120 to 140 bpm, bossa bass, `bossa` comping on guitar, soft brushes or rim.
+
+How the band locks together:
+- Bass and kick are one instrument: keep `follow_kick` on. Bass plays roots on chord changes.
+- Chords change on the downbeat; the drummer marks section changes with a fill in the bar before and a crash
+  on the downbeat after (`fill: end` and `crash: true` are the defaults). Do not fill every 4 bars in a
+  verse; `every 8` at most.
+- Leave room: in verses the guitar plays less (`ballad`, `halves`, `held`), keys sustain softly
+  (`vel` 55 to 70). In choruses the guitar drives (`strum8`, `power8`), the drums open up (`intensity` 0.8,
+  crash or ride), the lead sings the hook.
+- One part carries the melody at a time; keys and lead should not play busy lines together.
+- Vary sections: a second verse with `copy_from` and one change (busier drums, an added part), a bridge
+  with new chords, `half time` drums and a different bass style, a last chorus with higher intensity.
+- `intensity`: verse 0.4 to 0.55, chorus 0.75 to 0.9, bridge 0.5 to 0.65.
+
+Levels: `level_db` on `set_drums`, `set_bass` and `set_part` sets that part's level in this section only
+(-40 to +12 dB; written notes included). `vel` changes how hard it is played (the tone more than the level);
+on written notes it scales them by vel/90. `set_mix` sets a part's level for the whole song; `drums` as the
+target mutes or unmutes the whole kit.
+
+Seeing it without rendering: `get_song` with `section` and `grid: true` (and `bars: '1-4'`) prints a
+sixteenth grid per bar, one row per lane: check a riff sits with the kick and the backbeat is on 2 and 4.
+
+Recorded takes: `set_take` places a WAV from the session folder into a lane (guitar, lead, bass, keys)
+at a bar, optionally looped. It should have been played at the section's tempo. Remove the written part
+it replaces with `remove_from_song`.
+
+Reading the render:
+- Choruses 2 to 4 LU louder than verses. Less: raise chorus intensity and comping velocity or lower the
+  verse ones. More: the verse is too thin.
+- The lanes: every part plays where it should and stops where it should. A gap in the drums lane at a
+  section start means the groove starts on a sparse bar; give `start_bar` or leave it unset.
+- Low end steady between sections (within 3 dB) unless the arrangement drops out on purpose.
+- Width above 0.2; a mono mix sounds like a demo.
+- Limiter hits in the tens are fine; hundreds mean lower the master or the loudest part.
+- The part levels per section are what is heard (after the part's blocks and mixer level). "silent (no
+  notes)" means the part plays nothing there; "not used by this groove" means the groove has no hits there.
+- A compressor on the drum group or master: aim its intent at `range_db` (the loud-to-soft spread), not
+  `crest_db`; a bus compressor's slow attack lets the peaks through, so crest barely falls.
+- `get_song` with a section shows its drums as a tab: check the backbeat sits on 2 and 4.
+
+To build blocks against a section of the song instead of the standard loop: `set_song_loop`.
+`get_song_events` gives every note and hit as data without audio (on the command line, `sj call --json`);
+`export_song_wav` writes the mix (`path` for where, `bypass` to leave blocks out).
+When the person wants to play a part you wrote themselves, `part_for_playing {section, lane}` gives its chord chart, tab and a one-line summary to hand them.
+
+## Recordings
+
+Someone played something rough (a WAV in the session folder, or a path). To make it part of the song:
+
+1. `read_recording {file}`: changes nothing. It lists the phrases (start, end, loudness), the tempo and the
+   other tempos it could be (half, double, a third off), the key, the chords bar by bar, and whether it is a
+   single line. The picture shows the waveform, the phrases shaded and the bar lines numbered. If the bar lines
+   do not sit on the strong attacks, the tempo is wrong: give `known_bpm`.
+2. `keep_phrase {file, from_s, to_s}`: cuts the phrase on bar lines into a loop of whole bars, pulls it onto
+   the beat (`tighten`, default on) and, when the same thing was played round several times, keeps only the
+   cleanest pass (`best_pass`). It writes `takes/<id>.wav` (the loop) and `takes/<id>-played.wav`, and answers
+   with grooves and bass styles that fit the playing. Give `section` and `lane` to place it straight into the
+   song (looped from bar 1). If it was played over the song, give `known_bpm` = the section's tempo; when the
+   tempos differ the answer warns, because the take would drift against the band.
+3. `bass_from_take {take}` on a single-line riff: `replayed` reads the notes and plays them on the sampled
+   bass; `shifted` is the recording an octave down. The default picks and says why. With `section` it goes on
+   the bass lane as a take; the section's generated bass still plays until you `remove_from_song` it.
+4. Then build the band around it as usual: `set_drums` with one of the grooves named, `set_bass` with a style
+   named (or the bass take), `render_song`, and check the take's lane in the picture.
+
+Takes are files: `undo_song` takes the placement back but leaves the WAVs in `takes/`.
+
+## Guitar tone
+
+The owner wants his dry guitar to sound like a recording ("Eddie Van Halen's tone"). Two tools, both working
+from measurements, not ears:
+
+- `describe_tone {file, from_s?, to_s?}` or `describe_tone {target: "guitar"}`: changes nothing. It says how
+  distorted the sound is (spectral flatness between the partials: clean under about 0.01, crunch about 0.03 to
+  0.1, high gain above about 0.15), how squashed (dynamics), how long notes ring (decay), the low end, presence
+  and top end, and the third-octave spectrum. Use it to reason about a reference or about his current sound.
+- `match_tone {reference, from_s?, to_s?, target?: "guitar", name?, dry?}`: fits an amp-and-speaker block
+  (drive stages, speaker filters, a 12-band correcting equaliser held to +-12 dB) so the target's current sound
+  measures like the reference, and installs it as a draft, like `create_block` (same checks, same picture).
+  It takes about 5 to 10 seconds. Slider 0 is the dry sound, 100% is the match. Options: `gain` (drive in dB
+  around the fitted value) and `brightness` (treble shelf in dB). The answer says what it built, how close it got,
+  and what it could not match.
+
+How to get a good match:
+
+1. The reference is the owner's to supply: a WAV he has the right to use. None ships with SuperJam. Pick a
+   passage where the guitar plays **alone** (an intro or a break): with drums, bass or vocals in it the
+   spectrum is the band's, not the guitar's, and the match is wrong (measured: 14.6 dB off). Use `from_s`/`to_s`.
+   Reverb and delay on the reference are tolerated but leave the match a little less distorted than it should be.
+2. Run `describe_tone` on the reference first and check the words make sense (a "clean" reading on a
+   high-gain record means the passage is wrong).
+3. The reference and his guitar should play similar things: chords against chords, riffs against riffs, the
+   same register. The distortion measure depends on what is played (a single-note lead line through a high-gain
+   amp reads far less "dense" than chords through the same amp), so a lead-line reference matched on a chord
+   riff comes out wrong (measured: 96% off). If he has a choice, have him play something like the reference.
+4. Read the "Not matched" lines and tell him plainly. Typical: "less distorted than the reference" (raise the
+   `gain` option, or the reference has other instruments in it), "equaliser bands at their limit" (the
+   reference has spectrum features this amp and speaker cannot make, for example a room or a band).
+5. He judges it by ear. Matching the measurements is not the same as sounding like the record; expect to adjust
+   `gain` and `brightness`, or to run `match_tone` again on a different passage.
+
+What this cannot copy: the player's hands (vibrato, picking, palm muting), a particular guitar's pickups beyond
+what an equaliser can do, the room and microphone of a famous record, and effects (phaser, flanger, delay).
+Results and numbers: `docs/tone-results.md`.

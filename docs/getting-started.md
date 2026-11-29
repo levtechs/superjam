@@ -1,0 +1,139 @@
+# Getting started with SuperJam
+
+Ten minutes from nothing to a first idea with a drummer and a bass player. Nothing here was heard by anyone
+yet: everything was built and tested overnight with the sound off. So the first thing to find out is simply
+whether it sounds and feels right.
+
+## 1. Start it
+
+```sh
+cd ~/code/superjam
+cargo build -p app -p sj
+./target/debug/sj check
+./target/debug/superjam
+```
+
+`sj check` says whether the drum kit, the drummer grooves, the bass samples and the sound-code compiler are in
+place. The first start makes a project called "First jam". Projects live in
+`~/Library/Application Support/superjam/projects/`, one folder each (`First jam.sj`).
+
+To install it as a Mac app, the way SuperBrick installs:
+
+```sh
+python3 tools/install.py --plugin   # /Applications/SuperJam.app, `superjam` and `sj` in ~/.local/bin,
+                                    # and the opencode plugin added to ~/.config/opencode/opencode.jsonc
+```
+
+Then open SuperJam from Applications, Spotlight or Launchpad, or type `superjam`. The app carries its own
+sound-code compiler, so it no longer needs this repository; it needs Node (`node` on the Mac) and the data
+folder. Leave out `--plugin` to keep your opencode config as it is. Opening a project by double-clicking its
+folder in Finder does not work yet; use the project menu in the top bar, or `superjam "Name.sj"`.
+
+## 2. Hear the practice drummer
+
+Press **Play** (or Space). A real drummer's groove plays, with a stand-in guitar and keys. In the top bar:
+
+- **Tempo**: drag the number to change the drummer's tempo.
+- **Band plays** (Jam tab): the drummer's style (rock, funk, blues, and so on).
+
+## 3. Plug in and listen
+
+1. Open **Sound** in the top bar and choose what you hear SuperJam on and what your guitar or microphone comes
+   in on. The sound card must run at 48000 Hz (Audio MIDI Setup).
+2. Press **Listen**. The first time, macOS asks whether SuperJam may use the microphone.
+3. Play. The stand-in guitar and keys go quiet and only the drummer stays.
+
+With the laptop's own speakers and microphone, **Hear myself** stays off so nothing howls. With headphones or
+an audio interface, switch it on to hear your guitar through the blocks.
+
+The delay between the pick and the sound was not measured on a real instrument. If it feels late, say so: that
+is the first thing to fix.
+
+## 4. Keep what was good
+
+Everything you play is remembered for three minutes on the tape strip in the **Jam** tab. When something was
+good, press **K**. SuperJam finds the last phrase, works out its tempo, key and chords, tightens the timing a
+little, and turns it into **idea A**, looping with a drummer and a bass player.
+
+- To keep a different stretch, drag across it on the tape first, then press K.
+- **Keep as** chooses what it is: guitar, lead, bass made from your guitar, or voice.
+- While an idea loops, K puts the next phrase **on top of it**. The Keep button always says where it will go.
+- You can also drop a sound file (WAV, a voice memo, mp3, AIFF or FLAC) on the window. It becomes a new idea.
+
+On the idea's card:
+
+- **Chords**: click and type to correct them (`Em | C | G D | %`).
+- **Drummer** and **Bass**: click another one. They change at once.
+- **Tempo wrong?**: if the tempo was read wrongly, the other likely tempos are one click away. This happens
+  most with a recording made without the drummer playing, so jam along with the drummer when you can.
+- **Undo** (bottom right, or Cmd+Z) takes back the last change. After a keep it also puts **Keep as** back, so pressing K again keeps the same phrase the same way.
+
+## 5. Shape the drums
+
+The **Drums** tab shows the looping idea's drums as a grid. Click a step to add or change a hit, search real
+grooves in words ("half time shuffle"), use the one-click changes (Half time, Busier, Swing, ...), or switch
+on **Tap a beat** and play it in with F (kick), J (snare) and H (hi-hat). Hits you add are played the way that
+drummer plays, not like a machine.
+
+## 6. Bring in the agent
+
+The agent is the AI you chat with in opencode or Claude Code. Connected to SuperJam it makes sounds, writes
+parts and builds the song, and you keep or undo what it did.
+
+- **opencode**: install the plugin in `opencode-superjam/` (steps in `opencode-superjam/docs/SETUP.md`). It adds
+  a SuperJam panel beside the chat and connects the tools for you.
+- **Claude Code or anything else that speaks MCP**: the **Agents** panel shows the command to add. Copy it.
+
+Then ask in plain words. Things that work now:
+
+- "Make the kick punchier." "Give the guitar a crunchy amp." "Make the snare fatter."
+  The agent writes a **block**: one effect with one slider. It appears in the **Blocks** panel as a draft. Move
+  the slider, switch **Hear** to **Without** to compare, then **Keep** or **Discard**.
+- "Write a song from idea A: intro, verse, chorus, a bridge, and an ending."
+  A banner says what changed. **Hear the song**, then **Keep song changes** or **Undo song changes**.
+- "Make a bass line from my guitar take." "Read this recording and tell me the chords."
+- "Match the guitar tone of this recording: /path/to/file.wav." This gets the family of a sound, not a clone.
+- "Play the whole song from the bridge." "Stop." "Loop the chorus."
+  The agent can press Play and Stop and move the playhead in the open window. The status line says when it did.
+
+The agent cannot hear. It works from measurements and pictures of the sound, so you are the one who judges.
+
+## 7. The song
+
+The **Song** tab shows the whole song on a timeline: every part, the drums, bass, your takes. Each bar's chord is written under the part names.
+
+- **Play the whole song**, or click a part's name to loop just that part.
+- **Order**: move parts earlier or later, repeat one, take one out.
+- **Export** writes a WAV into the project's `exports` folder.
+- **Click one of your takes** on the timeline to change it: which bar it starts at, how long it plays, whether
+  it repeats, how much of its start to skip, its level. You can also copy it to another part or take it off.
+- **Play a part myself** shows a part the agent wrote (bass, lead, keys or guitar) as a chord chart and tab.
+  It can silence the built-in player while you play along, and then use your take in its place.
+
+Every change in this tab can be taken back with **Undo** (bottom right, or Cmd+Z).
+
+### Songs to open first
+
+Four songs the agent wrote overnight can be added to the project list:
+
+```bash
+python3 tools/demo_projects.py
+```
+
+An empty project then offers them on its first screen ("Or look at a finished song first:"). They are also
+under the project name (top left) in **Open another**, as "Demo - ...". The one called
+"Two Bars of Sunday (your takes)" is built around two of your own recordings. Nothing is overwritten if you
+run the command twice.
+
+## 8. The mix
+
+The **Mixer** has one level for each instrument, plus **Drums** (the whole kit) and **Everything**. **M** silences
+a row; **S** plays only that row.
+
+## When something is wrong
+
+- No sound: check **Sound**, and that the Mac's sound card is at 48000 Hz.
+- "N dropouts" in red in the top bar: the computer could not keep up. Tell me how many blocks were on.
+- A block that misbehaves is switched off by itself and says why on its card.
+- Anything confusing in the first half hour is worth writing down. Three simulated first-time users went
+  through the app overnight, and what they found is in `docs/reviews/fix-list.md`, but none of them could hear.
