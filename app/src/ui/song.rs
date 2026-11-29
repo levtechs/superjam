@@ -503,7 +503,8 @@ impl St {
             } else {
                 let on = view.solo.as_deref() != Some(label);
                 self.set_solo(if on { label } else { "" });
-                self.say(if on { format!("Only the {label} can be heard. Click S again to hear everything.") } else { "Everything can be heard again.".to_string() }, false);
+                let after = super::after_solo_text(view);
+                self.say(if on { format!("Only the {label} can be heard. Click S again to hear everything.") } else { after }, false);
             }
             return;
         }
@@ -720,11 +721,14 @@ impl St {
                 if !editing && *text != sec.chords && self.busy == 0 {
                     *text = sec.chords.clone();
                 }
-                let r = ui.add(egui::TextEdit::multiline(text).hint_text("none: type chords, one bar between each |").desired_rows(1).desired_width(360.0)).on_hover_text("One bar between each |, e.g. \"C | G | Am F | %\" (% repeats the bar before). The bass and keys follow them.");
+                let r = ui.add(egui::TextEdit::multiline(text).hint_text("none: type chords, one bar between each |").desired_rows(1).desired_width(360.0).return_key(None)).on_hover_text("One bar between each |, e.g. \"C | G | Am F | %\" (% repeats the bar before). The bass and keys follow them.");
                 let focused = r.has_focus();
                 ui.data_mut(|d| d.insert_temp(focused_key, focused));
                 let bad_key = egui::Id::new(("part-chords-unreadable", id.as_str()));
-                if r.lost_focus() && text.trim() != sec.chords.trim() {
+                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                r.surrender_focus();
+            }
+            if r.lost_focus() && text.trim() != sec.chords.trim() {
                     let chords = text.clone();
                     match super::jam::unreadable_chord(&chords) {
                         Some(word) => {
@@ -788,8 +792,10 @@ impl St {
                 let other_meter = |label: &str| ["3/4", "6/8", "4/4", "5/4", "7/8"].iter().any(|m| label.contains(m) && !m.starts_with(&sec.beats.to_string()));
                 for st in band::bass::builtin_styles().into_iter().filter(|st| !other_meter(&st.label)) {
                     let on = now.as_deref() == Some(st.name.as_str());
-                    if ui.selectable_label(on, &st.label).clicked() && !on {
-                        self.call_undo("set_bass", json!({"section": id, "style": st.name}), format!("{name}: the bass now plays {}.", st.label.to_lowercase()), then_loop.clone());
+                    // A short name on the chip; the full description on hover.
+                    let short = st.label.split(':').next().unwrap_or(&st.label).trim().to_string();
+                    if ui.selectable_label(on, &short).on_hover_text(&st.label).clicked() && !on {
+                        self.call_undo("set_bass", json!({"section": id, "style": st.name}), format!("{name}: the bass now plays {}.", short.to_lowercase()), then_loop.clone());
                     }
                 }
                 if ui.selectable_label(now.is_none(), "none").clicked() && now.is_some() {
@@ -797,6 +803,24 @@ impl St {
                 }
             });
             ui.end_row();
+
+            // Each note part plays an instrument of its own: pick another and only the sound changes.
+            for lane in ["guitar", "keys", "lead"] {
+                let Some((_, current)) = sec.parts.iter().find(|(l, _)| l == lane) else { continue };
+                ui.label(RichText::new(format!("{} part", lane_title(lane))).weak());
+                let mut pick = None;
+                egui::ComboBox::from_id_salt(("part-inst", id.as_str(), lane)).selected_text(inst_title(current)).width(200.0).show_ui(ui, |ui| {
+                    for (n, about) in inst::list() {
+                        if ui.selectable_label(&n == current, inst_title(&n)).on_hover_text(about).clicked() && &n != current {
+                            pick = Some(n);
+                        }
+                    }
+                });
+                if let Some(n) = pick {
+                    self.call_undo("set_part", json!({"section": id, "part": lane, "instrument": n}), format!("{name}: the {lane} part now plays on {}.", inst_title(&n).to_lowercase()), then_loop.clone());
+                }
+                ui.end_row();
+            }
 
             ui.label(RichText::new("Drums").weak());
             ui.horizontal(|ui| {
@@ -808,5 +832,29 @@ impl St {
         });
         ui.add_space(6.0);
         ui.label(RichText::new("Play over this part and press K to keep a take on it. Your agent can change anything here too: ask it in plain words, e.g. \"make the chorus drums busier\".").weak().small());
+    }
+}
+
+fn lane_title(lane: &str) -> &'static str {
+    match lane {
+        "guitar" => "Guitar",
+        "keys" => "Keys",
+        "lead" => "Lead",
+        _ => "Other",
+    }
+}
+
+/// An instrument's name as a person says it.
+pub(crate) fn inst_title(name: &str) -> String {
+    match name {
+        "keys" => "Electric piano".into(),
+        "lead" => "Synth lead".into(),
+        "sax" => "Tenor sax".into(),
+        "synth-bass" => "Synth bass".into(),
+        n => {
+            let n = n.replace('-', " ");
+            let mut c = n.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
     }
 }

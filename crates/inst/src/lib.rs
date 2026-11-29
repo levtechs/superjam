@@ -9,6 +9,8 @@ pub mod guitar;
 pub mod keys;
 pub mod lead;
 pub mod organ;
+pub mod sax;
+pub mod trumpet;
 pub mod voice;
 mod util;
 
@@ -35,7 +37,7 @@ pub trait Instrument: Send + Sync {
     fn render(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64) -> kit::Stem;
 }
 
-const LIST: [(&str, &str); 9] = [
+const LIST: [(&str, &str); 11] = [
     ("bass", "sampled electric bass (Karoryfer Growlybass, a Squier Jazz Bass played with fingers, release noises included); falls back to a synth bass if the samples are missing"),
     ("synth-bass", "a plucked synth bass used when the sampled one is missing"),
     ("keys", "electric piano (two-operator FM with a tine), dry"),
@@ -45,6 +47,8 @@ const LIST: [(&str, &str); 9] = [
     ("acoustic-guitar", "steel-string acoustic guitar (plucked strings through a wooden body, two microphones); strums like the guitar"),
     ("nylon-guitar", "nylon-string classical guitar, rounder and softer than the steel one; for bossa and ballads"),
     ("voice", "a soft voice-like lead for melodies: formants that open from 'oo' toward 'ah', breathy onsets, vibrato; range C3 to C6"),
+    ("trumpet", "a bright jazz trumpet for melodies and solos: soft notes dark and round, loud ones brassy, scoops and delayed vibrato; range E3 to D6 ('flugelhorn' is a softer, darker setting)"),
+    ("sax", "a tenor saxophone for melodies and solos: warm and breathy reed tone, a hint of growl when loud, scoops and delayed vibrato; range Ab2 to E5 ('alto-sax' is brighter and higher, Db3 to Ab5)"),
 ];
 
 /// The instruments: (name, one-line description).
@@ -77,6 +81,10 @@ pub fn load(name: &str) -> Result<Box<dyn Instrument>> {
         "acoustic-guitar" | "acoustic" | "steel-guitar" => Box::new(acoustic::Acoustic { nylon: false }),
         "nylon-guitar" | "nylon" | "classical-guitar" => Box::new(acoustic::Acoustic { nylon: true }),
         "voice" | "vocal" | "oo" => Box::new(voice::Voice),
+        "trumpet" => Box::new(trumpet::Trumpet::trumpet()),
+        "flugelhorn" | "horn" => Box::new(trumpet::Trumpet::flugelhorn()),
+        "sax" | "tenor-sax" | "saxophone" | "tenor" => Box::new(sax::Sax::tenor()),
+        "alto-sax" | "alto" => Box::new(sax::Sax::alto()),
         other => bail!("no instrument called '{other}'. Instruments: {}", LIST.iter().map(|x| x.0).collect::<Vec<_>>().join(", ")),
     })
 }

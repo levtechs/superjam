@@ -27,6 +27,7 @@ bass = { path = "../crates/bass" }
 jam = { path = "../crates/jam" }
 song = { path = "../crates/song" }
 band = { path = "../crates/band" }
+inst = { path = "../crates/inst" }
 analyze = { path = "../crates/analyze", default-features = false }
 hound.workspace = true
 cpal.workspace = true

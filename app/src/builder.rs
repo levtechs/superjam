@@ -298,6 +298,8 @@ pub struct SecView {
     pub drums: bool,
     /// Beats in a bar.
     pub beats: u8,
+    /// The note parts it has, by lane (guitar, keys, lead), with the instrument each plays.
+    pub parts: Vec<(String, String)>,
 }
 
 /// The song laid out in time, for drawing.
@@ -456,7 +458,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         std::thread::Builder::new().name("superjam-pulse".into()).spawn(move || pulse_thread(weak, dir, tx, wake))?;
     }
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_keep: None, redo: None, song_view: None, whole_loops: None, stems: song::render::StemCache::default(), working: flag };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_draft: None, undo_keep: None, redo: None, song_view: None, whole_loops: None, stems: song::render::StemCache::default(), working: flag };
         b.run(job_rx);
     })?;
     Ok(Handle { jobs, events, working, pulse })
@@ -522,6 +524,8 @@ struct Builder {
     undo_chains: Vec<(String, Vec<Slot>, Vec<(String, u32)>)>,
     /// The song version before the person's last song change, while that can still be taken back.
     undo_song: Option<u64>,
+    /// The draft record (accepted-song.json) as it was before "Undo song changes", put back when that is undone.
+    undo_draft: Option<Option<String>>,
     undo_keep: Option<KeepUndo>,
     redo: Option<Redo>,
     song_view: Option<(u64, Arc<SongView>)>,
@@ -557,6 +561,7 @@ impl Builder {
                     let dir = self.ctx.session.dir.clone();
                     let chains_before = if blocks { self.ctx.session.load().ok().map(|s| s.chains) } else { None };
                     let song_before = if songs { song::store::load(&dir).ok().flatten().map(|s| s.rev) } else { None };
+                    let draft_before = if name == "reject_song" { Some(std::fs::read_to_string(song::draft::path(&dir)).ok()) } else { None };
                     let out = sj::tools::call(&mut self.ctx, &name, &args, Some("human".to_string()));
                     if !out.is_error {
                         if blocks || songs {
@@ -581,6 +586,7 @@ impl Builder {
                             if let (Some(before), Some(now)) = (song_before, now) {
                                 if now.rev != before {
                                     self.undo_song = Some(before);
+                                    self.undo_draft = draft_before.clone();
                                     self.undo_chains.clear();
                                 }
                             }
@@ -760,6 +766,13 @@ impl Builder {
             self.redo = Some(Redo::Song { before, rev: now.rev, loop_after });
             let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), Some("human".to_string()));
             anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the song could not be stepped back"));
+            if let Some(draft) = self.undo_draft.take() {
+                let p = song::draft::path(&dir);
+                match draft {
+                    Some(text) => { let _ = std::fs::write(&p, text); }
+                    None => { let _ = std::fs::remove_file(&p); }
+                }
+            }
             if let Some(sec) = then_loop {
                 self.set_loop_section(Some(sec));
             }
@@ -1030,7 +1043,7 @@ impl Builder {
             let chords = model.map(|s| s.chords.clone()).unwrap_or_default();
             let bass = model.and_then(|s| s.bass.as_ref()).map(|b| b.style.clone().unwrap_or_default());
             let drums = model.is_some_and(|s| s.drums.is_some());
-            v.sections.push(SecView { start_s: f(p, "start_s"), dur_s: f(p, "dur_s"), bars: f(p, "bars") as u32, tempo: f(p, "tempo"), chords, bass, drums, beats: model.map(|s| s.meter[0]).unwrap_or(4), id });
+            v.sections.push(SecView { start_s: f(p, "start_s"), dur_s: f(p, "dur_s"), bars: f(p, "bars") as u32, tempo: f(p, "tempo"), chords, bass, drums, beats: model.map(|s| s.meter[0]).unwrap_or(4), parts: model.map(note_parts).unwrap_or_default(), id });
         }
         for lane in ["kick", "snare", "hats", "cymbals", "toms", "bass", "guitar", "keys", "lead", "voice"] {
             let ev: Vec<[f32; 4]> = d
@@ -1068,7 +1081,7 @@ impl Builder {
             let beats = sec.bars as f64 * sec.meter[0] as f64 * 4.0 / (sec.meter[1].max(1) as f64);
             let dur = beats * 60.0 / sec.tempo.max(20.0);
             let bass = sec.bass.as_ref().map(|b| b.style.clone().unwrap_or_default());
-            v.sections.push(SecView { start_s: at, dur_s: dur, bars: sec.bars, tempo: sec.tempo, chords: sec.chords.clone(), bass, drums: sec.drums.is_some(), beats: sec.meter[0], id });
+            v.sections.push(SecView { start_s: at, dur_s: dur, bars: sec.bars, tempo: sec.tempo, chords: sec.chords.clone(), bass, drums: sec.drums.is_some(), beats: sec.meter[0], parts: note_parts(sec), id });
             at += dur;
         }
         v.total_s = at.max(0.1);
@@ -1206,7 +1219,12 @@ impl Builder {
             }
             None => {
                 let band = jam::band_for(&take, genre.as_deref(), 4)?;
-                let id = jam::next_idea_id(cur.as_ref());
+                let id = {
+                    // A letter once used (even by a discarded idea) is not used again.
+                    let used = jam::load_ideas(&dir);
+                    let taken = |id: &str| cur.as_ref().map(|s| s.sections.iter().any(|x| x.id == id)).unwrap_or(false) || used.iter().any(|i| i.section == id);
+                    ('a'..='z').map(|c| c.to_string()).find(|id| !taken(id)).unwrap_or_else(|| jam::next_idea_id(cur.as_ref()))
+                };
                 // A sung or single-note line does not say what the chords are, and a guess
                 // gives the bass wrong notes: the idea starts with the drummer only.
                 let melody_only = lane == "voice" || (lane == "lead" && take.single_line);
@@ -1236,8 +1254,9 @@ impl Builder {
                 if let Some(r) = &roots {
                     says = says.replacen(&format!(": {}.", take.chords), &format!(": {r} (a single-note line, so the band follows its root notes)."), 1);
                 }
-                // The status line stays short: the timing details are on the card.
-                says = says.split(". ").filter(|s| !s.starts_with("Timing tightened")).collect::<Vec<_>>().join(". ");
+                // The status line stays short: the chords, timing details and other tempos are on the card.
+                says = says.replacen(&format!(": {}.", take.chords), ".", 1);
+                says = says.split(". ").filter(|s| !s.starts_with("Timing tightened") && !s.starts_with("If the tempo is wrong")).collect::<Vec<_>>().join(". ");
                 if !says.ends_with('.') {
                     says.push('.');
                 }
@@ -1249,6 +1268,7 @@ impl Builder {
                     says = format!("{says} It sounded like you played at about {own:.0} bpm, not the drummer's {:.0}: it was kept at the drummer's tempo. If it sounds wrong, set it right with \"Tempo wrong?\" on the card.", job.known_bpm.unwrap_or(0.0));
                 }
                 let first = ideas.is_empty();
+                ideas.retain(|i| i.section != id);
                 ideas.push(jam::Idea { section: id.clone(), take, lane, genre, band, layers: vec![] });
                 jam::save_ideas(&dir, &ideas)?;
                 // The first idea becomes the loop, so the groove goes on with the band behind it.
@@ -1480,6 +1500,11 @@ impl Builder {
 }
 
 /// Two states with the same key can share a mixer.
+/// A section's note parts and the instrument each plays.
+fn note_parts(sec: &song::Section) -> Vec<(String, String)> {
+    sec.parts.iter().map(|(lane, p)| (lane.clone(), p.instrument.clone())).collect()
+}
+
 /// The blocks in every chain: a new mixer is needed when they change.
 fn blocks_key(st: &State) -> String {
     let mut k = String::new();

@@ -178,7 +178,7 @@ fn layout(preset: &str) -> DockState<Tab> {
             let mut dock = DockState::new(vec![Tab::Jam, Tab::Song, Tab::Drums]);
             let surface = dock.main_surface_mut();
             let [main, _] = surface.split_right(NodeIndex::root(), 0.73, vec![Tab::Blocks]);
-            let [_, bottom] = surface.split_below(main, 0.60, vec![Tab::Mixer]);
+            let [_, bottom] = surface.split_below(main, 0.70, vec![Tab::Mixer]);
             surface.split_right(bottom, 0.52, vec![Tab::Agents]);
             dock
         }
@@ -1847,7 +1847,8 @@ impl St {
                 ui.label(RichText::new(format!("Only the {} can be heard.", target_title(&solo).to_lowercase())).color(DRAFT).small());
                 if ui.small_button("Hear everything").clicked() {
                     self.set_solo("");
-                    self.say("Everything can be heard again.", false);
+                    let t = after_solo_text(&view);
+                    self.say(t, false);
                 }
             } else {
                 ui.label(RichText::new("M silences a part. S hears only that part.").weak().small());
@@ -1940,7 +1941,7 @@ impl St {
                 let name = target_title(s).to_lowercase();
                 if ui.selectable_label(solo, "S").on_hover_text("Solo: hear only this. Click again to hear everything.").clicked() {
                     self.set_solo(if solo { "" } else { s });
-                    self.say(if solo { "Everything can be heard again.".to_string() } else { format!("Only the {name} can be heard. Click S again to hear everything.") }, false);
+                    self.say(if solo { after_solo_text(view) } else { format!("Only the {name} can be heard. Click S again to hear everything.") }, false);
                 }
                 if ui.selectable_label(muted, "M").on_hover_text("Mute: silence this. Click again to bring it back.").clicked() {
                     self.set_mute(&[s], !muted);
@@ -2063,4 +2064,19 @@ fn tried_words(what: &str) -> Option<String> {
 /// A drum style's name in plain words ("New Orleans", "hip hop").
 pub(crate) fn style_word(style: &str) -> String {
     jam::style_name(style)
+}
+
+/// What can be heard once a solo is cleared: everything, or everything but the muted parts.
+pub(crate) fn after_solo_text(view: &View) -> String {
+    let muted: Vec<String> = render::sources::SOURCES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| view.mute.get(*i).copied().unwrap_or(false))
+        .map(|(_, s)| target_title(s).to_lowercase())
+        .collect();
+    if muted.is_empty() {
+        "Everything can be heard again.".to_string()
+    } else {
+        format!("The solo is off. Everything can be heard except what is muted: {}.", muted.join(", "))
+    }
 }

@@ -633,7 +633,7 @@ impl St {
             let busy = self.busy > 0;
             let text = self.jam.chords.entry(id.clone()).or_insert_with(|| iv.chords.clone());
             // Wraps onto more lines when there are many bars; Enter still finishes the edit.
-            let r = ui.add(egui::TextEdit::multiline(text).hint_text("none yet: play chords on top, or type them").desired_rows(1).desired_width(310.0)).on_hover_text(if take.chords_sure >= 0.5 { "One bar between each |. Change them if they are wrong; the bass follows.\nE5 means a power chord (no major or minor)." } else { "A guess: the reading was not sure. One bar between each |; the bass follows.\nE5 means a power chord (no major or minor)." });
+            let r = ui.add(egui::TextEdit::multiline(text).hint_text("none yet: play chords on top, or type them").desired_rows(1).desired_width(310.0).return_key(None)).on_hover_text(if take.chords_sure >= 0.5 { "One bar between each |. Change them if they are wrong; the bass follows.\nE5 means a power chord (no major or minor)." } else { "A guess: the reading was not sure. One bar between each |; the bass follows.\nE5 means a power chord (no major or minor)." });
             let bad_key = egui::Id::new(("chords-unreadable", id.as_str()));
             let mut bad: Option<String> = ui.data(|d| d.get_temp(bad_key));
             if r.changed() {
@@ -641,6 +641,9 @@ impl St {
             }
             if text.contains('\n') {
                 *text = text.replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+                r.surrender_focus();
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 r.surrender_focus();
             }
             if r.lost_focus() && *text != iv.chords {
@@ -824,7 +827,7 @@ impl St {
                             if looped {
                                 self.select(None);
                             }
-                            self.call_undo("remove_from_song", json!({"section": id}), format!("Discarded idea {}.", id.to_uppercase()), then_loop.clone());
+                            self.call_undo("remove_from_song", json!({"section": id}), format!("Discarded idea {}. Undo brings it back.", id.to_uppercase()), then_loop.clone());
                         }
                         if ui.small_button("Open").on_hover_text("Opens this idea in its own tab, for finer work.").clicked() {
                             self.open_section(&id);

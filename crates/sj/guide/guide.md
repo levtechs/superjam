@@ -224,6 +224,9 @@ Steps:
    written notes. A lead melody is written notes. Instruments (`get_song_options`): guitar (electric),
    acoustic-guitar (steel), nylon-guitar (bossa, ballads), keys, organ, lead (synth), voice (a soft "oo"
    lead). A part can change instrument from section to section.
+   Horns: trumpet (E3-D6; flugelhorn softer) and sax (tenor Ab2-E5; alto-sax brighter, Db3-Ab5), one note at a
+   time, velocity is dynamics. Any note part (`set_part` on guitar, keys or lead) can use them, so soloists trade
+   by section or share a section on two lanes (trumpet on lead, sax on keys).
 6. `render_song`, read it, fix, render again.
 
 Arrangement shapes that work:
