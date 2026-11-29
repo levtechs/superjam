@@ -18,6 +18,10 @@ pub struct Settings {
     /// The panel arrangement the window starts with: "default", "jam" or "song".
     #[serde(default)]
     pub layout: Option<String>,
+    /// Listen was on when the person last used it: it is turned on again when a project opens,
+    /// so an idea can be played and kept without a click first.
+    #[serde(default)]
+    pub listen: Option<bool>,
 }
 
 pub fn path() -> PathBuf {

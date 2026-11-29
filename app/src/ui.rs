@@ -233,6 +233,14 @@ impl App {
         };
         let mut app = Self::assemble(builder, remote, output, manual, audio_note, project, audio);
         app.home = opts.home;
+        if !opts.home && app.st.output.is_some() && app.st.settings.listen == Some(true) {
+            // Listening was on last time: catch ideas from the first note.
+            app.st.set_live(true);
+            if app.st.listening() {
+                let was = app.st.status.clone();
+                app.st.say(format!("{was} (Listen was on last time, so it is on again.)"), false);
+            }
+        }
         if let (Some(path), true) = (&opts.input_wav, app.st.manual.is_some()) {
             let audio = render::sources::load_wav_mono(path, rate)?;
             app.st.sim = Some(Sim { audio, pos: 0, tx: None });
@@ -1302,8 +1310,13 @@ impl St {
             ui.separator();
             // Catching ideas: Listen, and Keep.
             let live = self.listening();
-            if ui.add(egui::Button::new("Listen").selected(live)).on_hover_text("Hears your instrument through the blocks. Everything you play is remembered for three minutes, so a good phrase can be kept with K.\nmacOS asks for microphone permission the first time. Use headphones.").clicked() {
+            if ui.add(egui::Button::new("Listen").selected(live)).on_hover_text("Hears your instrument through the blocks. Everything you play is remembered for three minutes, so a good phrase can be kept with K.\nIt stays on next time you open SuperJam.\nmacOS asks for microphone permission the first time. Use headphones.").clicked() {
                 self.set_live(!live);
+                // Remembered, so the next time a project opens it is already listening.
+                if self.output.is_some() {
+                    self.settings.listen = Some(self.listening());
+                    crate::settings::save(&self.settings);
+                }
             }
             if live {
                 widgets::meter(ui, [self.jam_level(), self.jam_level()], 46.0).on_hover_text("Input level");
