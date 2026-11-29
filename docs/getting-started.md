@@ -52,7 +52,8 @@ Press **Play** (or Space). A real drummer's groove plays, with a stand-in guitar
 
 1. Open **Sound** in the top bar and choose what you hear SuperJam on and what your guitar or microphone comes
    in on. The sound card must run at 48000 Hz (Audio MIDI Setup).
-2. Press **Listen**. The first time, macOS asks whether SuperJam may use the microphone.
+2. Press **Listen**. The first time, macOS asks whether SuperJam may use the microphone. Listen stays on:
+   the next time you open a project it is already listening, so you can just play.
 3. Play. The stand-in guitar and keys go quiet and only the drummer stays.
 
 With the laptop's own speakers and microphone, **Hear myself** stays off so nothing howls. With headphones or
@@ -123,8 +124,10 @@ The **Song** tab shows the whole song on a timeline: every part, the drums, bass
   play on through. Click below the names to move the playhead.
 - **Pinch** to zoom in on the timeline, **swipe with two fingers** to move along it; **Fit** shows it all again.
 - **M** and **S** on each row silence that instrument, or play only it.
-- **Double-click a part's name** (or right-click it, **Open it**) to work on that part in its own tab below the
-  song: its own timeline, Loop, its Drums and **Play a part myself**, as a subbuild works in SuperBrick.
+- **Double-click a part's name** (or right-click it, **Open it**) to work on that part in its own tab: its own
+  timeline, Loop, its Drums and **Play a part myself**, as a subbuild works in SuperBrick. There you can also
+  change its chords, tempo, length and bass style, and pick the **instrument** for each written part (guitar,
+  nylon guitar, electric piano, organ, synth lead, trumpet, flugelhorn, tenor or alto sax, ...).
 - **Right-click a part** to move it earlier or later, play it twice, take it out of the song, or add a part.
 - **Export** writes a WAV into the project's `exports` folder.
 - **Click one of your takes** on the timeline to change it: which bar it starts at, how long it plays, whether
@@ -136,7 +139,8 @@ Every change in this tab can be taken back with **Undo** (top left, or Cmd+Z).
 
 ### Songs to open first
 
-Four songs the agent wrote overnight can be added to the project list:
+Five songs the agent wrote can be added to the project list (the newest, "Tres Vozes", is a jazz bossa
+where trumpet, guitar and tenor sax trade solos):
 
 ```bash
 python3 tools/demo_projects.py
