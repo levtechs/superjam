@@ -123,7 +123,30 @@ fn recording(fi: &FileInfo, start: Option<u32>) -> Result<Recording> {
     if plain.is_empty() {
         plain = (0..n).collect();
     }
-    let fills = (0..n).filter(|b| fb[*b as usize] && *b + 1 < n).collect();
+    // Fills: the drummer's own, at the end of a phrase (the last bar of four)
+    // when the take has such; any fill bar otherwise.
+    let any: Vec<u32> = (0..n).filter(|b| fb[*b as usize] && *b + 1 < n).collect();
+    let ends: Vec<u32> = any.iter().copied().filter(|b| (b + 1) % 4 == 0).collect();
+    let fills = if ends.is_empty() { any } else { ends };
+    // Of those, the ones played as steadily as the groove itself: a fill whose
+    // strokes scatter far more around their own bar than the ordinary bars do
+    // sounds like a stumble once it is lifted out of its take.
+    let bar_hits = |b: u32| -> Vec<DrumHit> { pat.hits.iter().filter(|h| h.beat >= b as f64 * bpb - 0.08 && h.beat < (b + 1) as f64 * bpb - 0.08).copied().collect() };
+    let scatter = |b: u32| -> f64 {
+        let hs = bar_hits(b);
+        let c = mean_offset(&hs, pat.grid);
+        let g = pat.grid.max(1) as f64;
+        let mut d: Vec<f64> = hs.iter().map(|h| { let o = h.beat - c; (o - (o * g).round() / g).abs() }).collect();
+        band::edit::quantile(&mut d, 0.5).unwrap_or(0.0)
+    };
+    let mut plain_sc: Vec<f64> = plain.iter().map(|b| scatter(*b)).collect();
+    let usual = band::edit::quantile(&mut plain_sc, 0.5).unwrap_or(0.0);
+    let mut ranked: Vec<(f64, u32)> = fills.iter().map(|b| (scatter(*b), *b)).collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let steady: Vec<u32> = ranked.iter().filter(|x| x.0 <= usual * 1.25).map(|x| x.1).collect();
+    let fills: Vec<u32> = if steady.len() >= 2 { steady } else { ranked.iter().take(ranked.len().div_ceil(2)).map(|x| x.1).collect() };
+    let mut fills = fills;
+    fills.sort_unstable();
     // Takes drift a little against the click from bar to bar; bars tiled from
     // different places would jump. Each bar keeps its own feel but sits at the
     // drummer's overall lean (kept within 8 ms ahead to 4 ms behind).
@@ -140,16 +163,78 @@ fn copy_bar(p: &Pattern, bpb: f64, bar: u32, to: f64, out: &mut Vec<DrumHit>) {
 
 /// With `lean`, the bar's mean offset from the grid is moved to it.
 fn copy_bar_at(p: &Pattern, bpb: f64, bar: u32, to: f64, lean: Option<f64>, out: &mut Vec<DrumHit>) {
+    copy_bar_span(p, bpb, bar, to, lean, (f64::NEG_INFINITY, f64::INFINITY), out)
+}
+
+/// Where a set of hits sits against the grid on average, in beats: the plain
+/// mean of each hit's offset from its nearest grid line, with "nearest" taken
+/// around the bar's own centre (found as a mean angle around the grid cell).
+/// A bar played about half a cell early then reads as early, instead of as
+/// on time because half its hits round to the cell before and half to the
+/// cell after.
+pub fn mean_offset(hits: &[DrumHit], grid: u32) -> f64 {
+    let g = grid.max(1) as f64;
+    if hits.is_empty() {
+        return 0.0;
+    }
+    let (mut s, mut c) = (0.0, 0.0);
+    for h in hits {
+        let a = std::f64::consts::TAU * h.beat * g;
+        s += a.sin();
+        c += a.cos();
+    }
+    let centre = if s == 0.0 && c == 0.0 { 0.0 } else { s.atan2(c) / std::f64::consts::TAU / g };
+    let d: f64 = hits
+        .iter()
+        .map(|h| {
+            let o = h.beat - centre;
+            o - (o * g).round() / g
+        })
+        .sum::<f64>()
+        / hits.len() as f64;
+    centre + d
+}
+
+/// Like `copy_bar_at`, keeping only hits whose place in the bar (in beats from
+/// its start) is in `span` [from, to). The lean shift is measured on the whole bar.
+fn copy_bar_span(p: &Pattern, bpb: f64, bar: u32, to: f64, lean: Option<f64>, span: (f64, f64), out: &mut Vec<DrumHit>) {
     let early = 0.08;
     let (a, b) = (bar as f64 * bpb - early, (bar + 1) as f64 * bpb - early);
-    let hs: Vec<&DrumHit> = p.hits.iter().filter(|h| h.beat >= a && h.beat < b).collect();
+    let hs: Vec<DrumHit> = p.hits.iter().filter(|h| h.beat >= a && h.beat < b).copied().collect();
     let shift = match lean {
-        Some(l) if !hs.is_empty() => l - hs.iter().map(|h| p.offset_beats(h.beat)).sum::<f64>() / hs.len() as f64,
+        Some(l) if !hs.is_empty() => {
+            // The bar keeps half of its own push or drag against the drummer's
+            // lean, up to 10 ms either way: tiled bars do not jump, yet they do
+            // not all sit at one place either.
+            let own = mean_offset(&hs, p.grid);
+            let ms = 60_000.0 / p.bpm;
+            let keep = (0.7 * (own - l)).clamp(-14.0 / ms, 14.0 / ms);
+            l + keep - own
+        }
         _ => 0.0,
     };
     for h in hs {
-        out.push(DrumHit { beat: h.beat - bar as f64 * bpb + to + shift, key: h.key, vel: h.vel });
+        let at = h.beat - bar as f64 * bpb;
+        if at >= span.0 && at < span.1 {
+            out.push(DrumHit { beat: at + to + shift, key: h.key, vel: h.vel });
+        }
     }
+}
+
+/// Styles played softly, where a cymbal crash at every new section sticks out.
+fn soft_style(words: &str) -> bool {
+    let w = words.to_lowercase();
+    ["bossa", "jazz", "latin", "brazil"].iter().any(|s| w.contains(s))
+}
+
+/// Intensity as stroke loudness: a plain gain (0.72 at 0, 1.19 at 1, so every
+/// stroke, accents too, moves with it), rounded off near the top so a loud
+/// part keeps its accents instead of all landing on 127.
+pub fn intensity_vel(v: u8, intensity: f32) -> u8 {
+    let x = v as f64 * (0.72 + 0.47 * intensity.clamp(0.0, 1.0) as f64);
+    let knee = 104.0;
+    let y = if x > knee { knee + 23.0 * (1.0 - (-(x - knee) / 23.0).exp()) } else { x };
+    y.round().clamp(1.0, 127.0) as u8
 }
 
 /// Bars where the drummer fills: the last bar before a different section,
@@ -185,6 +270,7 @@ pub fn section_drums(song: &Song, sec: &Section, part: &DrumPart, nth: usize, le
     let mut said = Vec::new();
     let fills = fill_bars_for(part, sec.bars, leads_elsewhere);
     let mut real_fill_used = vec![false; sec.bars as usize];
+    let mut style_words = format!("{} {}", song.style, part.words);
     if let Some(id) = &part.groove {
         let ix = index()?;
         let fi = ix.find(id).with_context(|| format!("no groove '{id}' in the library; find one with find_grooves"))?;
@@ -194,13 +280,23 @@ pub fn section_drums(song: &Song, sec: &Section, part: &DrumPart, nth: usize, le
         }
         let mut hits = Vec::new();
         let base = nth * sec.bars as usize;
+        style_words.push(' ');
+        style_words.push_str(&fi.entry.full_style);
         let mut fill_k = mix(seed, 7) as usize;
         for b in 0..sec.bars {
             let to = b as f64 * qpb;
-            if fills.contains(&b) && part.intensity >= 0.45 && !rec.fills.is_empty() {
+            if fills.contains(&b) && !rec.fills.is_empty() {
+                // The drummer's own fill; a quiet part plays only its end
+                // (the last beat, or two) after its ordinary bar.
                 let fb = rec.fills[fill_k % rec.fills.len()];
                 fill_k += 1;
-                copy_bar_at(&rec.pat, rec.bpb, fb, to, Some(rec.lean), &mut hits);
+                let tail = if part.intensity < 0.35 { 1.0 } else if part.intensity < 0.6 { 2.0 } else { qpb };
+                let cut = (qpb - tail.min(qpb)).max(0.0) - 0.08;
+                if cut > 0.0 {
+                    let src = rec.plain[(base + b as usize) % rec.plain.len()];
+                    copy_bar_span(&rec.pat, rec.bpb, src, to, Some(rec.lean), (f64::NEG_INFINITY, cut), &mut hits);
+                }
+                copy_bar_span(&rec.pat, rec.bpb, fb, to, Some(rec.lean), (if cut > 0.0 { cut } else { f64::NEG_INFINITY }, f64::INFINITY), &mut hits);
                 real_fill_used[b as usize] = true;
             } else {
                 let src = rec.plain[(base + b as usize) % rec.plain.len()];
@@ -248,25 +344,30 @@ pub fn section_drums(song: &Song, sec: &Section, part: &DrumPart, nth: usize, le
         if !real_fill_used[*b as usize] {
             let beats = if part.intensity < 0.35 { 1.0 } else if part.intensity < 0.8 { 2.0 } else { qpb.min(4.0) };
             p = band::edit::add_fill(&p, *b, beats, mix(seed, *b as u64));
-            // add_fill crashes on the next downbeat inside the pattern; the next
-            // section does that itself.
         }
     }
     // Loudness: intensity scales the strokes, so the kit's velocity layers change.
-    let gain = 0.72 + 0.47 * part.intensity.clamp(0.0, 1.0) as f64;
     for h in &mut p.hits {
-        let v = (h.vel as f64 * gain).round();
-        h.vel = v.clamp(1.0, 127.0) as u8;
+        h.vel = intensity_vel(h.vel, part.intensity);
     }
+    // No stroke far louder or far off the grid next to the drummer's own.
+    p = band::edit::keep_in_range(&p, &fills, part.intensity.clamp(0.0, 1.0) as f64);
     let groove_crashes = p.hits.iter().any(|h| h.beat.abs() < 0.12 && matches!(h.key, 49 | 52 | 55 | 57));
-    if part.crash && after_other && !groove_crashes {
+    // A soft style played quietly marks a new section without a cymbal; the
+    // part's `crash` is on by default, so it does not ask for one there.
+    let wants_crash = part.crash && !(soft_style(&style_words) && part.intensity < 0.5);
+    if wants_crash && after_other && !groove_crashes {
         // The right hand moves to the crash: the hat or ride on the one goes.
+        // The crash is as loud as the groove's strong strokes, never louder than its loudest.
+        let (q, top) = band::edit::groove_level(&p, None).unwrap_or((90.0, 110.0));
+        let cv = (q * (1.05 + 0.25 * part.intensity as f64)).min(top).round().clamp(1.0, 127.0) as u8;
+        let mut kv: Vec<f64> = p.hits.iter().filter(|h| Inst::of(h.key) == Some(Inst::Kick)).map(|h| h.vel as f64).collect();
+        let kick_v = band::edit::quantile(&mut kv, 0.8).unwrap_or(cv as f64).min(cv as f64) as u8;
         p.hits.retain(|h| !(h.beat.abs() < 0.12 && matches!(Inst::of(h.key), Some(Inst::Hat | Inst::Ride))));
         let off = ((mix(seed, 55) % 1000) as f64 / 1000.0 - 0.6) * 8.0 * ln;
-        let cv = (100.0 + 20.0 * part.intensity as f64).min(124.0) as u8;
         p.hits.push(DrumHit { beat: off.max(-0.02), key: 55, vel: cv });
         if !p.hits.iter().any(|h| h.key == 36 && h.beat.abs() < 0.1) {
-            p.hits.push(DrumHit { beat: off.max(-0.02) + 2.0 * ln, key: 36, vel: cv.saturating_sub(6) });
+            p.hits.push(DrumHit { beat: off.max(-0.02) + 2.0 * ln, key: 36, vel: kick_v.max(1) });
         }
     }
     p.sort();
@@ -548,6 +649,8 @@ pub fn perform(song: &Song) -> Result<Performance> {
     // The voice each lane played last (for the ending), and the drums' level.
     let mut last_voice: BTreeMap<&str, String> = BTreeMap::new();
     let mut last_drum_db = 0.0f32;
+    // How loud the last section's drums play (strong strokes, loudest).
+    let mut last_drum_level = (100.0f64, 120.0f64);
     for (i, id) in song.order.iter().enumerate() {
         let sec = song.section(id).unwrap();
         let k = *nth.get(id).unwrap_or(&0);
@@ -577,6 +680,9 @@ pub fn perform(song: &Song) -> Result<Performance> {
                 perf.drum_beats.push((i, h.beat, h.key, h.vel));
             }
             perf.notes_for_agent.extend(said);
+            if let Some(l) = band::edit::groove_level(&p, None) {
+                last_drum_level = l;
+            }
             drum_pat = Some(p);
             last_drum_db = d.level_db;
         }
@@ -675,9 +781,12 @@ pub fn perform(song: &Song) -> Result<Performance> {
         let ring_s = last.bar_ticks() as f64 * last.tick_s();
         let mut rng = inst::Rng::new(seed_for(song.seed, 9999, "ending"));
         if last.drums.is_some() {
-            perf.drums.push(TimedHit { time_s: t + 0.002 * rng.s() as f64, key: 55, vel: 120 });
-            perf.drums.push(TimedHit { time_s: t + 0.003 + 0.002 * rng.s() as f64, key: 57, vel: 112 });
-            perf.drums.push(TimedHit { time_s: t + 0.004, key: 36, vel: 118 });
+            // As loud as the band was playing, not louder than its loudest stroke.
+            let (q, top) = last_drum_level;
+            let v = |k: f64| (q * k).min(top).round().clamp(1.0, 127.0) as u8;
+            perf.drums.push(TimedHit { time_s: t + 0.002 * rng.s() as f64, key: 55, vel: v(1.2) });
+            perf.drums.push(TimedHit { time_s: t + 0.003 + 0.002 * rng.s() as f64, key: 57, vel: v(1.12) });
+            perf.drums.push(TimedHit { time_s: t + 0.004, key: 36, vel: v(1.18) });
             perf.drum_db.extend([last_drum_db; 3]);
         }
         if let Some(e) = last_voice.get("bass").and_then(|v| perf.notes.get_mut(v)) {

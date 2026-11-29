@@ -57,7 +57,7 @@ fn projects_are_made_and_switched_and_song_changes_wait_for_a_decision() {
     let mut h: H = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_pixels_per_point(2.0).with_theme(egui::Theme::Dark).wgpu().build_ui_state(
         move |ui, slot: &mut Option<App>| {
             if slot.is_none() {
-                *slot = Some(App::new(ui.ctx(), Options { session: None, audio: false, input_wav: None }).unwrap());
+                *slot = Some(App::new(ui.ctx(), Options { session: None, audio: false, input_wav: None, home: false }).unwrap());
             }
             slot.as_mut().unwrap().draw_step(ui, 1.0 / 30.0);
         },
@@ -73,7 +73,7 @@ fn projects_are_made_and_switched_and_song_changes_wait_for_a_decision() {
     assert_eq!(sj::session::Session::open(None).unwrap().dir, first, "an agent with no folder named lands in the open project");
 
     // A new project from the menu.
-    h.get_by_label_contains("First jam").click();
+    h.get_by_label("File").click();
     h.run_steps(4);
     shot(&mut h, "30-project-menu");
     h.get_by_role(egui::accesskit::Role::TextInput).click();
@@ -116,7 +116,9 @@ fn projects_are_made_and_switched_and_song_changes_wait_for_a_decision() {
     assert!(song.section("verse").unwrap().drums.is_some(), "the kept drums stay");
 
     // Back to the first project from the menu.
-    h.get_by_label_contains("Second song").click();
+    h.get_by_label("File").click();
+    h.run_steps(4);
+    h.get_by_label_contains("Open recent").click();
     h.run_steps(4);
     h.get_by_label_contains("First jam   (").click();
     wait(&mut h, "the first project to open again", |a| name_of(a) == "First jam" && a.st.view.is_some());

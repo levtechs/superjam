@@ -79,37 +79,15 @@ impl St {
 
     /// Writes down, for agents, what the window is doing. Runs every frame.
     pub(super) fn pulse(&mut self) {
-        // A jump asked for together with the whole song waits until the song is there.
-        if self.want_whole.is_none() {
-            if let Some((bar, at)) = self.seek_after.take() {
-                let span = self.span_s();
-                let whole = self.view.as_ref().is_some_and(|v| v.whole);
-                let t = match (at, bar) {
-                    (Some(t), _) if span > 0.0 && t >= span => {
-                        if whole { (span - 0.05).max(0.0) } else { t % span }
-                    }
-                    (Some(t), _) => t,
-                    (_, Some(b)) => self.second_of_bar(b),
-                    _ => 0.0,
-                };
-                self.seek_to(t);
-            }
-        }
         let Some(v) = self.view.as_ref() else { return };
         let pos_s = self.remote.shared.pos.load(Relaxed) as f64 / v.rate.max(1) as f64;
         let (bar, bars) = self.bar_at(pos_s);
-        let w = Window {
-            t_ms: 0,
-            playing: self.playing,
-            what: if self.want_whole.unwrap_or(v.whole) { "song".to_string() } else { v.section.clone().unwrap_or_else(|| "practice loop".to_string()) },
-            pos_s,
-            len_s: self.span_s(),
-            bar,
-            bars,
-            listening: self.listening(),
-            seq_done: self.seq_done,
-            getting_ready: self.want_whole == Some(true),
+        let what = match (v.whole, &v.section) {
+            (true, Some(sec)) => sec.clone(),
+            (true, None) => "song".to_string(),
+            _ => "practice loop".to_string(),
         };
+        let w = Window { t_ms: 0, playing: self.playing, what, pos_s, len_s: self.span_s(), bar, bars, listening: self.listening(), seq_done: self.seq_done, getting_ready: false };
         if let Ok(mut p) = self.builder.pulse.lock() {
             *p = w;
         }
@@ -118,36 +96,26 @@ impl St {
     /// Does what an agent asked through its `transport` tool, and says so.
     pub(super) fn transport(&mut self, r: Request) {
         let mut did: Vec<String> = Vec::new();
-        let whole_now = self.want_whole.unwrap_or_else(|| self.view.as_ref().is_some_and(|v| v.whole));
-        let will_play = r.play.unwrap_or(self.playing);
+        let whole = self.view.as_ref().is_some_and(|v| v.whole);
         match r.what.as_deref() {
-            Some("song") if !whole_now => {
-                self.play_whole(true);
-                if self.want_whole == Some(true) {
-                    // Said again, with the agent's name on it, when the song is ready.
-                    let from = match (r.bar, r.at_s) {
-                        (Some(b), _) if b.floor() > 1.0 => format!(" from bar {}", b.floor() as i64),
-                        (_, Some(t)) if t >= 1.0 => format!(" from {}", clock(t)),
-                        _ => String::new(),
-                    };
-                    self.agent_whole = Some(if will_play { format!("Your agent started the whole song{from}.") } else { format!("Your agent switched to the whole song{}.", from.replace(" from ", ", at ")) });
-                }
-                did.push("asked for the whole song".to_string());
+            // The song plays on through: no part looped.
+            Some("song") if whole && self.view.as_ref().is_some_and(|v| v.section.is_some()) => {
+                self.select(None);
+                did.push("stopped looping, so the song plays on through".to_string());
             }
-            Some("loop") if whole_now => {
-                self.play_whole(false);
-                if self.want_whole == Some(false) {
-                    self.agent_whole = Some("Your agent went back to the loop.".to_string());
+            // Loop the part the playhead is in.
+            Some("loop") if whole => {
+                let at = self.remote.shared.pos.load(Relaxed) as f64 / self.view.as_ref().map(|v| v.rate.max(1) as f64).unwrap_or(1.0);
+                let sec = self.view.as_ref().and_then(|v| v.song.as_ref()).and_then(|s| s.sections.iter().find(|x| at >= x.start_s && at < x.start_s + x.dur_s)).map(|x| x.id.clone());
+                if let Some(sec) = sec {
+                    did.push(format!("looped \"{sec}\""));
+                    self.select(Some(sec));
                 }
-                did.push("went back to the loop".to_string());
             }
             _ => {}
         }
         if r.bar.is_some() || r.at_s.is_some() {
-            if self.want_whole.is_some() {
-                // The song (or the loop) is still being got ready: the jump waits for it.
-                self.seek_after = Some((r.bar, r.at_s));
-            } else {
+            {
                 // Where it really lands: a loop wraps round, a song stops at its end.
                 let span = self.span_s();
                 let whole = self.view.as_ref().is_some_and(|v| v.whole);

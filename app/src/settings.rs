@@ -15,6 +15,9 @@ pub struct Settings {
     /// Whether the player hears the instrument through the blocks. `None`: decide from the devices
     /// (off for the laptop's own microphone and speakers, which would howl).
     pub hear_myself: Option<bool>,
+    /// The panel arrangement the window starts with: "default", "jam" or "song".
+    #[serde(default)]
+    pub layout: Option<String>,
 }
 
 pub fn path() -> PathBuf {

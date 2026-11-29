@@ -56,7 +56,7 @@ fn open(dir: &PathBuf, wav: &PathBuf) -> H {
     let mut h = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_pixels_per_point(2.0).with_theme(egui::Theme::Dark).wgpu().build_ui_state(
         move |ui, slot: &mut Option<App>| {
             if slot.is_none() {
-                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: Some(wav.clone()) }).unwrap());
+                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: Some(wav.clone()), home: false }).unwrap());
             }
             slot.as_mut().unwrap().draw_step(ui, 1.0 / 30.0);
         },

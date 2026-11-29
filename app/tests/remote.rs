@@ -45,7 +45,7 @@ fn an_agent_can_press_play_and_move_the_playhead() {
     let mut h: H = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
         move |ui, slot: &mut Option<App>| {
             if slot.is_none() {
-                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: None }).unwrap());
+                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: None, home: false }).unwrap());
             }
             slot.as_mut().unwrap().draw_step(ui, 1.0 / 60.0);
         },

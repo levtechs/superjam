@@ -22,6 +22,9 @@ pub const TAPE_SECONDS: f64 = 180.0;
 
 /// A change for the audio thread.
 pub enum Msg {
+    /// Go round this stretch (start, end in frames), or play everything with `None`.
+    /// `stop_at_end`: with no range, stop when the end is reached (a song), instead of going round.
+    Range { range: Option<(usize, usize)>, stop_at_end: bool },
     /// A whole new mixer. The old one is faded out and handed back.
     Swap(Box<Mix>),
     Slider { chain: u8, block: u8, value: f32 },
@@ -75,6 +78,8 @@ pub struct Shared {
     pub longest_gap_us: AtomicU32,
     /// Times the sound card reported that it ran dry or overflowed.
     pub xruns: AtomicU64,
+    /// Times playing stopped by itself at the end of the song.
+    pub ends: AtomicU64,
 }
 
 impl Shared {
@@ -94,6 +99,7 @@ impl Shared {
             callbacks: AtomicU64::new(0),
             longest_gap_us: AtomicU32::new(0),
             xruns: AtomicU64::new(0),
+            ends: AtomicU64::new(0),
         }
     }
 
@@ -134,6 +140,8 @@ pub struct Core {
     pending: Option<Box<Mix>>,
     /// A jump asked for while the loop sounds: the loop fades out first.
     pending_seek: Option<usize>,
+    range: Option<(usize, usize)>,
+    stop_at_end: bool,
     /// Live input is read only once a small cushion has built up.
     primed: bool,
     in_min: usize,
@@ -176,6 +184,8 @@ pub fn new(rate: u32) -> (Core, Remote) {
         next: None,
         pending: None,
         pending_seek: None,
+        range: None,
+        stop_at_end: false,
         primed: false,
         in_min: usize::MAX,
         in_since: 0,
@@ -244,8 +254,18 @@ impl Core {
         }
         while let Ok(m) = self.rx.pop() {
             match m {
+                Msg::Range { range, stop_at_end } => {
+                    self.range = range;
+                    self.stop_at_end = stop_at_end;
+                    for m in [self.cur.as_mut(), self.next.as_mut(), self.pending.as_mut()].into_iter().flatten() {
+                        m.set_range(range);
+                        m.stop_at_end = stop_at_end;
+                    }
+                }
                 Msg::Swap(mut mix) => {
                     mix.set_realtime();
+                    mix.set_range(self.range);
+                    mix.stop_at_end = self.stop_at_end;
                     if self.next.is_some() {
                         // A fade is running. Cutting it short would click, so
                         // this one waits for it; a newer one replaces a waiting one.
@@ -429,6 +449,15 @@ impl Core {
         let live = live && self.hear;
         let open = self.play || live;
         let silent = !open && self.play_gain <= 0.0;
+        if self.cur.as_ref().map(|c| c.ended).unwrap_or(false) {
+            // The song played to its end: stop there, back at the start.
+            self.play = false;
+            self.shared.playing.store(false, Relaxed);
+            self.shared.ends.fetch_add(1, Relaxed);
+            for m in [self.cur.as_mut(), self.next.as_mut(), self.pending.as_mut()].into_iter().flatten() {
+                m.ended = false;
+            }
+        }
         let mut loop_target = if self.play { 1.0 } else { 0.0 };
         // A jump while the loop sounds: fade the loop out, move, fade back in.
         if let Some(p) = self.pending_seek {

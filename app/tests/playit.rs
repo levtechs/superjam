@@ -62,7 +62,7 @@ fn open(dir: &PathBuf, wav: &PathBuf) -> H {
     let mut h = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_pixels_per_point(2.0).with_theme(egui::Theme::Dark).wgpu().build_ui_state(
         move |ui, slot: &mut Option<App>| {
             if slot.is_none() {
-                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: Some(wav.clone()) }).unwrap());
+                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: Some(wav.clone()), home: false }).unwrap());
             }
             slot.as_mut().unwrap().draw_step(ui, 1.0 / 30.0);
         },
@@ -130,9 +130,11 @@ fn a_written_part_is_shown_as_tab_and_the_persons_take_replaces_it() {
 
     let mut h = open(&session, &wav);
     h.state_mut().as_mut().unwrap().show(Tab::Song);
-    wait(&mut h, "the verse to loop", |a| a.st.view.as_ref().map(|v| v.section.as_deref() == Some("verse") && !v.whole && v.song.is_some()).unwrap_or(false));
+    wait(&mut h, "the verse to loop", |a| a.st.view.as_ref().map(|v| v.section.as_deref() == Some("verse") && v.song.is_some()).unwrap_or(false));
 
-    // The window, with both parts.
+    // The verse on its own (Open on the Song tab), and the window, with both parts.
+    h.state_mut().as_mut().unwrap().open_panel(Tab::Section("verse".into()));
+    h.run_steps(3);
     h.get_by_label("Play a part myself").click();
     h.step();
     h.step();

@@ -122,6 +122,8 @@ pub fn busier(p: &Pattern, seed: u64) -> Pattern {
         m
     });
     let tk_key = tk.into_iter().max_by_key(|x| x.1).map(|x| x.0).unwrap_or(42);
+    let mut sn: Vec<f64> = p.hits.iter().filter(|h| Inst::of(h.key) == Some(Inst::Snare)).map(|h| h.vel as f64).collect();
+    let snare_med = quantile(&mut sn, 0.5).unwrap_or(80.0);
     let total = (p.beats * p.grid as f64).round() as i64;
     let occupied = |out: &Pattern, key: u8, cell: i64| out.hits.iter().any(|h| h.key == key && (h.beat * p.grid as f64).round() as i64 == cell);
     let tk_cells: Vec<i64> = p.hits.iter().filter(|h| h.key == tk_key).map(|h| (h.beat * p.grid as f64).round() as i64).collect();
@@ -140,11 +142,13 @@ pub fn busier(p: &Pattern, seed: u64) -> Pattern {
                 out.hits.push(DrumHit { beat: b + off, key: tk_key, vel: ((v as f32) * 0.62) as u8 });
             }
         }
-        // Ghost notes on the "e" and "a" of some beats.
+        // Ghost notes on the "e" and "a" of some beats, well under the snare
+        // the drummer plays (a soft groove gets soft ghosts).
         let in_beat = c % p.grid as i64;
         if p.grid == 4 && (in_beat == 1 || in_beat == 3) && rng.f64() < 0.18 && !occupied(&out, 38, c) {
             let off = hash_gauss(seed, 38, c) * 0.006 * p.bpm / 60.0;
-            out.hits.push(DrumHit { beat: b + off, key: 38, vel: 28 + rng.below(14) as u8 });
+            let v = snare_med * (0.4 + 0.15 * rng.f64());
+            out.hits.push(DrumHit { beat: b + off, key: 38, vel: v.round().clamp(4.0, 42.0) as u8 });
         }
     }
     // A kick pickup on the last eighth before beat 3 when that is empty.
@@ -183,14 +187,42 @@ pub fn swing(p: &Pattern, amount: f64, sixteenths: bool) -> Pattern {
     out
 }
 
+/// The `q` quantile (0..1) of a list of velocities, or `None` when it is empty.
+pub fn quantile(v: &mut [f64], q: f64) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    Some(v[((v.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize])
+}
+
+/// How loud the groove's strong strokes are, outside bar `skip`: the 80th
+/// percentile and the loudest velocity of its kick, snare and tom hits (all
+/// hits but cymbal crashes when it has none). `None` for an empty pattern.
+pub fn groove_level(p: &Pattern, skip: Option<u32>) -> Option<(f64, f64)> {
+    let bpb = p.beats_per_bar();
+    let early = 0.5 / p.grid as f64;
+    let in_skip = |h: &DrumHit| skip.map(|b| h.beat >= b as f64 * bpb - early && h.beat < (b + 1) as f64 * bpb - early).unwrap_or(false);
+    let pick = |f: &dyn Fn(&DrumHit) -> bool| -> Vec<f64> { p.hits.iter().filter(|h| !in_skip(h) && f(h)).map(|h| h.vel as f64).collect() };
+    let mut v = pick(&|h| matches!(Inst::of(h.key), Some(Inst::Kick | Inst::Snare | Inst::Tom)));
+    if v.len() < 4 {
+        v = pick(&|h| Inst::of(h.key) != Some(Inst::Crash));
+    }
+    let max = v.iter().cloned().fold(f64::NAN, f64::max);
+    quantile(&mut v, 0.8).map(|q| (q, max))
+}
+
 /// Adds a fill on the last beat (`beats` = 1) or last two beats of bar `bar`:
-/// snare and toms descending in sixteenths with a crescendo, and a crash on the
-/// next downbeat (when it is inside the pattern). Hits already there on those
-/// beats, except the kick, are replaced.
+/// snare and toms descending in sixteenths with a crescendo. Its loudness
+/// follows the groove: it builds from a little under the groove's strong
+/// strokes to them, and never past the loudest stroke of the groove. No crash
+/// is added; the next section decides that. Hits already there on those beats,
+/// except the kick and the hi-hat pedal, are replaced.
 pub fn add_fill(p: &Pattern, bar: u32, beats: f64, seed: u64) -> Pattern {
     let bpb = p.beats_per_bar();
     let end = (bar as f64 + 1.0) * bpb;
     let start = end - beats.clamp(0.5, bpb);
+    let (base, top) = groove_level(p, Some(bar)).or_else(|| groove_level(p, None)).unwrap_or((90.0, 110.0));
     let mut out = p.clone();
     let early = 0.5 / p.grid as f64;
     out.hits.retain(|h| h.beat < start - early || h.beat >= end - early || h.key == 36 || h.key == 44);
@@ -202,13 +234,144 @@ pub fn add_fill(p: &Pattern, bar: u32, beats: f64, seed: u64) -> Pattern {
         let k = drums[(i as usize * drums.len()) / n.max(1) as usize];
         // Fills rush a little and build: measured fills push ahead a few ms.
         let off = (hash_gauss(seed, k as u64, i) * 7.0 - 3.0) / ms;
-        let v = 70.0 + 45.0 * (i as f64 / n.max(1) as f64) + hash_gauss(seed, 99, i) * 6.0;
-        out.hits.push(DrumHit { beat: t + off, key: k, vel: v.clamp(30.0, 127.0) as u8 });
+        let v = base * (0.72 + 0.28 * (i as f64 + 1.0) / n.max(1) as f64) + hash_gauss(seed, 99, i) * 0.05 * base;
+        out.hits.push(DrumHit { beat: t + off, key: k, vel: v.min(top).clamp(1.0, 127.0) as u8 });
     }
-    if end < p.beats - 1e-6 {
-        out.hits.push(DrumHit { beat: end + hash_gauss(seed, 55, 0) * 4.0 / ms, key: 55, vel: 118 });
-        if !out.hits.iter().any(|h| h.key == 36 && (h.beat - end).abs() < early) {
-            out.hits.push(DrumHit { beat: end, key: 36, vel: 110 });
+    out.sort();
+    out
+}
+
+/// Keeps a played part inside its drummer's own range, without straightening it:
+///
+/// - Loudness, per drum class (kick, snare and rim, hats, ride, toms, crash,
+///   pedal): a hit far louder than that drum's usual level in the part is
+///   brought back near it. The usual level is the drum's median over the
+///   ordinary bars, or, at a spot of the bar where the drummer accents in at
+///   least half the bars (a backbeat, an accented "and"), that spot's median.
+///   Above `1.4 + 0.4 * intensity` times it the excess is cut to a third, and
+///   nothing goes past 1.9 times it. A quiet part (low intensity) so keeps its
+///   accents closer to the rest. Last, no hit ends past 1.9 times its drum's
+///   median over the whole part (fills included).
+/// - Fill bars (`fills`): the whole bar is scaled so its strong strokes sit at
+///   most `1.1 + 0.4 * intensity` times the groove's, then limited like the
+///   rest, except its last stroke, the fill's landing.
+/// - Timing, per drum class: a hit more than three times that drum's median
+///   distance from the grid (at least 15 ms, at most 30 ms when the median is
+///   under 20 ms) is pulled toward the grid: what is past the limit is cut to a
+///   quarter, and a tight drum ends no more than 4 ms past its limit. The hit
+///   stays; most hits are not moved at all, so the feel (the median spread) is
+///   kept.
+pub fn keep_in_range(p: &Pattern, fills: &[u32], intensity: f64) -> Pattern {
+    let bpb = p.beats_per_bar();
+    let g = p.grid.max(1) as f64;
+    let early = 0.5 / g;
+    let ms = 60_000.0 / p.bpm;
+    let bar_of = |b: f64| ((b + early) / bpb).floor() as i64;
+    let in_fill = |b: f64| fills.iter().any(|f| *f as i64 == bar_of(b));
+    let mut out = p.clone();
+    out.sort();
+    let lanes: Vec<Option<Inst>> = out.hits.iter().map(|h| Inst::of(h.key)).collect();
+    let fill: Vec<bool> = out.hits.iter().map(|h| in_fill(h.beat)).collect();
+    let med = |v: Vec<f64>| -> Option<f64> {
+        let mut v = v;
+        quantile(&mut v, 0.5)
+    };
+    let ord = |i: usize| !fill[i];
+    // The part's middle level, for drums too sparse to have their own.
+    let all_med = med((0..out.hits.len()).filter(|i| ord(*i) && lanes[*i] != Some(Inst::Crash)).map(|i| out.hits[i].vel as f64).collect())
+        .or_else(|| med(out.hits.iter().map(|h| h.vel as f64).collect()))
+        .unwrap_or(64.0);
+    let lane_ref = |l: Option<Inst>| -> f64 {
+        let v: Vec<f64> = (0..out.hits.len()).filter(|i| ord(*i) && lanes[*i] == l).map(|i| out.hits[i].vel as f64).collect();
+        if v.len() >= 4 { med(v).unwrap() } else { all_med }
+    };
+    let bars_played: std::collections::BTreeSet<i64> = (0..out.hits.len()).filter(|i| ord(*i)).map(|i| bar_of(out.hits[i].beat)).collect();
+    let n_bars = bars_played.len();
+    let spot = |b: f64| (((b - bar_of(b) as f64 * bpb) * g).round() as i64).rem_euclid((bpb * g).round() as i64);
+    // Usual level of each hit: its drum's, or its accented spot's.
+    let mut refs = Vec::with_capacity(out.hits.len());
+    let mut lane_cache: std::collections::HashMap<Option<Inst>, f64> = std::collections::HashMap::new();
+    for i in 0..out.hits.len() {
+        let l = lanes[i];
+        let lr = *lane_cache.entry(l).or_insert_with(|| lane_ref(l));
+        let s = spot(out.hits[i].beat);
+        let at: Vec<(i64, f64)> = (0..out.hits.len()).filter(|j| ord(*j) && lanes[*j] == l && spot(out.hits[*j].beat) == s).map(|j| (bar_of(out.hits[j].beat), out.hits[j].vel as f64)).collect();
+        let bars_at: std::collections::BTreeSet<i64> = at.iter().map(|x| x.0).collect();
+        let r = if n_bars >= 2 && bars_at.len() * 2 >= n_bars { lr.max(med(at.iter().map(|x| x.1).collect()).unwrap()) } else { lr };
+        refs.push(r);
+    }
+    // Fill bars: scale each to the groove's strong strokes.
+    let strong = |i: usize| matches!(lanes[i], Some(Inst::Kick | Inst::Snare | Inst::Tom));
+    let mut gv: Vec<f64> = (0..out.hits.len()).filter(|i| ord(*i) && strong(*i)).map(|i| out.hits[i].vel as f64).collect();
+    let groove_q = quantile(&mut gv, 0.8);
+    let mut last_of_fill = vec![false; out.hits.len()];
+    for f in fills {
+        let idx: Vec<usize> = (0..out.hits.len()).filter(|i| fill[*i] && bar_of(out.hits[*i].beat) == *f as i64).collect();
+        if let Some(&l) = idx.iter().rev().find(|i| strong(**i)) {
+            last_of_fill[l] = true;
+        }
+        let mut fv: Vec<f64> = idx.iter().filter(|i| strong(**i)).map(|i| out.hits[*i].vel as f64).collect();
+        if let (Some(gq), Some(fq)) = (groove_q, quantile(&mut fv, 0.8)) {
+            let k = (gq * (1.1 + 0.4 * intensity) / fq).min(1.0);
+            for i in idx {
+                out.hits[i].vel = (out.hits[i].vel as f64 * k).round().clamp(1.0, 127.0) as u8;
+            }
+        }
+    }
+    let knee = 1.4 + 0.4 * intensity.clamp(0.0, 1.0);
+    for i in 0..out.hits.len() {
+        if last_of_fill[i] {
+            continue;
+        }
+        let r = refs[i];
+        let v = out.hits[i].vel as f64;
+        if v > knee * r {
+            let nv = (knee * r + (v - knee * r) / 3.0).min(1.9 * r);
+            out.hits[i].vel = nv.round().clamp(1.0, 127.0) as u8;
+        }
+    }
+    // Nothing past 1.9 times its drum's level over the whole part (fills and
+    // accented spots included), but a fill's landing.
+    let part_ref: Vec<f64> = {
+        let all = med(out.hits.iter().map(|h| h.vel as f64).collect()).unwrap_or(64.0);
+        let mut cache: std::collections::HashMap<Option<Inst>, f64> = std::collections::HashMap::new();
+        (0..out.hits.len())
+            .map(|i| {
+                *cache.entry(lanes[i]).or_insert_with(|| {
+                    let v: Vec<f64> = (0..out.hits.len()).filter(|j| lanes[*j] == lanes[i]).map(|j| out.hits[j].vel as f64).collect();
+                    if v.len() >= 4 { med(v).unwrap() } else { all }
+                })
+            })
+            .collect()
+    };
+    for i in 0..out.hits.len() {
+        if !last_of_fill[i] {
+            let cap = (1.9 * part_ref[i]).floor().max(1.0);
+            if out.hits[i].vel as f64 > cap {
+                out.hits[i].vel = cap.min(127.0) as u8;
+            }
+        }
+    }
+    // Timing.
+    let off_ms = |b: f64| (b - (b * g).round() / g) * ms;
+    let mut spread: std::collections::HashMap<Option<Inst>, f64> = std::collections::HashMap::new();
+    let all_spread = med(out.hits.iter().map(|h| off_ms(h.beat).abs()).collect()).unwrap_or(0.0);
+    for i in 0..out.hits.len() {
+        let l = lanes[i];
+        let s = *spread.entry(l).or_insert_with(|| {
+            let o: Vec<f64> = (0..out.hits.len()).filter(|j| ord(*j) && lanes[*j] == l).map(|j| off_ms(out.hits[j].beat).abs()).collect();
+            let a: Vec<f64> = (0..out.hits.len()).filter(|j| lanes[*j] == l).map(|j| off_ms(out.hits[j].beat).abs()).collect();
+            if o.len() >= 4 { med(o).unwrap() } else if a.len() >= 4 { med(a).unwrap() } else { all_spread }
+        });
+        let tight = s < 20.0;
+        let lim = if tight { (3.0 * s).clamp(15.0, 30.0) } else { 3.0 * s };
+        let o = off_ms(out.hits[i].beat);
+        if o.abs() > lim {
+            let mut n = lim + (o.abs() - lim) * 0.25;
+            if tight {
+                n = n.min(lim + 4.0);
+            }
+            out.hits[i].beat += (o.signum() * n - o) / ms;
         }
     }
     out.sort();

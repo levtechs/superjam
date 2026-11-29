@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 fn main() {
-    let mut opts = superjam_app::Options { session: None, audio: true, input_wav: None };
+    let mut opts = superjam_app::Options { session: None, audio: true, input_wav: None, home: true };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -16,6 +16,7 @@ fn main() {
             // A project folder (`My song.sj`): open it, and let the agent follow.
             other if !other.starts_with('-') && std::path::Path::new(other).is_dir() => {
                 let dir = std::path::absolute(other).unwrap_or_else(|_| PathBuf::from(other));
+                opts.home = false;
                 if let Err(e) = sj::session::set_current(&dir) {
                     eprintln!("superjam: could not note {} as the open project: {e:#}", dir.display());
                     opts.session = Some(dir);

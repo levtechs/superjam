@@ -52,7 +52,7 @@ fn open(dir: &PathBuf, wav: &PathBuf) -> H {
     let mut h = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_pixels_per_point(2.0).with_theme(egui::Theme::Dark).wgpu().build_ui_state(
         move |ui, slot: &mut Option<App>| {
             if slot.is_none() {
-                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: Some(wav.clone()) }).unwrap());
+                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: Some(wav.clone()), home: false }).unwrap());
             }
             slot.as_mut().unwrap().draw_step(ui, 1.0 / 30.0);
         },
@@ -149,10 +149,12 @@ fn a_phrase_becomes_an_idea_and_a_second_part_goes_on_top() {
         assert!(idea.groove.is_some(), "a drummer joins");
         assert!(idea.bass.is_some(), "a bass player joins");
         assert_eq!(v.section.as_deref(), Some("a"));
-        assert!(a.st.playing, "the idea starts playing so it can be played over");
+        assert!(!a.st.playing, "keeping does not start the music by itself");
         assert_eq!(a.st.jam.kept.len(), 1);
     }
-    // The loop is now the idea: its drums and bass sound.
+    // Play: the loop is now the idea, and its drums and bass sound.
+    h.get_by_label("Play").click();
+    h.step();
     wait(&mut h, "sound", |a| a.st.level()[0] > 0.01);
     shot(&mut h, "12-jam-kept");
 
@@ -210,9 +212,17 @@ fn a_phrase_becomes_an_idea_and_a_second_part_goes_on_top() {
     h.step();
     h.step();
     shot(&mut h, "14-song");
-    h.get_by_label("Play the whole song").click();
+    // Stop looping the idea (its Loop button in Jam): the song plays on through.
+    h.state_mut().as_mut().unwrap().show(Tab::Jam);
     h.step();
-    wait(&mut h, "the whole song", |a| a.st.view.as_ref().map(|v| v.whole).unwrap_or(false) && a.st.playing);
+    h.get_by_label("Loop").click();
+    h.step();
+    wait(&mut h, "the whole song", |a| a.st.view.as_ref().map(|v| v.whole && v.section.is_none()).unwrap_or(false));
+    if !app(&h).st.playing {
+        h.get_by_label("Play").click();
+        h.step();
+    }
+    h.state_mut().as_mut().unwrap().show(Tab::Song);
     let before = app(&h).st.playhead();
     for _ in 0..40 {
         h.step();

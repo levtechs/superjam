@@ -1,6 +1,7 @@
 //! The window: a toolbar, and panels that can be rearranged.
 
 pub mod drums;
+pub mod home;
 mod jam;
 mod playit;
 mod takes;
@@ -28,6 +29,8 @@ pub struct Options {
     /// With no sound card: a recording that stands in for the instrument, so
     /// the whole jam flow can be tried without anyone playing.
     pub input_wav: Option<PathBuf>,
+    /// Start on the home page (the app does; tests and the driver go straight to the project).
+    pub home: bool,
 }
 
 /// A recording that plays the part of the person with the guitar.
@@ -37,7 +40,7 @@ pub struct Sim {
     tx: Option<rtrb::Producer<f32>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Tab {
     Jam,
     Song,
@@ -46,6 +49,8 @@ pub enum Tab {
     Blocks,
     Mixer,
     Agents,
+    /// One part of the song opened on its own, to work on it (like a subbuild).
+    Section(String),
 }
 
 /// A value the human is changing. The engine hears it at once; the session
@@ -97,14 +102,24 @@ pub struct St {
     pub undo: Option<(String, Option<String>)>,
     /// The last keep put a mark on the tape (a dropped file does not).
     kept_mark: bool,
-    /// The whole song (true) or the loop (false) was asked for and is not playing yet.
-    want_whole: Option<bool>,
     /// The newest request of an agent's `transport` tool that has been carried out.
     seq_done: u64,
-    /// Where an agent asked the playhead to go (bar, seconds), once the song it also asked for is ready.
-    seek_after: Option<(Option<f64>, Option<f64>)>,
-    /// What to say when a switch to the whole song (or back) that an agent asked for is done.
-    agent_whole: Option<String>,
+    /// The loop range the engine was last told, and whether the song stops at its end.
+    pub(crate) view_range: (Option<(usize, usize)>, bool),
+    /// A panel to bring to the front (or open) after this frame.
+    pub(crate) want_panel: Option<Tab>,
+    /// A panel arrangement to switch to after this frame.
+    want_layout: Option<String>,
+    /// The song timeline's zoom and scroll.
+    pub(crate) tl: song::Timeline,
+    /// The file the song was last exported to.
+    pub(crate) last_export: Option<PathBuf>,
+    /// What Redo would bring back.
+    pub redo: Option<String>,
+    /// How many times the engine stopped by itself at the song's end, as last seen.
+    ends_seen: u64,
+    /// Go to the home page after this frame.
+    want_home: bool,
     /// The panels should go back to where they started.
     reset_layout: bool,
     /// The tempo while it is being dragged or typed.
@@ -120,14 +135,39 @@ struct Pending {
     undo: Option<(String, Option<String>)>,
 }
 
-/// Where every panel starts.
-fn layout() -> DockState<Tab> {
-    let mut dock = DockState::new(vec![Tab::Blocks]);
-    let surface = dock.main_surface_mut();
-    let [main, _] = surface.split_above(NodeIndex::root(), 0.46, vec![Tab::Jam, Tab::Song, Tab::Drums, Tab::Loop]);
-    let [_, right] = surface.split_right(main, 0.72, vec![Tab::Mixer]);
-    surface.split_below(right, 0.56, vec![Tab::Agents]);
-    dock
+/// The panel arrangements: "default" (everything), "jam" (catching ideas) and "song" (arranging).
+pub const LAYOUTS: [(&str, &str, &str); 3] = [
+    ("default", "Default", "Song and Jam on top, Blocks below, Mixer and Agents on the right."),
+    ("jam", "Jam", "For catching ideas: the Jam panel large, the Drums next to it, the Mixer on the right."),
+    ("song", "Song", "For arranging: the song timeline large, Blocks below, Mixer on the right."),
+];
+
+/// Where every panel starts, in one of the arrangements.
+fn layout(preset: &str) -> DockState<Tab> {
+    match preset {
+        "jam" => {
+            let mut dock = DockState::new(vec![Tab::Jam, Tab::Song]);
+            let surface = dock.main_surface_mut();
+            let [main, _] = surface.split_right(NodeIndex::root(), 0.70, vec![Tab::Mixer, Tab::Agents]);
+            surface.split_below(main, 0.62, vec![Tab::Drums, Tab::Blocks]);
+            dock
+        }
+        "song" => {
+            let mut dock = DockState::new(vec![Tab::Song, Tab::Jam]);
+            let surface = dock.main_surface_mut();
+            let [main, _] = surface.split_right(NodeIndex::root(), 0.74, vec![Tab::Mixer, Tab::Agents]);
+            surface.split_below(main, 0.60, vec![Tab::Blocks, Tab::Drums]);
+            dock
+        }
+        _ => {
+            let mut dock = DockState::new(vec![Tab::Blocks]);
+            let surface = dock.main_surface_mut();
+            let [main, _] = surface.split_above(NodeIndex::root(), 0.50, vec![Tab::Jam, Tab::Song, Tab::Drums]);
+            let [_, right] = surface.split_right(main, 0.72, vec![Tab::Mixer]);
+            surface.split_below(right, 0.56, vec![Tab::Agents]);
+            dock
+        }
+    }
 }
 
 pub struct App {
@@ -136,6 +176,9 @@ pub struct App {
     /// Whether this window opens the sound card (kept for opening another project).
     audio: bool,
     styled: bool,
+    /// The home page is showing.
+    pub home: bool,
+    home_ui: home::Home,
 }
 
 impl App {
@@ -172,6 +215,7 @@ impl App {
             (None, Some(core), None)
         };
         let mut app = Self::assemble(builder, remote, output, manual, audio_note, project, audio);
+        app.home = opts.home;
         if let (Some(path), true) = (&opts.input_wav, app.st.manual.is_some()) {
             let audio = render::sources::load_wav_mono(path, rate)?;
             app.st.sim = Some(Sim { audio, pos: 0, tx: None });
@@ -190,7 +234,7 @@ impl App {
     /// Closes this project and opens another in the same window.
     fn open_project(&mut self, ctx: &egui::Context, dir: PathBuf) {
         let name = sj::session::project_name(&dir);
-        match Self::new(ctx, Options { session: Some(dir.clone()), audio: self.audio, input_wav: None }) {
+        match Self::new(ctx, Options { session: Some(dir.clone()), audio: self.audio, input_wav: None, home: false }) {
             Ok(mut new) => {
                 if let Err(e) = sj::session::set_current(&dir) {
                     new.st.say(format!("Opened '{name}', but could not note it for the agent: {e:#}"), true);
@@ -214,8 +258,8 @@ impl App {
     }
 
     fn assemble(builder: Handle, remote: Remote, output: Option<Output>, manual: Option<Core>, audio_note: Option<String>, project: PathBuf, audio: bool) -> Self {
-        // A project that is a written song with no ideas of the person's opens on the song.
-        let song_first = jam::has_no_ideas(&project) && ::song::store::load(&project).ok().flatten().is_some_and(|s| s.sections.len() > 1);
+        // A new project opens on Jam, to catch the first idea; one with a song opens on the song.
+        let song_first = ::song::store::load(&project).ok().flatten().is_some_and(|s| s.sections.len() > 1 || (jam::has_no_ideas(&project) && !s.sections.is_empty()));
         let mut app = Self::assemble_inner(builder, remote, output, manual, audio_note, project, audio);
         if song_first {
             app.show(Tab::Song);
@@ -225,9 +269,11 @@ impl App {
 
     fn assemble_inner(builder: Handle, remote: Remote, output: Option<Output>, manual: Option<Core>, audio_note: Option<String>, project: PathBuf, audio: bool) -> Self {
         Self {
-            dock: layout(),
+            dock: layout(crate::settings::load().layout.as_deref().unwrap_or("default")),
             audio,
             styled: false,
+            home: false,
+            home_ui: home::Home::default(),
             st: St {
                 project,
                 want_project: None,
@@ -262,10 +308,15 @@ impl App {
                 pending: VecDeque::new(),
                 undo: None,
                 kept_mark: false,
-                want_whole: None,
                 seq_done: 0,
-                seek_after: None,
-                agent_whole: None,
+                view_range: (None, false),
+                want_panel: None,
+                want_layout: None,
+                tl: song::Timeline::default(),
+                last_export: None,
+                redo: None,
+                ends_seen: 0,
+                want_home: false,
                 reset_layout: false,
                 tempo_edit: None,
             },
@@ -281,6 +332,45 @@ impl App {
     pub fn show(&mut self, tab: Tab) {
         if let Some(at) = self.dock.find_tab(&tab) {
             let _ = self.dock.set_active_tab(at);
+        }
+    }
+
+    /// Brings a panel to the front, or opens it if it was closed. A part opened
+    /// on its own goes below the song, as a subbuild does in SuperBrick.
+    pub fn open_panel(&mut self, tab: Tab) {
+        if let Some(at) = self.dock.find_tab(&tab) {
+            let _ = self.dock.set_active_tab(at);
+            return;
+        }
+        if matches!(tab, Tab::Section(_)) {
+            if let Some(at) = self.dock.find_tab(&Tab::Song) {
+                self.dock[at.surface].split_below(at.node, 0.5, vec![tab]);
+                return;
+            }
+        }
+        self.dock.push_to_focused_leaf(tab);
+    }
+
+    /// The start page: new project, the open one, and every project as a card.
+    fn home_page(&mut self, ui: &mut Ui) {
+        let projects = sj::session::projects();
+        let current = self.st.project.clone();
+        let action = egui::CentralPanel::default().show(ui, |ui| self.home_ui.ui(ui, &projects, Some(current.as_path()))).inner;
+        let ctx = ui.ctx().clone();
+        match action {
+            Some(home::HomeAction::Back) => self.home = false,
+            Some(home::HomeAction::Open(dir)) => {
+                if dir == self.st.project {
+                    self.home = false;
+                } else {
+                    self.open_project(&ctx, dir);
+                }
+            }
+            Some(home::HomeAction::New(name)) => match sj::session::new_project(&name) {
+                Ok(dir) => self.open_project(&ctx, dir),
+                Err(e) => self.home_ui.notice = format!("Could not make the project: {e:#}"),
+            },
+            None => {}
         }
     }
 
@@ -315,7 +405,11 @@ impl App {
             self.st.keep_as(other);
         }
         if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
-            self.st.undo_now();
+            if ctx.input(|i| i.modifiers.shift) {
+                self.st.redo_now();
+            } else {
+                self.st.undo_now();
+            }
         }
         if !self.styled {
             // Scroll bars that can be seen, so nothing is cut off without a sign.
@@ -323,7 +417,25 @@ impl App {
             ctx.all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::solid());
         }
         if std::mem::take(&mut self.st.reset_layout) {
-            self.dock = layout();
+            self.dock = layout(self.st.settings.layout.as_deref().unwrap_or("default"));
+        }
+        if let Some(name) = self.st.want_layout.take() {
+            self.dock = layout(&name);
+            self.st.settings.layout = Some(name);
+            crate::settings::save(&self.st.settings);
+        }
+        if let Some(tab) = self.st.want_panel.take() {
+            self.open_panel(tab);
+        }
+        if std::mem::take(&mut self.st.want_home) {
+            if self.st.playing {
+                self.st.toggle_play();
+            }
+            self.home = true;
+        }
+        if self.home {
+            self.home_page(ui);
+            return;
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.st.toolbar(ui));
         if self.st.view.as_ref().is_some_and(|v| v.song_draft.is_some()) {
@@ -366,7 +478,7 @@ impl TabViewer for Viewer<'_> {
     type Tab = Tab;
 
     fn id(&mut self, tab: &mut Tab) -> egui::Id {
-        egui::Id::new(*tab)
+        egui::Id::new(("panel", tab.clone()))
     }
 
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
@@ -378,12 +490,22 @@ impl TabViewer for Viewer<'_> {
             Tab::Blocks => "Blocks",
             Tab::Mixer => "Mixer",
             Tab::Agents => "Agents",
+            Tab::Section(id) => {
+                let name = self.st.view.as_ref().map(|v| song::section_label(v, id)).unwrap_or_else(|| id.clone());
+                return format!("Part: {name}").into();
+            }
         }
         .into()
     }
 
-    fn is_closeable(&self, _tab: &Tab) -> bool {
-        false
+    // Every panel can be closed (the Panels menu brings it back) except the song itself.
+    fn is_closeable(&self, tab: &Tab) -> bool {
+        !matches!(tab, Tab::Song)
+    }
+
+    // The timelines scroll and zoom themselves, with the trackpad.
+    fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
+        if matches!(tab, Tab::Song | Tab::Section(_)) { [false, false] } else { [true, true] }
     }
 
     // Panels stay in the window: a dragged tab moves, it does not tear off.
@@ -400,6 +522,10 @@ impl TabViewer for Viewer<'_> {
             Tab::Blocks => self.st.blocks_panel(ui),
             Tab::Mixer => self.st.mixer_panel(ui),
             Tab::Agents => self.st.agents_panel(ui),
+            Tab::Section(id) => {
+                let id = id.clone();
+                self.st.section_panel(ui, &id);
+            }
         }
     }
 }
@@ -441,6 +567,39 @@ impl St {
         }
     }
 
+    /// Brings back what Undo just took away.
+    pub fn redo_now(&mut self) {
+        let Some(what) = self.redo.clone() else {
+            self.say("There is nothing to redo.", false);
+            return;
+        };
+        if self.builder.jobs.send(Job::Redo).is_ok() {
+            self.busy += 1;
+            self.say(format!("Bringing back {what}…"), false);
+        }
+    }
+
+    /// Tells the engine the loop range the view has (after the view changed).
+    fn sync_range(&mut self) {
+        let Some(v) = self.view.as_ref() else { return };
+        let want = (v.range, v.whole);
+        if want != self.view_range {
+            self.view_range = want;
+            let _ = self.remote.send(Msg::Range { range: v.range, stop_at_end: v.whole });
+            if let Some((a, b)) = v.range {
+                let at = self.playhead();
+                if at < a || at >= b {
+                    let _ = self.remote.send(Msg::Seek(a));
+                }
+            }
+        }
+    }
+
+    /// Runs a tool for the person and says nothing when it is done (the window already shows it).
+    pub(crate) fn call_quiet(&mut self, name: &str, args: serde_json::Value) {
+        let _ = self.builder.jobs.send(Job::Call { name: name.to_string(), args });
+    }
+
     /// Takes back the last thing that can be taken back.
     pub fn undo_now(&mut self) {
         let Some((what, then_loop)) = self.undo.take() else {
@@ -461,11 +620,7 @@ impl St {
 
     /// What is still being done for the person, if anything.
     pub fn working(&self) -> Option<&'static str> {
-        if self.want_whole == Some(true) {
-            Some("Getting the whole song ready…")
-        } else if self.want_whole == Some(false) {
-            Some("Going back to the loop…")
-        } else if self.jam.keeping {
+        if self.jam.keeping {
             Some("Keeping…")
         } else if self.busy > 0 {
             Some("Working…")
@@ -493,7 +648,7 @@ impl St {
 
     /// True while a human action is still being carried out.
     pub fn busy(&self) -> bool {
-        self.busy > 0 || self.want_whole.is_some() || self.builder.working.load(std::sync::atomic::Ordering::Relaxed)
+        self.busy > 0 || self.builder.working.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn toggle_play(&mut self) {
@@ -508,18 +663,21 @@ impl St {
                 Event::Built { view, mix } => {
                     self.problem = None;
                     self.waiting = Some(mix);
-                    // Another loop, or the song in place of a loop: start it from the top.
-                    let other = self.view.as_ref().map(|v| v.section != view.section || v.whole != view.whole).unwrap_or(false);
                     self.view = Some(view);
                     self.send_waiting();
-                    if other || std::mem::take(&mut self.rewind) {
-                        let _ = self.remote.send(Msg::Seek(0));
+                    self.sync_range();
+                    if std::mem::take(&mut self.rewind) {
+                        let _ = self.remote.send(Msg::Seek(self.view_range.0.map(|r| r.0).unwrap_or(0)));
                     }
                     self.push_all();
                 }
                 Event::Updated { view } => {
                     self.view = Some(view);
+                    self.sync_range();
                     self.push_all();
+                }
+                Event::CanRedo(what) => {
+                    self.redo = what;
                 }
                 Event::CanUndo(what) => {
                     self.undo = what.map(|w| (w, None));
@@ -531,20 +689,10 @@ impl St {
                     if from != u64::MAX {
                         self.jam.kept.push((from, to, section));
                     }
-                    // A new idea starts playing with its band, to play over.
-                    if fresh && !self.playing {
-                        self.toggle_play();
-                    }
+                    // Nothing starts or stops by itself: what plays is the person's choice.
+                    let _ = fresh;
                 }
                 Event::Called { name, text, is_error } => {
-                    if name == "whole" {
-                        // The song, or the loop again, is now what plays.
-                        self.want_whole = None;
-                        let on = self.view.as_ref().is_some_and(|v| v.whole);
-                        let said = self.agent_whole.take();
-                        self.say(said.unwrap_or_else(|| if on { "Playing the whole song." } else { "Back to the loop." }.to_string()), false);
-                        continue;
-                    }
                     self.busy = self.busy.saturating_sub(1);
                     let mut back_to_guitar = false;
                     if name == "keep" {
@@ -556,7 +704,7 @@ impl St {
                             back_to_guitar = true;
                         }
                     }
-                    let own = matches!(name.as_str(), "keep" | "undo" | "put_part");
+                    let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part");
                     let pending = if own { Pending::default() } else { self.pending.pop_front().unwrap_or_default() };
                     if !is_error {
                         let can_undo = matches!(name.as_str(), "remove_block" | "reject" | "move_block" | "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song");
@@ -647,11 +795,19 @@ impl St {
                 Event::Transport(r) => self.transport(r),
                 Event::Problem(text) => {
                     self.problem = Some(text);
-                    self.want_whole = None;
                 }
             }
         }
         self.send_waiting();
+        // The song played to its end and stopped by itself.
+        let ends = self.remote.shared.ends.load(std::sync::atomic::Ordering::Relaxed);
+        if ends != self.ends_seen {
+            self.ends_seen = ends;
+            if self.playing {
+                self.playing = false;
+                let _ = self.remote.send(Msg::Seek(0));
+            }
+        }
         // Forget edits once the session has had time to catch up.
         self.edits.retain(|_, e| e.at.elapsed() < Duration::from_millis(1500));
         // With no sound card, the window moves time forward itself.
@@ -758,9 +914,12 @@ impl St {
                 if ui.add(keep).on_hover_text("The changed song is what plays now. This says you are happy with it.").clicked() {
                     self.call("accept_song", json!({}));
                 }
-                let whole = self.view.as_ref().is_some_and(|v| v.whole);
-                if !whole && ui.button("Hear the song").on_hover_text("Plays the whole changed song from the start, so you can judge it.").clicked() {
-                    self.play_whole(true);
+                if ui.button("Hear the song").on_hover_text("Plays the changed song from the start, so you can judge it.").clicked() {
+                    self.select(None);
+                    let _ = self.remote.send(Msg::Seek(0));
+                    if !self.playing {
+                        self.toggle_play();
+                    }
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new(format!("{who}: {what}"))).truncate()).on_hover_text(format!("Changes waiting for you:\n{}", d.changes.join("\n")));
@@ -855,17 +1014,17 @@ impl St {
         r.0.on_hover_text("Choose the speakers or headphones, and where your guitar or microphone is plugged in.");
     }
 
-    fn project_menu(&mut self, ui: &mut Ui) {
+    /// The File menu: projects, export, the start page.
+    fn file_menu(&mut self, ui: &mut Ui) {
         let name = sj::session::project_name(&self.project);
-        let short: String = if name.chars().count() > 22 { format!("{}...", name.chars().take(20).collect::<String>()) } else { name.clone() };
         // Stays open while typing a name; closes on a choice or a click elsewhere.
         let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        egui::containers::menu::MenuButton::new(RichText::new(format!("{short}  v"))).config(stay).ui(ui, |ui| {
+        egui::containers::menu::MenuButton::new("File").config(stay).ui(ui, |ui| {
             ui.set_min_width(250.0);
             ui.label(RichText::new(format!("Project: {name}")).strong());
-            ui.label(RichText::new("Everything you keep and every sound made for it is saved as you go.").weak().small());
+            ui.label(RichText::new("Everything you keep is saved as you go.").weak().small());
             ui.separator();
-            ui.label(RichText::new("Start a new project").weak());
+            ui.label(RichText::new("New project").weak());
             ui.horizontal(|ui| {
                 let field = ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text("its name").desired_width(160.0));
                 let go = ui.button("Create").clicked() || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
@@ -882,55 +1041,81 @@ impl St {
             });
             let others: Vec<_> = sj::session::projects().into_iter().filter(|p| p.dir != self.project).collect();
             if !others.is_empty() {
-                ui.separator();
-                ui.label(RichText::new("Open another").weak());
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for p in others {
-                        let when = p.changed.duration_since(std::time::UNIX_EPOCH).map(|d| widgets::ago(d.as_millis())).unwrap_or_default();
-                        if ui.button(format!("{}   ({when})", p.name)).clicked() {
-                            self.want_project = Some(p.dir);
-                            ui.close();
+                ui.menu_button("Open recent", |ui| {
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for p in others.iter().take(20) {
+                            let when = p.changed.duration_since(std::time::UNIX_EPOCH).map(|d| widgets::ago(d.as_millis())).unwrap_or_default();
+                            if ui.button(format!("{}   ({when})", p.name)).clicked() {
+                                self.want_project = Some(p.dir.clone());
+                                ui.close();
+                            }
                         }
-                    }
+                    });
                 });
             }
+            if ui.button("Start page").clicked() {
+                self.want_home = true;
+                ui.close();
+            }
             ui.separator();
-            if ui.button("Put the panels back").on_hover_text("Moves every panel back to where it started.").clicked() {
-                self.reset_layout = true;
+            let has_song = self.view.as_ref().is_some_and(|v| v.whole);
+            if ui.add_enabled(has_song, egui::Button::new("Export the song")).on_hover_text("Saves the song as a WAV file in the project's exports folder.").clicked() {
+                self.export_song();
                 ui.close();
             }
-            if ui.button("Show the project's folder").on_hover_text(self.project.display().to_string()).clicked() {
-                let _ = std::process::Command::new("open").arg(&self.project).spawn();
+            if ui.button("Show in Finder").on_hover_text(self.project.display().to_string()).clicked() {
+                // The project is a package to Finder: show it in its folder rather than open it.
+                let _ = std::process::Command::new("open").arg("-R").arg(&self.project).spawn();
                 ui.close();
             }
-        })
-        .0
-        .on_hover_text("This project. Click to start a new one or open another.");
+        });
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        ui.add_space(4.0);
+        ui.add_space(3.0);
         ui.horizontal(|ui| {
-            crate::brand::toolbar(ui, 22.0);
-            ui.add_space(6.0);
-            self.project_menu(ui);
-            ui.add_space(6.0);
-            let label = if self.playing { "⏹  Stop" } else { "▶  Play" };
-            let b = egui::Button::new(RichText::new(label).strong().color(Color32::from_gray(20))).fill(BRAND).min_size(vec2(84.0, 26.0));
-            if ui.add(b).on_hover_text("Space").clicked() {
+            let logo = crate::brand::toolbar(ui, 22.0);
+            if ui.interact(logo.rect, egui::Id::new("logo-home"), egui::Sense::click()).on_hover_text("Go to the start page").clicked() {
+                self.want_home = true;
+            }
+            ui.add_space(4.0);
+            self.file_menu(ui);
+            ui.label(RichText::new(sj::session::project_name(&self.project)).weak());
+            ui.separator();
+            // Undo and Redo, as in SuperBrick.
+            let tip = |what: Option<&String>, verb: &str, key: &str| match what {
+                Some(w) => format!("{verb} · {key}\nTakes back: {w}"),
+                None => format!("{verb} · {key}\nNothing to take back yet."),
+            };
+            let undo_tip = tip(self.undo.as_ref().map(|u| &u.0), "Undo", "⌘Z");
+            if widgets::icon_button(ui, widgets::Icon::Undo, &undo_tip, self.undo.is_some()).clicked() {
+                self.undo_now();
+            }
+            let redo_tip = tip(self.redo.as_ref(), "Redo", "⇧⌘Z").replace("Takes back:", "Brings back:").replace("Nothing to take back yet.", "Nothing to bring back.");
+            if widgets::icon_button(ui, widgets::Icon::Redo, &redo_tip, self.redo.is_some()).clicked() {
+                self.redo_now();
+            }
+            ui.separator();
+            // The transport: back to the start of what plays, Play or Pause, and where it is.
+            if widgets::icon_button(ui, widgets::Icon::ToStart, "Back to the start", true).clicked() {
+                let _ = self.remote.send(Msg::Seek(self.view_range.0.map(|r| r.0).unwrap_or(0)));
+            }
+            let (icon, tip) = if self.playing { (widgets::Icon::Pause, "Pause · Space") } else { (widgets::Icon::Play, "Play · Space") };
+            if widgets::icon_button(ui, icon, tip, true).clicked() {
                 self.toggle_play();
             }
-            if ui.button("⏮").on_hover_text("Back to the start").clicked() {
-                let _ = self.remote.send(Msg::Seek(0));
+            if let Some(v) = &self.view {
+                let at = self.playhead() as f64 / v.rate.max(1) as f64;
+                let (bar, _) = self.bar_at(at);
+                let t = at.max(0.0) as u64;
+                ui.label(RichText::new(format!("bar {:<3} {}:{:02}", bar.floor() as i64, t / 60, t % 60)).monospace()).on_hover_text("Where the playhead is.");
             }
             let mut tempo_note: Option<String> = None;
             if let Some(v) = &self.view {
-                ui.add_space(6.0);
-                let bars = (v.beats / 4.0).round() as i32;
-                if v.section.is_none() && !v.whole {
-                    // The practice drummer plays at any tempo the person wants.
+                if !v.whole {
+                    // Before there is a song, the practice drummer plays at any tempo.
                     let mut t = self.tempo_edit.unwrap_or(v.bpm.round());
-                    let r = ui.add(egui::DragValue::new(&mut t).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm")).on_hover_text("The practice drummer's tempo. Drag it, or double-click and type.\nPick the drummer's style with \"Band plays\" in the Jam panel.");
+                    let r = ui.add(egui::DragValue::new(&mut t).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm")).on_hover_text("The practice drummer's tempo. Drag it, or double-click and type.");
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, "Tempo"));
                     let now = v.bpm.round();
                     if r.dragged() || r.has_focus() {
@@ -942,119 +1127,81 @@ impl St {
                             self.call_say("set_loop", json!({ "bpm": t }), format!("The practice drummer now plays at {t:.0} bpm."));
                         }
                     }
-                    ui.label(RichText::new(format!("· {bars} bar{}", if bars == 1 { "" } else { "s" })).weak());
-                } else if let (true, Some(song)) = (v.whole, v.song.as_ref()) {
-                    let t = song.total_s.round() as u32;
-                    ui.label(RichText::new(format!("{} · {}:{:02}", song::parts_text(song), t / 60, t % 60)).weak());
                 } else {
-                    // An idea or a written part has its own tempo; the box stays where it was and says how to change it.
-                    let id = v.section.clone().unwrap_or_default();
-                    let is_idea = v.ideas.iter().any(|i| i.idea.section == id);
-                    let title = Self::section_title(v, &id);
-                    let how = if is_idea {
-                        format!("{title} plays at the tempo you played it, {:.0} bpm. If that was read wrong, use \"Tempo wrong?\" on its card in the Jam tab.", v.bpm)
-                    } else {
-                        format!("{title} is at {:.0} bpm. Ask your agent to change the tempo of a written part.", v.bpm)
+                    let how = match &v.section {
+                        Some(id) if v.ideas.iter().any(|i| &i.idea.section == id) => format!("{} plays at the tempo you played it, {:.0} bpm. If that was read wrong, use \"Tempo wrong?\" on its card.", Self::section_title(v, id), v.bpm),
+                        Some(id) => format!("{} is at {:.0} bpm. Ask your agent to change it.", Self::section_title(v, id), v.bpm),
+                        None => format!("The song starts at {:.0} bpm. Each part has its own tempo.", v.bpm),
                     };
-                    let r = ui.add(egui::Button::new(format!("{:.0} bpm", v.bpm))).on_hover_text(&how);
+                    let r = ui.add(egui::Button::new(format!("{:.0} bpm", v.bpm)).frame(false)).on_hover_text(&how);
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Tempo"));
                     if r.clicked() {
                         tempo_note = Some(how);
                     }
-                    ui.label(RichText::new(format!("· {bars} bar{}", if bars == 1 { "" } else { "s" })).weak());
                 }
             }
             if let Some(n) = tempo_note {
                 self.say(n, false);
             }
-            let has_blocks = self.view.as_ref().map(|v| v.chains.iter().any(|c| !c.blocks.is_empty())).unwrap_or(false);
-            if has_blocks || self.dry {
-                ui.separator();
-                ui.label(RichText::new("Hear").weak());
-                let mut changed = false;
-                changed |= ui.selectable_value(&mut self.dry, false, "With blocks").on_hover_text("Everything with every block working").changed();
-                changed |= ui.selectable_value(&mut self.dry, true, "Without").on_hover_text("The same with every block off, to compare").changed();
-                if changed {
-                    self.push_all();
-                }
-            }
             ui.separator();
+            // Catching ideas: Listen, and Keep.
             let live = self.listening();
-            if ui.add(egui::Button::new("Listen").selected(live)).on_hover_text("Hears your instrument: it plays through the blocks, and everything you play is remembered for three minutes so a good phrase can be kept (K).\nmacOS asks for microphone permission the first time. Use headphones.").clicked() {
+            if ui.add(egui::Button::new("Listen").selected(live)).on_hover_text("Hears your instrument through the blocks. Everything you play is remembered for three minutes, so a good phrase can be kept with K.\nmacOS asks for microphone permission the first time. Use headphones.").clicked() {
                 self.set_live(!live);
             }
             if live {
-                ui.label(RichText::new("Input").weak().small());
-                widgets::meter(ui, [self.jam_level(), self.jam_level()], 60.0).on_hover_text("Input level");
+                widgets::meter(ui, [self.jam_level(), self.jam_level()], 46.0).on_hover_text("Input level");
+            }
+            let keep_tip = if live { "Keeps the phrase you just played (K). Shift+K keeps it the other way: as a new idea, or on the idea that loops." } else { "Switch on Listen and play: then K keeps the phrase you just played." };
+            if ui.add_enabled(live && !self.jam.keeping, egui::Button::new("Keep  K")).on_hover_text(keep_tip).clicked() {
+                self.keep_as(false);
             }
             self.sound_menu(ui);
-            let mut picked: Option<Option<String>> = None;
-            if let Some(v) = &self.view {
+            ui.separator();
+            ui.menu_button("Panels", |ui| {
+                for (tab, label) in [(Tab::Song, "Song"), (Tab::Jam, "Jam"), (Tab::Drums, "Drums"), (Tab::Blocks, "Blocks"), (Tab::Mixer, "Mixer"), (Tab::Agents, "Agents")] {
+                    if ui.button(label).clicked() {
+                        self.want_panel = Some(tab);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Layout", |ui| {
+                let now = self.settings.layout.clone().unwrap_or_else(|| "default".into());
+                for (id, label, hint) in LAYOUTS {
+                    if ui.selectable_label(now == id, label).on_hover_text(hint).clicked() {
+                        self.want_layout = Some(id.to_string());
+                        ui.close();
+                    }
+                }
                 ui.separator();
-                let practice = v.section.is_none() && !v.whole;
-                let what = if v.whole {
-                    "the whole song".to_string()
-                } else if practice && live {
-                    "the practice drummer".to_string()
-                } else {
-                    v.section.as_ref().map(|s| Self::section_title(v, s)).unwrap_or_else(|| "the practice loop".to_string())
-                };
-                let state = if self.playing { "Playing" } else { "Stopped" };
-                let hint = if practice && live {
-                    "While Listen is on, only the practice drummer plays along with you: the stand-in guitar and keys are off. Set the tempo next to Play and the style with \"Band plays\" in the Jam panel."
-                } else if practice {
-                    "The practice loop is a drummer with a stand-in guitar and keys, there so sounds can be tried before you have played anything. Switch on Listen and only the drummer stays, to play along with. Keep an idea in the Jam panel and it plays in its place."
-                } else {
-                    "What Play plays. Pick something else in the Jam or Song panel."
-                };
-                // What Play plays, as a picker.
-                let mut items: Vec<(String, Option<String>)> = vec![("The practice loop".to_string(), Some(String::new()))];
-                if let Some(song) = &v.song {
-                    for id in &song.all {
-                        let mut t = Self::section_title(v, id);
-                        if let Some(f) = t.get_mut(0..1) {
-                            f.make_ascii_uppercase();
-                        }
-                        items.push((t, Some(id.clone())));
-                    }
-                    if !song.all.is_empty() {
-                        items.push(("The whole song".to_string(), None));
-                    }
+                if ui.button("Put the panels back").on_hover_text("Moves every panel back to where this layout has it.").clicked() {
+                    self.reset_layout = true;
+                    ui.close();
                 }
-                let current: Option<String> = if v.whole { None } else { Some(v.section.clone().unwrap_or_default()) };
-                let mut pick: Option<Option<String>> = None;
-                ui.menu_button(RichText::new(format!("{state}: {what}  v")), |ui| {
-                    ui.label(RichText::new("What Play plays").weak().small());
-                    for (label, id) in &items {
-                        if ui.selectable_label(&current == id, label).clicked() {
-                            pick = Some(id.clone());
-                            ui.close();
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(hint);
-                picked = pick;
-            }
-            if self.want_whole.is_none() {
-                match picked {
-                    Some(Some(id)) => self.loop_section(&id),
-                    Some(None) => self.play_whole(true),
-                    None => {}
-                }
-            }
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.load > 0.7 && self.output.is_some() {
-                    ui.label(RichText::new("The computer is struggling to keep up").color(BAD).small()).on_hover_text(format!("The sound engine is using {:.0}% of the time it has. Remove a block or close other heavy programs.", (self.load * 100.0).min(999.0)));
-                }
+                ui.menu_button("Theme", |ui| {
+                    let mut pref = ui.ctx().options(|o| o.theme_preference);
+                    let before = pref;
+                    ui.selectable_value(&mut pref, egui::ThemePreference::Dark, "Dark");
+                    ui.selectable_value(&mut pref, egui::ThemePreference::Light, "Light");
+                    ui.selectable_value(&mut pref, egui::ThemePreference::System, "Same as the Mac");
+                    if pref != before {
+                        ui.ctx().set_theme(pref);
+                    }
+                });
+                widgets::meter(ui, self.meter, 110.0).on_hover_text("Output level");
                 let dropouts = self.remote.shared.xruns.load(std::sync::atomic::Ordering::Relaxed);
                 if dropouts > 0 {
                     ui.label(RichText::new(format!("{dropouts} dropout{}", if dropouts == 1 { "" } else { "s" })).color(BAD).small()).on_hover_text("Times the sound card ran dry: a click or a gap was heard. If this keeps counting, close other heavy programs or remove a block.");
                 }
-                widgets::meter(ui, self.meter, 120.0).on_hover_text("Output level");
+                if self.load > 0.7 && self.output.is_some() {
+                    ui.label(RichText::new("The computer is struggling").color(BAD).small()).on_hover_text(format!("The sound engine is using {:.0}% of the time it has. Remove a block or close other heavy programs.", (self.load * 100.0).min(999.0)));
+                }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(3.0);
     }
 
     /// The input level for the meter.
@@ -1148,15 +1295,6 @@ impl St {
                 if let Some(what) = self.working() {
                     ui.spinner();
                     ui.label(RichText::new(what).weak().small());
-                } else {
-                    let what = self.undo.as_ref().map(|u| u.0.clone());
-                    let hint = match &what {
-                        Some(w) => format!("Takes back: {w}\nAlso Cmd+Z."),
-                        None => "Nothing to take back yet. Removing or discarding a block, and changes to an idea's band, chords and takes can be undone.".to_string(),
-                    };
-                    if ui.add_enabled(what.is_some(), egui::Button::new("Undo").small()).on_hover_text(hint.clone()).on_disabled_hover_text(hint).clicked() {
-                        self.undo_now();
-                    }
                 }
                 // What just happened takes the room that is left; the whole text shows on hover.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1243,6 +1381,15 @@ impl St {
         };
         ui.horizontal(|ui| {
             self.add_menu(ui, &view);
+            if view.chains.iter().any(|c| !c.blocks.is_empty()) || self.dry {
+                ui.separator();
+                let mut changed = false;
+                changed |= ui.selectable_value(&mut self.dry, false, "With blocks").on_hover_text("Everything with every block working").changed();
+                changed |= ui.selectable_value(&mut self.dry, true, "Without").on_hover_text("The same with every block off, to compare").changed();
+                if changed {
+                    self.push_all();
+                }
+            }
             let drafts = view.blocks().filter(|(_, _, b)| b.draft).count();
             if drafts > 0 {
                 ui.add_space(8.0);
@@ -1598,10 +1745,10 @@ impl St {
             ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(target_title(s)).color(if quiet { ui.visuals().weak_text_color() } else { target_colour(s) })).truncate()).on_hover_text(row_hint(s, view.silent[i]));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.selectable_label(solo, "S").on_hover_text("Solo: hear only this. Click again to hear everything.").clicked() {
-                    self.call("set_mix", json!({ "solo": if solo { "" } else { s } }));
+                    self.set_solo(if solo { "" } else { s });
                 }
                 if ui.selectable_label(muted, "M").on_hover_text("Mute: silence this. Click again to bring it back.").clicked() {
-                    self.call("set_mix", json!({ "target": s, "mute": !muted }));
+                    self.set_mute(&[s], !muted);
                 }
                 ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(40.0);
                 let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1}")).max_decimals(1)).on_hover_text("How loud this is. Higher is louder; 6 more is about twice as loud.");

@@ -1,7 +1,9 @@
-//! The Song panel: every section in play order, and what each player does in it.
+//! The Song panel: the whole song on one timeline. Play plays on from the playhead; click a part's
+//! name to loop it (click again to play on through). Swipe to scroll, pinch or Cmd+scroll to zoom.
+//! Each row has its own mute and solo. A part opens in its own tab for finer work (like a subbuild).
 
-use super::St;
-use crate::builder::{Job, SongView, View};
+use super::{St, Tab};
+use crate::builder::{SongView, View};
 use crate::engine::Msg;
 use crate::widgets::{BRAND, DRAFT, dim, target_colour};
 use egui::{Color32, RichText, Stroke, Ui, vec2};
@@ -10,32 +12,100 @@ use serde_json::json;
 /// The rows of the picture: (label, lanes drawn in it).
 const ROWS: [(&str, &[&str]); 6] = [("drums", &["cymbals", "hats", "toms", "snare", "kick"]), ("bass", &["bass"]), ("guitar", &["guitar"]), ("keys", &["keys"]), ("lead", &["lead"]), ("voice", &["voice"])];
 
+/// The mixer's sources behind a row, for its mute.
+fn row_sources(label: &str) -> Vec<&'static str> {
+    match label {
+        "drums" => render::sources::DRUM_BUSES.to_vec(),
+        other => render::sources::SOURCES.iter().copied().filter(|s| *s == other).collect(),
+    }
+}
+
+/// How the timeline is zoomed and scrolled.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Timeline {
+    /// Points per second; 0 fits the whole song.
+    pub px_per_s: f32,
+    /// The time at the left edge, in seconds.
+    pub left_s: f64,
+}
+
 impl St {
-    /// Plays the whole song (true) or goes back to the loop.
-    pub fn play_whole(&mut self, on: bool) {
-        if self.builder.jobs.send(Job::WholeSong(on)).is_ok() {
-            self.rewind = true;
-            // Said when it is true: the song takes a few seconds to get ready.
-            self.want_whole = Some(on);
-            if on && !self.playing {
-                self.toggle_play();
+    /// Loops this part (a loop range in the song), or plays the song on through with `None`.
+    /// Instant: the song is already rendered; the choice is only remembered for later.
+    pub(crate) fn select(&mut self, id: Option<String>) {
+        let Some(v) = self.view.as_mut() else { return };
+        let rate = v.rate.max(1) as f64;
+        let found = match (&id, &v.song) {
+            (Some(id), Some(song)) => song.sections.iter().find(|s| &s.id == id).cloned(),
+            _ => None,
+        };
+        if id.is_some() && found.is_none() {
+            return;
+        }
+        let range = found.as_ref().map(|s| ((s.start_s * rate) as usize, (((s.start_s + s.dur_s) * rate) as usize).min(v.frames)));
+        v.section = id.clone();
+        v.range = range;
+        if let Some(s) = &found {
+            v.bpm = s.tempo;
+        }
+        let whole = v.whole;
+        self.view_range = (range, whole);
+        let _ = self.remote.send(Msg::Range { range, stop_at_end: whole });
+        if let Some((a, b)) = range {
+            let at = self.playhead();
+            if at < a || at >= b {
+                let _ = self.remote.send(Msg::Seek(a));
             }
+        }
+        let _ = self.builder.jobs.send(crate::builder::Job::Select(id));
+    }
+
+    /// Loops one part of the song.
+    pub(crate) fn loop_section(&mut self, id: &str) {
+        self.select(Some(id.to_string()));
+    }
+
+    /// Click on a part's name: loop it, or stop looping it.
+    pub(crate) fn toggle_loop(&mut self, id: &str) {
+        let on = self.view.as_ref().is_some_and(|v| v.section.as_deref() == Some(id));
+        if on {
+            self.select(None);
+            self.say("Playing the song on through.", false);
+        } else {
+            let title = self.view.as_ref().map(|v| Self::section_title(v, id)).unwrap_or_else(|| id.to_string());
+            self.select(Some(id.to_string()));
+            self.say(format!("Looping {title}. Click its name again to play on through."), false);
         }
     }
 
-    /// Loops one section of the song; "" is the practice loop.
-    pub(crate) fn loop_section(&mut self, id: &str) {
-        let whole = self.want_whole.unwrap_or_else(|| self.view.as_ref().is_some_and(|v| v.whole));
-        if whole && self.builder.jobs.send(Job::WholeSong(false)).is_ok() {
-            self.want_whole = Some(false);
+    /// Opens a part in its own tab, looping it.
+    pub(crate) fn open_section(&mut self, id: &str) {
+        self.select(Some(id.to_string()));
+        self.want_panel = Some(Tab::Section(id.to_string()));
+    }
+
+    /// Mutes or brings back sources (instant; remembered in the project).
+    pub(crate) fn set_mute(&mut self, sources: &[&'static str], on: bool) {
+        if let Some(v) = self.view.as_mut() {
+            for s in sources {
+                if let Some(i) = render::sources::SOURCES.iter().position(|x| x == s) {
+                    v.mute[i] = on;
+                }
+            }
         }
-        let say = match (id, self.view.as_ref()) {
-            ("", _) => "Back to the practice loop.".to_string(),
-            (id, Some(v)) => format!("Looping {}.", Self::section_title(v, id)),
-            (id, None) => format!("Looping {id}."),
-        };
-        self.call_say("set_song_loop", json!({"section": id}), say);
-        self.rewind = true;
+        self.push_levels();
+        for s in sources {
+            self.call_quiet("set_mix", json!({ "target": s, "mute": on }));
+        }
+    }
+
+    /// Hears only this, or everything again with "" (instant; remembered in the project).
+    pub(crate) fn set_solo(&mut self, target: &str) {
+        if let Some(v) = self.view.as_mut() {
+            v.solo = if target.is_empty() { None } else { Some(target.to_string()) };
+        }
+        self.push_levels();
+        self.call_quiet("set_mix", json!({ "solo": target }));
     }
 
     pub(super) fn song_panel(&mut self, ui: &mut Ui) {
@@ -45,10 +115,12 @@ impl St {
             });
             return;
         };
-        let Some(song) = view.song.clone() else {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("No song yet. Keep an idea in Jam, or ask your agent to write one.").weak());
+        let Some(song) = view.song.clone().filter(|s| !s.sections.is_empty()) else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("No song yet.").strong());
+                ui.label(RichText::new("Switch on Listen and play; press K to keep an idea and it appears here. Or ask your agent to write a song. Until then the practice drummer plays.").weak());
             });
+            self.loop_panel(ui);
             return;
         };
         if let Some(note) = &song.note {
@@ -58,149 +130,159 @@ impl St {
             let total = song.total_s.round() as u32;
             let title = if song.title == "Jam" || song.title.trim().is_empty() { sj::session::project_name(&self.project) } else { song.title.clone() };
             ui.label(RichText::new(&title).strong());
-            ui.label(RichText::new(format!("{}{}:{:02} · {}", if view.ideas.iter().map(|i| i.idea.take.key_chord()).collect::<std::collections::BTreeSet<_>>().len() > 1 { String::new() } else { format!("in {} · ", song.key) }, total / 60, total % 60, parts_text(&song))).weak());
-            if song.ending == "fade" {
-                ui.label(RichText::new("· fades out").weak()).on_hover_text("The last part fades out at the end. Ask your agent to change the ending, e.g. \"let the last chord ring\".");
-            }
-            ui.separator();
-            // Shows what was asked for at once; the song itself follows in a few seconds.
-            let whole = self.want_whole.unwrap_or(view.whole);
-            if ui.add(egui::Button::new("Play the whole song").selected(whole)).on_hover_text("Plays the song from start to end through the blocks, instead of a loop. Click again to go back to the loop.").clicked() {
-                self.play_whole(!whole);
-            }
-            if view.section.is_some() && ui.button("Practice loop").on_hover_text("Goes back to the standard loop for building sounds.").clicked() {
-                self.loop_section("");
-            }
-            self.playit_button(ui, &view);
-            let busy = self.busy();
-            if ui.add_enabled(!busy, egui::Button::new("Export")).on_hover_text("Saves the whole song, with every block, as a sound file in the project's folder.").clicked() {
-                let name: String = title.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '-' }).collect();
-                let path = self.project.join("exports").join(format!("{}.wav", name.trim()));
-                let path = std::path::absolute(&path).unwrap_or(path);
-                let _ = std::fs::create_dir_all(self.project.join("exports"));
-                ui.data_mut(|d| d.insert_temp(egui::Id::new("song-export"), path.clone()));
-                self.call_say("export_song_wav", json!({ "path": path.display().to_string() }), format!("The song is saved as \"{}\". \"Show the file\" opens its folder.", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
-            }
-            if let Some(path) = ui.data(|d| d.get_temp::<std::path::PathBuf>(egui::Id::new("song-export"))) {
-                if !busy && path.exists() && ui.small_button("Show the file").on_hover_text(path.display().to_string()).clicked() {
-                    let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+            let keys = view.ideas.iter().map(|i| i.idea.take.key_chord()).collect::<std::collections::BTreeSet<_>>().len();
+            ui.label(RichText::new(format!("{}{}:{:02} · {}{}", if keys > 1 { String::new() } else { format!("in {} · ", song.key) }, total / 60, total % 60, parts_text(&song), if song.ending == "fade" { " · fades out" } else { "" })).weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let busy = self.busy();
+                if ui.add_enabled(!busy, egui::Button::new("Export")).on_hover_text("Saves the whole song, with every block, as a sound file in the project's folder.").clicked() {
+                    self.export_song();
                 }
-            }
-            let hint = match self.want_whole {
-                Some(true) => "Getting the song ready…",
-                Some(false) => "Going back to the loop…",
-                None if view.whole => "On the timeline: click a part's name to loop it, or below the name to jump there.",
-                None => "Click a part on the timeline to loop it.",
-            };
-            ui.label(RichText::new(hint).weak().small());
+                if let Some(path) = self.last_export.clone() {
+                    if !busy && path.exists() && ui.small_button("Show the file").on_hover_text(path.display().to_string()).clicked() {
+                        let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+                    }
+                }
+                ui.separator();
+                if self.tl.px_per_s > 0.0 && ui.small_button("Fit").on_hover_text("Shows the whole song.").clicked() {
+                    self.tl = Timeline::default();
+                }
+                ui.label(RichText::new("Pinch to zoom, swipe to scroll").weak().small());
+            });
         });
-        self.order_row(ui, &view, &song);
         ui.add_space(2.0);
-        self.timeline(ui, &view, &song);
+        self.timeline(ui, &view, &song, None);
     }
 
-    /// The play order as a row of names; each can be moved, repeated or taken out.
-    fn order_row(&mut self, ui: &mut Ui, view: &View, song: &SongView) {
-        if song.all.len() < 2 && song.order.len() < 2 {
+    /// One part on its own, for finer work: its own timeline, its chords, band and takes.
+    pub(super) fn section_panel(&mut self, ui: &mut Ui, id: &str) {
+        let Some(view) = self.view.clone() else {
+            ui.label(RichText::new(self.opening()).weak());
             return;
-        }
-        let title = |id: &str| if view.ideas.iter().any(|i| i.idea.section == id) { format!("Idea {}", id.to_uppercase()) } else { id.to_string() };
-        let mut new: Option<(Vec<String>, String)> = None;
-        let mut loop_it: Option<String> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Order").weak()).on_hover_text("The parts of the song in the order they play. Click one to move it, play it again or take it out.");
-            let n = song.order.len();
-            for (i, id) in song.order.iter().enumerate() {
-                let name = title(id);
-                ui.menu_button(format!("{}. {name}", i + 1), |ui| {
-                    if ui.button("Loop this part").clicked() {
-                        loop_it = Some(id.clone());
-                        ui.close();
-                    }
-                    let mut o = song.order.clone();
-                    if i > 0 && ui.button("Move earlier").clicked() {
-                        o.swap(i, i - 1);
-                        new = Some((o.clone(), format!("{name} now comes earlier.")));
-                        ui.close();
-                    }
-                    if i + 1 < n && ui.button("Move later").clicked() {
-                        o.swap(i, i + 1);
-                        new = Some((o.clone(), format!("{name} now comes later.")));
-                        ui.close();
-                    }
-                    if ui.button("Play it twice here").clicked() {
-                        o.insert(i, id.clone());
-                        new = Some((o.clone(), format!("{name} now plays twice in a row here.")));
-                        ui.close();
-                    }
-                    if n > 1 && ui.button("Take out of the order").on_hover_text("The part itself stays; it just is not played here.").clicked() {
-                        o.remove(i);
-                        new = Some((o.clone(), format!("{name} is taken out of the order here. The part itself is still there.")));
-                        ui.close();
-                    }
-                });
+        };
+        let Some(song) = view.song.clone() else { return };
+        let Some(sec) = song.sections.iter().find(|s| s.id == id).cloned() else {
+            ui.label(RichText::new(format!("There is no part \"{id}\" any more. Close this tab.")).weak());
+            return;
+        };
+        let looped = view.section.as_deref() == Some(id);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(section_label(&view, id)).strong());
+            ui.label(RichText::new(format!("{} bars · {:.0} bpm", sec.bars, sec.tempo)).weak());
+            if ui.add(egui::Button::new("Loop").selected(looped)).on_hover_text("Play goes round this part. Click again to play the song on through.").clicked() {
+                self.toggle_loop(id);
             }
-            ui.menu_button("+", |ui| {
-                ui.label(RichText::new("Add to the end:").weak().small());
-                for id in &song.all {
-                    let name = title(id);
-                    if ui.button(&name).clicked() {
-                        let mut o = song.order.clone();
-                        o.push(id.clone());
-                        new = Some((o, format!("{name} is added at the end of the song.")));
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Adds a part to the end of the song.");
+            if ui.button("Drums").on_hover_text("This part's drums: the grid, real grooves, fills and feel.").clicked() {
+                self.select(Some(id.to_string()));
+                self.want_panel = Some(Tab::Drums);
+            }
+            if looped {
+                self.playit_button(ui, &view);
+            }
         });
-        if let Some((order, say)) = new {
-            self.call_undo("set_song", json!({ "order": order }), say, None);
-        }
-        if let Some(id) = loop_it {
-            self.loop_section(&id);
-        }
+        let h = (ui.available_height() * 0.45).clamp(140.0, 360.0);
+        ui.allocate_ui(vec2(ui.available_width(), h), |ui| self.timeline(ui, &view, &song, Some(id)));
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if let Some(iv) = view.ideas.iter().find(|i| i.idea.section == id).cloned() {
+                self.idea_details(ui, &view, &iv);
+            } else {
+                ui.label(RichText::new("Chords").weak());
+                ui.label(if sec.chords.trim().is_empty() { "none" } else { sec.chords.as_str() });
+                ui.add_space(4.0);
+                ui.label(RichText::new("Your agent wrote this part. Ask it for changes in plain words, e.g. \"make the chorus drums busier\", or play over it and keep a take (K).").weak().small());
+            }
+        });
     }
 
-    fn timeline(&mut self, ui: &mut Ui, view: &View, song: &SongView) {
-        let (rect, resp) = ui.allocate_exact_size(ui.available_size().max(vec2(100.0, 60.0)), egui::Sense::click());
+    /// Saves the song as a sound file in the project's folder.
+    pub(crate) fn export_song(&mut self) {
+        let title = self.view.as_ref().and_then(|v| v.song.as_ref()).map(|s| s.title.clone()).filter(|t| t != "Jam" && !t.trim().is_empty()).unwrap_or_else(|| sj::session::project_name(&self.project));
+        let name: String = title.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '-' }).collect();
+        let path = self.project.join("exports").join(format!("{}.wav", name.trim()));
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let _ = std::fs::create_dir_all(self.project.join("exports"));
+        self.last_export = Some(path.clone());
+        self.call_say("export_song_wav", json!({ "path": path.display().to_string() }), format!("The song is saved as \"{}\". \"Show the file\" opens its folder.", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    }
+
+    /// The song (or one part of it, `only`) drawn in time, with a row per player.
+    fn timeline(&mut self, ui: &mut Ui, view: &View, song: &SongView, only: Option<&str>) {
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size().max(vec2(100.0, 60.0)), egui::Sense::click_and_drag());
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let p = ui.painter_at(rect);
         let v = ui.visuals().clone();
-        p.rect_filled(rect, 4.0, v.extreme_bg_color);
-        let label_w = 46.0;
-        // The name strip, and under it a strip with each bar's chord when any part has chords.
+        let label_w = 92.0;
         let name_h = 20.0;
-        let head = if song.sections.iter().any(|s| !s.chords.trim().is_empty()) { name_h + 15.0 } else { name_h };
-        let total = song.total_s.max(0.1);
-        let w = (rect.width() - label_w).max(1.0);
-        let x_of = |t: f64| rect.left() + label_w + w * (t / total) as f32;
+        let has_chords = song.sections.iter().any(|s| !s.chords.trim().is_empty());
+        let head = if has_chords { name_h + 15.0 } else { name_h };
+        let lanes = egui::Rect::from_min_max(egui::pos2(rect.left() + label_w, rect.top()), rect.max);
+        let w = lanes.width().max(1.0);
+        let (span0, span1) = match only.and_then(|id| song.sections.iter().find(|s| s.id == id)) {
+            Some(s) => (s.start_s, s.start_s + s.dur_s),
+            None => (0.0, song.total_s.max(0.1)),
+        };
+        let mut tl = if only.is_some() { Timeline { px_per_s: 0.0, left_s: span0 } } else { self.tl };
+        let fit = w / (span1 - span0).max(0.1) as f32;
+        let mut pps = if tl.px_per_s <= 0.0 { fit } else { tl.px_per_s.max(fit) };
+        if only.is_none() && resp.hovered() {
+            let (zoom, scroll, cmd, at) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.command, i.pointer.hover_pos()));
+            let mut factor = zoom;
+            if cmd && scroll.y != 0.0 {
+                factor *= (scroll.y * 0.01).exp();
+            }
+            let anchor = at.map(|p| p.x).unwrap_or(lanes.center().x).max(lanes.left());
+            if (factor - 1.0).abs() > 1e-4 {
+                let t_at = tl.left_s + ((anchor - lanes.left()) / pps) as f64;
+                pps = (pps * factor).clamp(fit, 600.0);
+                tl.left_s = t_at - ((anchor - lanes.left()) / pps) as f64;
+                tl.px_per_s = if (pps - fit).abs() < 0.5 { 0.0 } else { pps };
+            } else if !cmd && (scroll.x != 0.0 || scroll.y != 0.0) {
+                tl.left_s -= ((scroll.x + scroll.y) / pps) as f64;
+            }
+        }
+        let visible_s = (w / pps) as f64;
+        tl.left_s = tl.left_s.clamp(span0, (span1 - visible_s).max(span0));
+        let rate = view.rate.max(1) as f64;
+        let pos = self.remote.shared.pos.load(std::sync::atomic::Ordering::Relaxed) as f64 / rate;
+        // Keep the playhead in view while playing.
+        if only.is_none() && self.playing && tl.px_per_s > 0.0 && !resp.hovered() && (pos > tl.left_s + visible_s * 0.95 || pos < tl.left_s) {
+            tl.left_s = (pos - visible_s * 0.1).clamp(span0, (span1 - visible_s).max(span0));
+        }
+        if only.is_none() {
+            self.tl = tl;
+        }
+        let x_of = |t: f64| lanes.left() + ((t - tl.left_s) as f32) * pps;
+        let t_of = |x: f32| tl.left_s + ((x - lanes.left()) / pps) as f64;
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 4.0, v.extreme_bg_color);
+        let lp = ui.painter_at(lanes);
         let row_h = ((rect.height() - head) / ROWS.len() as f32).max(8.0);
-        // Sections.
         for (n, s) in song.sections.iter().enumerate() {
             let (x0, x1) = (x_of(s.start_s), x_of(s.start_s + s.dur_s));
+            if x1 < lanes.left() || x0 > lanes.right() {
+                continue;
+            }
             let looped = view.section.as_deref() == Some(s.id.as_str());
             let r = egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom()));
             if n % 2 == 1 {
-                p.rect_filled(r, 0.0, Color32::from_white_alpha(5));
+                lp.rect_filled(r, 0.0, Color32::from_white_alpha(5));
+            }
+            if looped {
+                lp.rect_filled(r, 0.0, dim(BRAND, 0.10));
             }
             let h = egui::Rect::from_min_max(egui::pos2(x0 + 1.0, rect.top() + 1.0), egui::pos2(x1 - 1.0, rect.top() + name_h - 2.0));
-            p.rect_filled(h, 3.0, if looped { dim(BRAND, 0.75) } else { v.faint_bg_color });
-            let title = if view.ideas.iter().any(|i| i.idea.section == s.id) { format!("Idea {}", s.id.to_uppercase()) } else { s.id.clone() };
-            let name = if x1 - x0 > 90.0 { format!("{title}  {} bars", s.bars) } else { title };
-            p.with_clip_rect(h).text(h.left_center() + vec2(5.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(11.0), if looped { Color32::from_gray(20) } else { v.text_color() });
-            p.line_segment([egui::pos2(x0, rect.top()), egui::pos2(x0, rect.bottom())], Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color));
-            // A section the agent changed and the person has not decided on.
+            lp.rect_filled(h, 3.0, if looped { dim(BRAND, 0.8) } else { v.faint_bg_color });
+            let title = section_label(view, &s.id);
+            let name = if x1 - x0 > 110.0 { format!("{title}  {} bars", s.bars) } else { title };
+            lp.with_clip_rect(h).text(h.left_center() + vec2(5.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(11.0), if looped { Color32::from_gray(20) } else { v.text_color() });
+            lp.line_segment([egui::pos2(x0, rect.top()), egui::pos2(x0, rect.bottom())], Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color));
             if view.song_draft.as_ref().is_some_and(|d| d.sections.contains(&s.id)) {
-                p.rect_filled(egui::Rect::from_min_max(egui::pos2(x0 + 1.0, rect.top() + name_h - 3.0), egui::pos2(x1 - 1.0, rect.top() + name_h - 1.0)), 0.0, DRAFT);
+                lp.rect_filled(egui::Rect::from_min_max(egui::pos2(x0 + 1.0, rect.top() + name_h - 3.0), egui::pos2(x1 - 1.0, rect.top() + name_h - 1.0)), 0.0, DRAFT);
             }
-            // The chord of each bar, where there is room to read it (the written bars repeat, as they do when played).
+            let bar_w = if s.bars > 0 { (x1 - x0) / s.bars as f32 } else { 0.0 };
             let written = chord_bars(&s.chords);
             if s.bars > 0 && !written.is_empty() {
-                let bar_w = (x1 - x0) / s.bars as f32;
                 let strip = egui::Rect::from_min_max(egui::pos2(x0 + 1.0, rect.top() + name_h), egui::pos2(x1 - 1.0, rect.top() + head));
                 let font = egui::FontId::proportional(10.0);
                 let mut free_from = x0;
@@ -208,7 +290,6 @@ impl St {
                 for b in 0..s.bars as usize {
                     let text = written[b % written.len()].as_str();
                     let x = x0 + bar_w * b as f32 + 4.0;
-                    // A chord that only repeats the bar before is not written again, and nothing is drawn over its neighbour.
                     if text == last || x < free_from {
                         continue;
                     }
@@ -216,116 +297,215 @@ impl St {
                     if x + wide > x1 {
                         break;
                     }
-                    p.with_clip_rect(strip).text(egui::pos2(x, strip.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), v.weak_text_color());
+                    lp.with_clip_rect(strip).text(egui::pos2(x, strip.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), v.weak_text_color());
                     free_from = x + wide;
                     last = text;
                 }
             }
-            // Bar lines inside the section.
-            if s.bars > 0 && (x1 - x0) / s.bars as f32 > 6.0 {
+            if bar_w > 6.0 {
                 for b in 1..s.bars {
-                    let x = x0 + (x1 - x0) * b as f32 / s.bars as f32;
-                    p.line_segment([egui::pos2(x, rect.top() + head), egui::pos2(x, rect.bottom())], Stroke::new(1.0, Color32::from_white_alpha(8)));
+                    let x = x0 + bar_w * b as f32;
+                    lp.line_segment([egui::pos2(x, rect.top() + head), egui::pos2(x, rect.bottom())], Stroke::new(1.0, Color32::from_white_alpha(8)));
                 }
             }
         }
-        // Where the person's takes are drawn, to tell a click on one from a click on the part.
         let mut take_rects: Vec<(egui::Rect, usize)> = Vec::new();
-        // What each player does.
-        for (i, (label, lanes)) in ROWS.iter().enumerate() {
+        let mut row_hit: Option<(&str, bool)> = None;
+        for (i, (label, sub_lanes)) in ROWS.iter().enumerate() {
             let top = rect.top() + head + row_h * i as f32;
-            let colour = target_colour(if *label == "drums" { "drums" } else { label });
-            p.text(egui::pos2(rect.left() + 5.0, top + row_h * 0.5), egui::Align2::LEFT_CENTER, *label, egui::FontId::proportional(10.0), v.weak_text_color());
+            let colour = target_colour(label);
             p.line_segment([egui::pos2(rect.left(), top), egui::pos2(rect.right(), top)], Stroke::new(1.0, v.faint_bg_color));
+            let idx: Vec<usize> = row_sources(label).iter().filter_map(|s| render::sources::SOURCES.iter().position(|x| x == s)).collect();
+            let muted = !idx.is_empty() && idx.iter().all(|&k| view.mute.get(k).copied().unwrap_or(false));
+            let solo_target = *label;
+            let soloed = view.solo.as_deref() == Some(solo_target);
+            let quiet = muted || view.solo.as_deref().is_some_and(|s| !s.is_empty() && s != solo_target);
+            p.text(egui::pos2(rect.left() + 6.0, top + row_h * 0.5), egui::Align2::LEFT_CENTER, *label, egui::FontId::proportional(11.0), if quiet { v.weak_text_color() } else { colour });
+            if row_h >= 16.0 {
+                let sr = egui::Rect::from_center_size(egui::pos2(rect.left() + label_w - 14.0, top + row_h * 0.5), vec2(18.0, 16.0));
+                let mr = sr.translate(vec2(-21.0, 0.0));
+                let m = ui.put(mr, egui::Button::selectable(muted, RichText::new("M").small())).on_hover_text(format!("Mute: silence the {label}. Click again to bring it back."));
+                let s = ui.put(sr, egui::Button::selectable(soloed, RichText::new("S").small())).on_hover_text(format!("Solo: hear only the {label}. Click again to hear everything."));
+                if m.clicked() {
+                    row_hit = Some((label, true));
+                }
+                if s.clicked() {
+                    row_hit = Some((label, false));
+                }
+            }
             for (n, (lane, start, len, _)) in song.takes.iter().enumerate() {
                 if lane == label {
                     let r = egui::Rect::from_min_max(egui::pos2(x_of(*start as f64), top + 2.0), egui::pos2(x_of((*start + *len) as f64), top + row_h - 2.0));
+                    if r.right() < lanes.left() || r.left() > lanes.right() {
+                        continue;
+                    }
                     take_rects.push((r, n));
-                    p.rect_filled(r, 2.0, dim(colour, 0.28));
-                    p.with_clip_rect(r).text(r.left_top() + vec2(3.0, 0.0), egui::Align2::LEFT_TOP, match (lane == "voice", song.take_loops.get(n).copied().unwrap_or(false)) {
-                        (true, false) => "your singing",
-                        (true, true) => "your singing, repeating",
-                        (false, false) => "your playing",
-                        (false, true) => "your playing, repeating",
-                    }, egui::FontId::proportional(9.0), colour);
+                    lp.rect_filled(r, 2.0, dim(colour, if quiet { 0.12 } else { 0.28 }));
+                    lp.rect_stroke(r, 2.0, Stroke::new(1.0, dim(colour, 0.5)), egui::StrokeKind::Inside);
+                    lp.with_clip_rect(r).text(r.left_top() + vec2(3.0, 0.0), egui::Align2::LEFT_TOP, if lane == "voice" { "your singing" } else { "your playing" }, egui::FontId::proportional(9.0), colour);
                 }
             }
-            let sub = row_h / lanes.len() as f32;
-            for (k, lane) in lanes.iter().enumerate() {
+            let sub = row_h / sub_lanes.len() as f32;
+            let alpha = if quiet { 0.35 } else { 1.0 };
+            for (k, lane) in sub_lanes.iter().enumerate() {
                 let Some((_, events)) = song.lanes.iter().find(|l| l.0 == *lane) else { continue };
-                if events.is_empty() {
-                    continue;
-                }
                 let y0 = top + sub * k as f32;
-                if lanes.len() > 1 {
-                    // Drum hits: a tick, taller and brighter when hit harder.
+                if sub_lanes.len() > 1 {
                     for e in events {
                         let x = x_of(e[0] as f64);
+                        if x < lanes.left() || x > lanes.right() {
+                            continue;
+                        }
                         let vel = (e[3] / 127.0).clamp(0.15, 1.0);
-                        p.line_segment([egui::pos2(x, y0 + sub * (1.0 - vel)), egui::pos2(x, y0 + sub - 0.5)], Stroke::new(1.0, dim(colour, 0.35 + 0.65 * vel)));
+                        lp.line_segment([egui::pos2(x, y0 + sub * (1.0 - vel)), egui::pos2(x, y0 + sub - 0.5)], Stroke::new(1.0, dim(colour, (0.35 + 0.65 * vel) * alpha)));
                     }
-                } else {
+                } else if !events.is_empty() {
                     let (lo, hi) = events.iter().fold((127.0f32, 0.0f32), |m, e| (m.0.min(e[2]), m.1.max(e[2])));
                     let range = (hi - lo).max(5.0);
                     for e in events {
-                        let y = top + 2.0 + (row_h - 5.0) * (1.0 - (e[2] - lo) / range);
                         let (xa, xb) = (x_of(e[0] as f64), x_of((e[0] + e[1]) as f64));
-                        p.line_segment([egui::pos2(xa, y), egui::pos2(xb.max(xa + 1.5), y)], Stroke::new(1.6, dim(colour, 0.5 + 0.5 * (e[3] / 127.0).clamp(0.0, 1.0))));
+                        if xb < lanes.left() || xa > lanes.right() {
+                            continue;
+                        }
+                        let y = top + 2.0 + (row_h - 5.0) * (1.0 - (e[2] - lo) / range);
+                        lp.line_segment([egui::pos2(xa, y), egui::pos2(xb.max(xa + 1.5), y)], Stroke::new(1.6, dim(colour, (0.5 + 0.5 * (e[3] / 127.0).clamp(0.0, 1.0)) * alpha)));
                     }
                 }
             }
         }
-        // Where the music is.
-        let rate = view.rate.max(1) as f64;
-        let pos = self.remote.shared.pos.load(std::sync::atomic::Ordering::Relaxed) as f64 / rate;
-        let mut heads = Vec::new();
-        if view.whole {
-            heads.push(pos);
-        } else if let Some(id) = &view.section {
-            for s in song.sections.iter().filter(|s| &s.id == id) {
-                heads.push(s.start_s + pos % s.dur_s.max(0.01));
+        let x = x_of(pos);
+        if x >= lanes.left() && x <= lanes.right() {
+            lp.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(2.0, Color32::WHITE));
+        }
+        if only.is_none() && tl.px_per_s > 0.0 {
+            let total = (span1 - span0).max(0.1);
+            let a = lanes.left() + w * ((tl.left_s - span0) / total) as f32;
+            let b = lanes.left() + w * ((tl.left_s + visible_s - span0) / total) as f32;
+            p.rect_filled(egui::Rect::from_min_max(egui::pos2(a, rect.bottom() - 4.0), egui::pos2(b, rect.bottom() - 1.0)), 2.0, Color32::from_white_alpha(60));
+        }
+        if let Some((label, mute)) = row_hit {
+            let srcs = row_sources(label);
+            let idx: Vec<usize> = srcs.iter().filter_map(|s| render::sources::SOURCES.iter().position(|x| x == s)).collect();
+            if mute {
+                let on = !idx.iter().all(|&k| view.mute.get(k).copied().unwrap_or(false));
+                self.set_mute(&srcs, on);
+                self.say(if on { format!("Muted: {label}.") } else { format!("Back: {label}.") }, false);
+            } else {
+                let on = view.solo.as_deref() != Some(label);
+                self.set_solo(if on { label } else { "" });
+                self.say(if on { format!("Only the {label} can be heard. Click S again to hear everything.") } else { "Everything can be heard again.".to_string() }, false);
+            }
+            return;
+        }
+        let at = resp.interact_pointer_pos();
+        let in_lanes = at.is_some_and(|p| lanes.contains(p));
+        let sec_at = |t: f64| song.sections.iter().find(|s| t >= s.start_s && t < s.start_s + s.dur_s).map(|s| s.id.clone());
+        if resp.double_clicked() && in_lanes {
+            if let Some(id) = at.filter(|p| p.y < rect.top() + head).and_then(|p| sec_at(t_of(p.x))) {
+                self.open_section(&id);
+                return;
             }
         }
-        for t in heads {
-            let x = x_of(t);
-            p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(2.0, Color32::WHITE));
-        }
-        if let Some(at) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
-            let t = ((at.x - rect.left() - label_w) / w).clamp(0.0, 1.0) as f64 * total;
-            // One of the person's takes: change it (while the whole song plays, a click there jumps as anywhere else).
-            let on_take = take_rects.iter().find(|(r, _)| r.contains(at)).and_then(|(_, n)| song.take_ids.get(*n)).filter(|_| !view.whole && self.want_whole.is_none());
-            if let Some((sec, take)) = on_take {
-                let (sec, take) = (sec.clone(), take.clone());
-                if view.section.as_deref() != Some(sec.as_str()) {
-                    self.loop_section(&sec);
-                }
+        if resp.clicked() && in_lanes {
+            let at = at.unwrap();
+            let t = t_of(at.x).clamp(span0, span1);
+            if let Some((sec, take)) = take_rects.iter().find(|(r, _)| r.contains(at)).and_then(|(_, n)| song.take_ids.get(*n)).cloned() {
                 self.take_open(ui.ctx(), &sec, &take);
-            } else if self.want_whole.is_some() {
-                // The song or the loop is on its way; a click now would land on what is leaving.
-            } else if view.whole && at.y < rect.top() + head {
-                // A name: loop that part.
-                if let Some(s) = song.sections.iter().find(|s| t >= s.start_s && t < s.start_s + s.dur_s) {
-                    let id = s.id.clone();
-                    self.loop_section(&id);
+            } else if at.y < rect.top() + head {
+                if let Some(id) = sec_at(t) {
+                    self.toggle_loop(&id);
                 }
-            } else if view.whole {
+            } else {
                 let _ = self.remote.send(Msg::Seek((t * rate) as usize));
-            } else if let Some(s) = song.sections.iter().find(|s| t >= s.start_s && t < s.start_s + s.dur_s) {
-                let id = s.id.clone();
-                self.loop_section(&id);
             }
         }
-        if let Some(at) = resp.hover_pos().filter(|at| !view.whole && take_rects.iter().any(|(r, _)| r.contains(*at))) {
-            let _ = at;
-            resp.on_hover_text("Your recording. Click to change where it starts, how long it plays, its level, or to copy or remove it.");
-        } else if let Some(at) = resp.hover_pos() {
-            let t = ((at.x - rect.left() - label_w) / w).clamp(0.0, 1.0) as f64 * total;
-            if let Some(s) = song.sections.iter().find(|s| t >= s.start_s && t < s.start_s + s.dur_s) {
-                let title = if view.ideas.iter().any(|i| i.idea.section == s.id) { format!("Idea {}", s.id.to_uppercase()) } else { format!("Section {}", s.id) };
-                resp.on_hover_text(format!("{title}: {} bars at {:.0} bpm\n{}", s.bars, s.tempo, s.chords));
+        // A part's own menu (right-click its name or anywhere in it).
+        let menu_key = egui::Id::new(("song-menu-sec", only.unwrap_or("")));
+        if resp.secondary_clicked() {
+            match resp.interact_pointer_pos().and_then(|p| sec_at(t_of(p.x))) {
+                Some(id) => ui.data_mut(|d| {
+                    d.insert_temp(menu_key, id);
+                }),
+                None => ui.data_mut(|d| {
+                    d.remove::<String>(menu_key);
+                }),
             }
+        }
+        let ctx_sec = ui.data(|d| d.get_temp::<String>(menu_key));
+        let mut act: Option<SecAct> = None;
+        resp.context_menu(|ui| {
+            let Some(id) = ctx_sec.clone() else {
+                ui.label(RichText::new("Right-click a part.").weak());
+                return;
+            };
+            let name = section_label(view, &id);
+            ui.label(RichText::new(&name).strong());
+            let looped = view.section.as_deref() == Some(id.as_str());
+            if ui.button(if looped { "Stop looping" } else { "Loop it" }).clicked() {
+                act = Some(SecAct::Loop(id.clone()));
+                ui.close();
+            }
+            if ui.button("Open it").on_hover_text("Its own tab: its timeline, chords, band and takes.").clicked() {
+                act = Some(SecAct::Open(id.clone()));
+                ui.close();
+            }
+            ui.separator();
+            let n = song.order.len();
+            if let Some(i) = song.order.iter().position(|x| *x == id) {
+                let mut o = song.order.clone();
+                if i > 0 && ui.button("Move earlier").clicked() {
+                    o.swap(i, i - 1);
+                    act = Some(SecAct::Order(o.clone(), format!("{name} now comes earlier.")));
+                    ui.close();
+                }
+                if i + 1 < n && ui.button("Move later").clicked() {
+                    o.swap(i, i + 1);
+                    act = Some(SecAct::Order(o.clone(), format!("{name} now comes later.")));
+                    ui.close();
+                }
+                if ui.button("Play it twice here").clicked() {
+                    o.insert(i, id.clone());
+                    act = Some(SecAct::Order(o.clone(), format!("{name} now plays twice in a row here.")));
+                    ui.close();
+                }
+                if n > 1 && ui.button("Take out of the song").on_hover_text("The part itself stays (in Jam); it just is not played here.").clicked() {
+                    o.remove(i);
+                    act = Some(SecAct::Order(o.clone(), format!("{name} is taken out of the song here. The part itself is still there.")));
+                    ui.close();
+                }
+            }
+            let rest: Vec<String> = song.all.iter().filter(|x| !song.order.contains(x)).cloned().collect();
+            if !rest.is_empty() {
+                ui.menu_button("Add a part at the end", |ui| {
+                    for x in &rest {
+                        if ui.button(section_label(view, x)).clicked() {
+                            let mut o = song.order.clone();
+                            o.push(x.clone());
+                            act = Some(SecAct::Order(o, format!("{} is added at the end of the song.", section_label(view, x))));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+        match act {
+            Some(SecAct::Loop(id)) => self.toggle_loop(&id),
+            Some(SecAct::Open(id)) => self.open_section(&id),
+            Some(SecAct::Order(order, say)) => self.call_undo("set_song", json!({ "order": order }), say, None),
+            None => {}
         }
     }
+}
+
+enum SecAct {
+    Loop(String),
+    Open(String),
+    Order(Vec<String>, String),
+}
+
+/// What a part is called on the timeline.
+pub(crate) fn section_label(view: &View, id: &str) -> String {
+    if view.ideas.iter().any(|i| i.idea.section == id) { format!("Idea {}", id.to_uppercase()) } else { id.to_string() }
 }
 
 /// "7 parts", or "7 parts, 11 in the order" when some are played more than once.
@@ -335,7 +515,6 @@ pub(super) fn parts_text(song: &crate::builder::SongView) -> String {
     let word = if distinct == 1 { "part" } else { "parts" };
     if placed > distinct { format!("{distinct} {word}, {placed} in the order") } else { format!("{distinct} {word}") }
 }
-
 
 /// A part's chords as one text per written bar ("%" repeats the bar before).
 fn chord_bars(chords: &str) -> Vec<String> {

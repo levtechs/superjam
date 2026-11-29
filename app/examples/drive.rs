@@ -28,7 +28,7 @@ use analyze::sim::{Rng, Style, Timing, make_score, progressions, render};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{By, NodeT, Queryable};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use superjam_app::{App, Options};
 
 type H = Harness<'static, Option<App>>;
@@ -132,11 +132,13 @@ fn phrase(style: &str, bpm: f64, bars: usize, wobble: f64, wrong: f64, seed: u64
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut script, mut session, mut out, mut projects) = (None, None, None, None);
+    let mut home = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--session" => session = args.next().map(PathBuf::from),
             "--projects" => projects = args.next().map(PathBuf::from),
             "--out" => out = args.next().map(PathBuf::from),
+            "--home" => home = true,
             _ => script = Some(PathBuf::from(a)),
         }
     }
@@ -168,7 +170,7 @@ fn main() {
     let mut h: H = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_pixels_per_point(1.5).with_theme(egui::Theme::Dark).wgpu().build_ui_state(
         move |ui, slot: &mut Option<App>| {
             if slot.is_none() {
-                *slot = Some(App::new(ui.ctx(), Options { session: dir.clone(), audio: false, input_wav: None }).unwrap());
+                *slot = Some(App::new(ui.ctx(), Options { session: dir.clone(), audio: false, input_wav: None, home }).unwrap());
             }
             slot.as_mut().unwrap().draw_step(ui, 1.0 / 30.0);
         },
@@ -207,6 +209,41 @@ fn main() {
                 "click" => {
                     let r = find(&h, rest)?;
                     click_at(&mut h, r.center().x, r.center().y);
+                    settle(&mut h, 0.3);
+                }
+                "measure" => {
+                    // Clicks, then counts how long until the result is in place and sounding.
+                    let r = find(&h, rest)?;
+                    let t0 = Instant::now();
+                    click_at(&mut h, r.center().x, r.center().y);
+                    h.step();
+                    h.step();
+                    let mut last = t0;
+                    while t0.elapsed() < Duration::from_secs(60) {
+                        h.step();
+                        if !app(&h).st.busy() && !app(&h).st.jam.keeping {
+                            last = Instant::now();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    println!("  TOOK {} ms", (last - t0).as_millis());
+                    settle(&mut h, 0.3);
+                }
+                "zoom" | "swipe" => {
+                    // zoom X Y FACTOR (a pinch), swipe X Y DX DY (two fingers on a trackpad).
+                    let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                    let at = egui::pos2(v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0));
+                    h.hover_at(at);
+                    h.step();
+                    for _ in 0..4 {
+                        if cmd == "zoom" {
+                            h.event(egui::Event::Zoom(v.get(2).copied().unwrap_or(1.2).powf(0.25)));
+                        } else {
+                            h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(v.get(2).copied().unwrap_or(0.0) / 4.0, v.get(3).copied().unwrap_or(0.0) / 4.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move });
+                        }
+                        h.step();
+                    }
                     settle(&mut h, 0.3);
                 }
                 "hover" => {
@@ -267,9 +304,10 @@ fn main() {
                         "blocks" => superjam_app::Tab::Blocks,
                         "mixer" => superjam_app::Tab::Mixer,
                         "agents" => superjam_app::Tab::Agents,
-                        other => return Err(format!("no tab called '{other}' (jam, song, drums, loop, blocks, mixer, agents)")),
+                        other if other.starts_with("part ") => superjam_app::Tab::Section(rest[5..].trim().to_string()),
+                        other => return Err(format!("no tab called '{other}' (jam, song, drums, loop, blocks, mixer, agents, part ID)")),
                     };
-                    h.state_mut().as_mut().unwrap().show(tab);
+                    h.state_mut().as_mut().unwrap().open_panel(tab);
                     settle(&mut h, 0.4);
                 }
                 "drop" => {

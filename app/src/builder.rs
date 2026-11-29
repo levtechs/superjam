@@ -28,11 +28,13 @@ pub enum Job {
     /// it and not only the cleanest pass.
     Rekeep { section: String, bpm: Option<f64>, best_pass: bool },
     /// Play the whole song (true) or the loop (false).
-    WholeSong(bool),
+    /// Loop this section (a loop range in the song), or play the song through with `None`.
+    Select(Option<String>),
     /// Take back the last thing the person did that can be taken back: a
     /// removed, discarded or moved block, or a change to the song. After a
     /// song change, `then_loop` is the section to loop again.
     Undo { then_loop: Option<String> },
+    Redo,
     /// Put back a built-in part the person had put their own take in place of.
     PutPart { section: String, lane: String },
 }
@@ -183,6 +185,15 @@ pub enum Event {
     Transport(sj::transport::Request),
     /// What Undo would now take back after a keep (None: nothing).
     CanUndo(Option<String>),
+    /// What Redo would bring back (None: nothing).
+    CanRedo(Option<String>),
+}
+
+/// What is needed to bring back what Undo just took away.
+enum Redo {
+    Keep { k: KeepUndo, ideas: Vec<jam::Idea>, loop_after: Option<String> },
+    Song { before: u64, rev: u64, loop_after: Option<String> },
+    Chains(Vec<(String, Vec<Slot>, Vec<(String, u32)>)>),
 }
 
 /// What is needed to take back a phrase that was just kept.
@@ -314,10 +325,12 @@ pub struct View {
     /// Sources that make no sound in this loop.
     pub silent: Vec<bool>,
     pub ideas: Vec<IdeaView>,
-    /// The song section that is the loop, if one is.
+    /// The selected section: Play goes round it (a loop range in the song).
     pub section: Option<String>,
+    /// Where the selected section is in what plays, in frames.
+    pub range: Option<(usize, usize)>,
     pub song: Option<Arc<SongView>>,
-    /// The whole song is playing, not a loop.
+    /// The song is what plays (there is one). Without it, the practice drummer plays.
     pub whole: bool,
     pub song_draft: Option<DraftView>,
     /// The style asked of the practice drummer, if one was.
@@ -379,7 +392,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         std::thread::Builder::new().name("superjam-pulse".into()).spawn(move || pulse_thread(weak, dir, tx, wake))?;
     }
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_keep: None, song_view: None, whole_loops: None, working: flag };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_keep: None, redo: None, song_view: None, whole_loops: None, stems: song::render::StemCache::default(), working: flag };
         b.run(job_rx);
     })?;
     Ok(Handle { jobs, events, working, pulse })
@@ -446,8 +459,11 @@ struct Builder {
     /// The song version before the person's last song change, while that can still be taken back.
     undo_song: Option<u64>,
     undo_keep: Option<KeepUndo>,
+    redo: Option<Redo>,
     song_view: Option<(u64, Arc<SongView>)>,
     whole_loops: Option<(u64, Arc<Loops>)>,
+    /// Rendered pieces of the song, so a change re-renders only the parts it touched.
+    stems: song::render::StemCache,
     working: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -469,6 +485,9 @@ impl Builder {
                 // Each answer is sent after the window has the new picture, so
                 // the message and what is on screen never disagree.
                 Ok(Job::Call { name, args }) => {
+                    if !matches!(name.as_str(), "set_slider" | "set_option" | "set_mix" | "get_state" | "get_song" | "get_song_events") && self.redo.take().is_some() {
+                        self.send(Event::CanRedo(None));
+                    }
                     let blocks = matches!(name.as_str(), "remove_block" | "reject" | "move_block");
                     let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song");
                     let dir = self.ctx.session.dir.clone();
@@ -520,6 +539,9 @@ impl Builder {
                     self.send(Event::Called { name, text: out.text, is_error: out.is_error });
                 }
                 Ok(Job::PutPart { section, lane }) => {
+                    if self.redo.take().is_some() {
+                        self.send(Event::CanRedo(None));
+                    }
                     let r = self.put_part(&section, &lane);
                     self.undo_keep = None;
                     self.undo_song = None;
@@ -537,9 +559,23 @@ impl Builder {
                         Ok(()) => ("Undone.".to_string(), false),
                         Err(e) => (format!("Could not undo: {e:#}."), true),
                     };
+                    self.send(Event::CanRedo(self.redo.as_ref().map(|_| "what you undid".to_string())));
                     self.send(Event::Called { name: "undo".into(), text, is_error });
                 }
+                Ok(Job::Redo) => {
+                    let r = self.redo();
+                    self.look();
+                    let (text, is_error) = match r {
+                        Ok(what) => (format!("Redone: {what}."), false),
+                        Err(e) => (format!("Could not redo: {e:#}."), true),
+                    };
+                    self.send(Event::CanRedo(None));
+                    self.send(Event::Called { name: "redo".into(), text, is_error });
+                }
                 Ok(Job::Keep(job)) => {
+                    if self.redo.take().is_some() {
+                        self.send(Event::CanRedo(None));
+                    }
                     let from = job.tape_from;
                     let file = job.from_file.clone();
                     let kind = if job.lane == "voice" { "singing".to_string() } else { job.lane.clone() };
@@ -581,11 +617,12 @@ impl Builder {
                     self.look();
                     self.send(Event::Called { name: "keep".into(), text, is_error });
                 }
-                Ok(Job::WholeSong(on)) => {
-                    self.whole = on;
-                    self.rev = None;
-                    self.look();
-                    self.send(Event::Called { name: "whole".into(), text: String::new(), is_error: false });
+                Ok(Job::Select(section)) => {
+                    // Only remembered: the song is already rendered, so this is instant.
+                    let _ = self.ctx.session.update(|s| {
+                        s.loop_cfg.section = section.clone();
+                        Ok(())
+                    });
                 }
                 Ok(Job::Refresh) | Err(RecvTimeoutError::Timeout) => {}
             }
@@ -614,6 +651,15 @@ impl Builder {
         Ok(())
     }
 
+    /// Remembers which part is looped (instant: the song is already rendered; no tool call).
+    fn set_loop_section(&mut self, section: Option<String>) {
+        let section = section.filter(|s| !s.is_empty());
+        let _ = self.ctx.session.update(|s| {
+            s.loop_cfg.section = section.clone();
+            Ok(())
+        });
+    }
+
     fn undo(&mut self, then_loop: Option<String>) -> anyhow::Result<()> {
         let dir = self.ctx.session.dir.clone();
         if let Some(k) = self.undo_keep.take() {
@@ -623,7 +669,8 @@ impl Builder {
             if k.new_idea.is_some() {
                 // Back to what was looping before the idea took over.
                 let back = k.loop_before.clone().unwrap_or_default();
-                let _ = sj::tools::call(&mut self.ctx, "set_song_loop", &json!({"section": back}), human());
+                self.set_loop_section(k.loop_before.clone());
+                let _ = back;
             }
             if k.before > 0 {
                 let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), human());
@@ -632,21 +679,33 @@ impl Builder {
                 let out = sj::tools::call(&mut self.ctx, "remove_from_song", &json!({"section": id}), human());
                 anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the idea could not be removed"));
             }
+            let ideas_now = jam::load_ideas(&dir);
             jam::save_ideas(&dir, &k.ideas)?;
+            let loop_after = self.ctx.session.load().ok().and_then(|s| s.loop_cfg.section);
+            self.redo = Some(Redo::Keep { ideas: ideas_now, loop_after: k.new_idea.clone().or(loop_after), k });
             return Ok(());
         }
         if let Some(before) = self.undo_song.take() {
             let now = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
             anyhow::ensure!(now.parent == before, "the song has changed since then");
+            let loop_after = self.ctx.session.load().ok().and_then(|s| s.loop_cfg.section);
+            self.redo = Some(Redo::Song { before, rev: now.rev, loop_after });
             let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), Some("human".to_string()));
             anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the song could not be stepped back"));
             if let Some(sec) = then_loop {
-                let _ = sj::tools::call(&mut self.ctx, "set_song_loop", &json!({"section": sec}), Some("human".to_string()));
+                self.set_loop_section(Some(sec));
             }
             return Ok(());
         }
         let saved = std::mem::take(&mut self.undo_chains);
         anyhow::ensure!(!saved.is_empty(), "there is nothing to undo");
+        if let Ok(st) = self.ctx.session.load() {
+            let after: Vec<(String, Vec<Slot>, Vec<(String, u32)>)> = saved
+                .iter()
+                .map(|(t, before, _)| (t.clone(), st.chains.get(t).cloned().unwrap_or_default(), before.iter().map(|s| (s.block.clone(), s.version)).collect()))
+                .collect();
+            self.redo = Some(Redo::Chains(after));
+        }
         self.ctx.session.update(|st| {
             for (t, _, now) in &saved {
                 let cur: Vec<(String, u32)> = st.chains.get(t).map(|v| v.iter().map(|s| (s.block.clone(), s.version)).collect()).unwrap_or_default();
@@ -658,6 +717,60 @@ impl Builder {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Brings back what Undo just took away, and makes it undoable again.
+    fn redo(&mut self) -> anyhow::Result<String> {
+        let dir = self.ctx.session.dir.clone();
+        let r = self.redo.take().ok_or_else(|| anyhow::anyhow!("there is nothing to redo"))?;
+        match r {
+            Redo::Keep { k, ideas, loop_after } => {
+                let now = song::store::load(&dir)?.map(|s| s.rev).unwrap_or(0);
+                anyhow::ensure!(now == k.before, "the song has changed since then");
+                song::store::restore(&dir, k.after)?;
+                let _ = song::draft::after_change(&dir, now, k.after, "human");
+                jam::save_ideas(&dir, &ideas)?;
+                self.set_loop_section(loop_after);
+                let what = match &k.new_idea {
+                    Some(id) => format!("the new idea {}", id.to_uppercase()),
+                    None => "the take".to_string(),
+                };
+                self.undo_keep = Some(k);
+                self.send(Event::CanUndo(Some(what.clone())));
+                Ok(what)
+            }
+            Redo::Song { before, rev, loop_after } => {
+                let now = song::store::load(&dir)?.map(|s| s.rev).unwrap_or(0);
+                anyhow::ensure!(now == before, "the song has changed since then");
+                song::store::restore(&dir, rev)?;
+                let _ = song::draft::after_change(&dir, now, rev, "human");
+                self.set_loop_section(loop_after);
+                self.undo_song = Some(before);
+                Ok("the song change".to_string())
+            }
+            Redo::Chains(after) => {
+                let before_now = self.ctx.session.load()?.chains;
+                self.ctx.session.update(|st| {
+                    for (t, _, expect) in &after {
+                        let cur: Vec<(String, u32)> = st.chains.get(t).map(|v| v.iter().map(|s| (s.block.clone(), s.version)).collect()).unwrap_or_default();
+                        anyhow::ensure!(&cur == expect, "the blocks have changed since then");
+                    }
+                    for (t, slots, _) in &after {
+                        st.chains.insert(t.clone(), slots.clone());
+                    }
+                    Ok(())
+                })?;
+                self.undo_song = None;
+                self.undo_chains = after
+                    .into_iter()
+                    .map(|(t, slots, _)| {
+                        let ids = slots.iter().map(|s| (s.block.clone(), s.version)).collect();
+                        (t.clone(), before_now.get(&t).cloned().unwrap_or_default(), ids)
+                    })
+                    .collect();
+                Ok("the block change".to_string())
+            }
+        }
     }
 
     /// Reads the session and tells the window what changed.
@@ -691,13 +804,9 @@ impl Builder {
             Ok(s) => s,
             Err(e) => return self.problem(format!("the song cannot be read: {e:#}")),
         };
-        if song.is_none() {
-            self.whole = false;
-        }
-        let mut key = structure_key(&st);
-        if self.whole || st.loop_cfg.section.is_some() {
-            key.push_str(&format!("|song {} whole {}", song.as_ref().map(|s| s.rev).unwrap_or(0), self.whole));
-        }
+        // With a song, the song is what plays, always; a selected section is only a loop range.
+        self.whole = song.as_ref().is_some_and(|s| !s.order.is_empty());
+        let key = if self.whole { format!("{}|song {}", blocks_key(&st), song.as_ref().map(|s| s.rev).unwrap_or(0)) } else { structure_key(&st) };
         let same = key == self.key;
         if std::env::var_os("SJ_TRACE").is_some() {
             eprintln!("look: song rev {:?}, same {same}, key {key}", song.as_ref().map(|s| s.rev));
@@ -745,7 +854,7 @@ impl Builder {
             }
         }
         let perf = song::perform(song)?;
-        let tracks = song::render::stems(song, &perf, render::RATE)?;
+        let tracks = song::render::stems_cached(song, &perf, render::RATE, &mut self.stems)?;
         let first = perf.placed.first().context("the song has no sections in its order")?;
         let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
         let l = Arc::new(Loops { rate: render::RATE, frames: tracks[0].l.len(), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
@@ -983,11 +1092,15 @@ impl Builder {
                     }
                     says = format!("{says} It sounded like you played at about {own:.0} bpm, not the drummer's {:.0}: it was kept at the drummer's tempo. If it sounds wrong, set it right with \"Tempo wrong?\" on the card.", job.known_bpm.unwrap_or(0.0));
                 }
+                let first = ideas.is_empty();
                 ideas.push(jam::Idea { section: id.clone(), take, lane, genre, band, layers: vec![] });
                 jam::save_ideas(&dir, &ideas)?;
-                let out = sj::tools::call(&mut self.ctx, "set_song_loop", &json!({"section": id}), Some("human".to_string()));
-                if out.is_error {
-                    anyhow::bail!("{}", out.text);
+                // The first idea becomes the loop, so the groove goes on with the band behind it.
+                // Later ones wait: what plays does not change under the person's hands.
+                if first {
+                    self.set_loop_section(Some(id.clone()));
+                } else {
+                    says.push_str(&format!(" Press Loop on its card (or click it in Song) to hear idea {} with the band.", id.to_uppercase()));
                 }
                 (id, says)
             }
@@ -1072,7 +1185,7 @@ impl Builder {
     }
 
     fn view(&mut self, st: &State, loops: &Arc<Loops>, song: Option<&song::Song>, key: &str) -> anyhow::Result<View> {
-        let loop_key = format!("{} {key}", serde_json::to_string(&st.loop_cfg)?);
+        let loop_key = key.to_string();
         if self.overview.as_ref().map(|o| o.0 != loop_key).unwrap_or(true) {
             let (o, silent) = overview(loops, 1600);
             self.overview = Some((loop_key, Arc::new(o), silent));
@@ -1095,6 +1208,11 @@ impl Builder {
             }
         }
         let song_view = song.and_then(|s| self.song_view(s));
+        // The selected section, where it first plays in the song.
+        let sel: Option<SecView> = match (&song_view, &st.loop_cfg.section) {
+            (Some(sv), Some(id)) if self.whole => sv.sections.iter().find(|x| &x.id == id).cloned(),
+            _ => None,
+        };
         let (_, ov, silent) = self.overview.clone().unwrap();
         let mut chains = Vec::new();
         for t in TARGETS {
@@ -1144,7 +1262,7 @@ impl Builder {
             group_db: [st.gains_db.get("drums").copied().unwrap_or(0.0), st.gains_db.get("master").copied().unwrap_or(0.0)],
             mute: SOURCES.iter().map(|s| st.mute.contains(*s)).collect(),
             solo: st.solo.clone(),
-            bpm: loops.bpm,
+            bpm: sel.as_ref().map(|s| s.tempo).unwrap_or(loops.bpm),
             beats: loops.beats,
             frames: loops.frames,
             rate: loops.rate,
@@ -1152,12 +1270,13 @@ impl Builder {
             overview: ov,
             silent,
             ideas,
-            section: if self.whole { None } else { st.loop_cfg.section.clone() },
+            section: sel.as_ref().map(|s| s.id.clone()),
+            range: sel.as_ref().map(|s| ((s.start_s * loops.rate as f64) as usize, (((s.start_s + s.dur_s) * loops.rate as f64) as usize).min(loops.frames))),
             song: song_view,
             whole: self.whole,
             practice_style: st.loop_cfg.style.clone(),
             song_draft,
-            drums: if self.whole { None } else { crate::ui::drums::view_for(song, st.loop_cfg.section.as_deref()) },
+            drums: crate::ui::drums::view_for(song, sel.as_ref().map(|s| s.id.as_str()).or_else(|| song.and_then(|s| s.order.first()).map(|s| s.as_str()))),
         })
     }
 
@@ -1199,6 +1318,17 @@ impl Builder {
 }
 
 /// Two states with the same key can share a mixer.
+/// The blocks in every chain: a new mixer is needed when they change.
+fn blocks_key(st: &State) -> String {
+    let mut k = String::new();
+    for (t, slots) in &st.chains {
+        for s in slots {
+            k.push_str(&format!("|{t}:{}@{}", s.block, s.version));
+        }
+    }
+    k
+}
+
 fn structure_key(st: &State) -> String {
     let mut k = serde_json::to_string(&st.loop_cfg).unwrap_or_default();
     for (t, slots) in &st.chains {

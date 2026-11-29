@@ -54,6 +54,39 @@ struct Voice {
     cut: Option<(usize, usize)>,
 }
 
+/// Most decoded samples kept between renders, in bytes; past it the oldest decoded go first.
+const SHARED_CAP_BYTES: usize = 1 << 30;
+
+/// A decoded sample, shared by every render in this process (decoding is most of the cost of
+/// a short render). Keyed by path; bounded by `SHARED_CAP_BYTES`.
+fn shared_sample(path: &Path) -> Result<Arc<Sample>> {
+    use std::sync::{Mutex, OnceLock};
+    type Shared = (HashMap<PathBuf, (Arc<Sample>, u64)>, usize, u64);
+    static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
+    let shared = SHARED.get_or_init(Default::default);
+    if let Some((s, _)) = shared.lock().unwrap().0.get(path) {
+        return Ok(s.clone());
+    }
+    // Decoded outside the lock, so that renders on other threads are not held up.
+    let s = Arc::new(load_flac(path)?);
+    let bytes = (s.l.len() + s.r.len()) * 4;
+    let mut g = shared.lock().unwrap();
+    let (map, total, tick) = &mut *g;
+    if let Some((old, _)) = map.get(path) {
+        return Ok(old.clone());
+    }
+    *tick += 1;
+    map.insert(path.to_path_buf(), (s.clone(), *tick));
+    *total += bytes;
+    while *total > SHARED_CAP_BYTES && map.len() > 1 {
+        let oldest = map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()).unwrap();
+        if let Some((o, _)) = map.remove(&oldest) {
+            *total -= (o.l.len() + o.r.len()) * 4;
+        }
+    }
+    Ok(s)
+}
+
 fn load_flac(path: &Path) -> Result<Sample> {
     let mut reader = claxon::FlacReader::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let info = reader.streaminfo();
@@ -193,7 +226,7 @@ impl Kit {
                     let sample = match cache.get(path) {
                         Some(s) => s.clone(),
                         None => {
-                            let s = Arc::new(load_flac(path)?);
+                            let s = shared_sample(path)?;
                             cache.insert(path.clone(), s.clone());
                             s
                         }
@@ -363,7 +396,7 @@ impl Kit {
                     let sample = match cache.get(path) {
                         Some(s) => s.clone(),
                         None => {
-                            let s = Arc::new(load_flac(path)?);
+                            let s = shared_sample(path)?;
                             cache.insert(path.clone(), s.clone());
                             s
                         }

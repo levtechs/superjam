@@ -52,3 +52,18 @@ pub fn toolbar(ui: &mut egui::Ui, height: f32) -> egui::Response {
         None => ui.label(egui::RichText::new("SuperJam").strong()),
     }
 }
+
+const WORDMARK: &[u8] = include_bytes!("../assets/wordmark.png");
+
+/// The full "SuperJam" wordmark (mark plus name) for the start page, `height` points tall.
+pub fn wordmark(ui: &mut egui::Ui, height: f32) -> egui::Response {
+    let (name, bytes) = if ui.visuals().dark_mode { ("wordmark", WORDMARK) } else { ("wordmark-light", WORDMARK_LIGHT) };
+    match texture(ui.ctx(), name, bytes) {
+        Some(t) => {
+            let [w, h] = t.size();
+            let size = egui::vec2(height * w as f32 / h as f32, height);
+            ui.add(egui::Image::new((t.id(), size)).sense(egui::Sense::hover()))
+        }
+        None => ui.label(egui::RichText::new("SuperJam").size(height * 0.6).strong()),
+    }
+}

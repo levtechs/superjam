@@ -173,3 +173,61 @@ pub fn ago(t_ms: u128) -> String {
         _ => format!("{} d ago", s / 86400),
     }
 }
+
+/// The small painted icons of the toolbar, in the style SuperBrick uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Undo,
+    Redo,
+    Play,
+    Pause,
+    ToStart,
+}
+
+/// A square toolbar button with a painted icon; the hover text names it and its key.
+pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool) -> Response {
+    let h = ui.spacing().interact_size.y.max(22.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(h + 6.0, h), if enabled { Sense::click() } else { Sense::hover() });
+    let v = ui.style().interact(&resp);
+    if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+        ui.painter().rect(rect, v.corner_radius, v.weak_bg_fill, v.bg_stroke, egui::StrokeKind::Inside);
+    }
+    let col = if enabled { v.fg_stroke.color } else { ui.visuals().weak_text_color() };
+    let s = h / 22.0;
+    let c = rect.center();
+    let p = ui.painter();
+    match icon {
+        Icon::Undo | Icon::Redo => {
+            let flip = if icon == Icon::Undo { 1.0 } else { -1.0 };
+            let r = 4.6 * s;
+            let c = c + vec2(2.2 * flip * s, 0.8 * s);
+            let at = |dx: f32, dy: f32| Pos2::new(c.x + dx * flip, c.y + dy);
+            let mut pts = vec![at(-4.0 * s, r)];
+            for k in 0..=14 {
+                let a = std::f32::consts::FRAC_PI_2 - std::f32::consts::PI * k as f32 / 14.0;
+                pts.push(at(r * a.cos(), r * a.sin()));
+            }
+            pts.push(at(-4.6 * s, -r));
+            p.add(egui::Shape::line(pts, Stroke::new(1.9 * s, col)));
+            let head = vec![at(-7.4 * s, -r), at(-4.2 * s, -r - 3.3 * s), at(-4.2 * s, -r + 3.3 * s)];
+            p.add(egui::Shape::convex_polygon(head, col, Stroke::NONE));
+        }
+        Icon::Play => {
+            let pts = vec![c + vec2(-3.6 * s, -5.5 * s), c + vec2(5.4 * s, 0.0), c + vec2(-3.6 * s, 5.5 * s)];
+            p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+        }
+        Icon::Pause => {
+            for dx in [-2.6, 2.6] {
+                p.rect_filled(Rect::from_center_size(c + vec2(dx * s, 0.0), vec2(2.6 * s, 10.5 * s)), 1.0, col);
+            }
+        }
+        Icon::ToStart => {
+            p.rect_filled(Rect::from_center_size(c + vec2(-4.6 * s, 0.0), vec2(1.9 * s, 10.0 * s)), 0.5, col);
+            let pts = vec![c + vec2(5.0 * s, -5.0 * s), c + vec2(-3.0 * s, 0.0), c + vec2(5.0 * s, 5.0 * s)];
+            p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+        }
+    }
+    let name = tip.split('·').next().unwrap_or(tip).trim().to_string();
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &name));
+    resp.on_hover_text(tip)
+}

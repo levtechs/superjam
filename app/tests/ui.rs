@@ -39,7 +39,7 @@ fn open(dir: &PathBuf) -> H {
     let mut h = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_pixels_per_point(2.0).with_theme(egui::Theme::Dark).wgpu().build_ui_state(
         move |ui, slot: &mut Option<App>| {
             if slot.is_none() {
-                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: None }).unwrap());
+                *slot = Some(App::new(ui.ctx(), Options { session: Some(dir.clone()), audio: false, input_wav: None, home: false }).unwrap());
             }
             slot.as_mut().unwrap().draw_step(ui, 1.0 / 30.0);
         },
@@ -89,7 +89,7 @@ fn a_person_can_work_with_agent_made_blocks() {
     shot(&mut h, "01-opened");
 
     // Play: the playhead moves and the meter shows sound.
-    h.get_by_label("▶  Play").click();
+    h.get_by_label("Play").click();
     h.step();
     assert!(app(&h).st.playing);
     h.run_steps(40);

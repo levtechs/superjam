@@ -53,6 +53,13 @@ pub struct Mix {
     /// The whole mix's level, after the master chain and before the safety limiter.
     pub master_gain: f32,
     pub pos: usize,
+    /// A stretch to go round and round (start, end) in frames; `None` plays the
+    /// whole thing.
+    pub range: Option<(usize, usize)>,
+    /// With no range: stop at the end instead of starting again (a song, not a loop).
+    pub stop_at_end: bool,
+    /// Set when the end was reached with `stop_at_end`; the engine stops playing.
+    pub ended: bool,
     /// Which source the live playing goes into (a place in `SOURCES`).
     pub live_lane: usize,
     /// Live playing sounds on top of the loop's part there, not in place of it.
@@ -133,6 +140,9 @@ impl Mix {
             drums_gain,
             master_gain,
             pos: 0,
+            range: None,
+            stop_at_end: false,
+            ended: false,
             live_lane: SOURCES.iter().position(|s| *s == "guitar").unwrap_or(0),
             live_adds: false,
             band: 1.0,
@@ -229,13 +239,31 @@ impl Mix {
         }
     }
 
+    /// The stretch being played: the loop range when there is a valid one, else everything.
+    pub fn span(&self) -> (usize, usize) {
+        let frames = self.loops.frames.max(1);
+        match self.range {
+            Some((a, b)) if a < b && b <= frames && b - a >= 64 => (a, b),
+            _ => (0, frames),
+        }
+    }
+
+    /// Sets the loop range (frames), or plays everything with `None`.
+    pub fn set_range(&mut self, range: Option<(usize, usize)>) {
+        self.range = range;
+    }
+
     /// Mixes the next `out_l.len()` frames. `live` is what is being played
     /// right now: it goes into `live_lane`, in place of what the loop has
     /// there or on top of it (`live_adds`). With `loop_target` at 0 the loop
     /// fades out and stands still, and only the live playing sounds.
     pub fn process(&mut self, out_l: &mut [f32], out_r: &mut [f32], live: Option<&[f32]>, mut tap: Option<Tap>) {
         let n = out_l.len().min(out_r.len());
-        let frames = self.loops.frames.max(1);
+        let (lo, hi) = self.span();
+        let end = self.loops.frames.max(1);
+        if self.pos >= end {
+            self.pos = lo;
+        }
         let mut at = 0;
         while at < n {
             let len = (n - at).min(MAX_BLOCK);
@@ -264,8 +292,8 @@ impl Mix {
                             bl[k] = t.l[p] * g * lg * bg;
                             br[k] = t.r[p] * g * lg * bg;
                             p += 1;
-                            if p >= frames {
-                                p = 0;
+                            if p == hi || p >= end {
+                                p = lo;
                             }
                         }
                     } else if lg0 == 1.0 && lt == 1.0 {
@@ -273,8 +301,8 @@ impl Mix {
                             bl[k] = t.l[p] * g;
                             br[k] = t.r[p] * g;
                             p += 1;
-                            if p >= frames {
-                                p = 0;
+                            if p == hi || p >= end {
+                                p = lo;
                             }
                         }
                     } else {
@@ -284,8 +312,8 @@ impl Mix {
                             bl[k] = t.l[p] * g * lg;
                             br[k] = t.r[p] * g * lg;
                             p += 1;
-                            if p >= frames {
-                                p = 0;
+                            if p == hi || p >= end {
+                                p = lo;
                             }
                         }
                     }
@@ -354,7 +382,16 @@ impl Mix {
             }
             self.band = if band0 < band_t { (band0 + ls * len as f32).min(band_t) } else { (band0 - ls * len as f32).max(band_t) };
             if moving {
-                self.pos = (self.pos + len) % frames;
+                let mut p = self.pos + len;
+                if self.pos < hi && p >= hi {
+                    if self.range.is_none() && self.stop_at_end {
+                        self.ended = true;
+                    }
+                    p = lo + (p - hi) % (hi - lo).max(1);
+                } else if p >= end {
+                    p = lo;
+                }
+                self.pos = p;
                 for _ in 0..len {
                     if self.loop_gain == lt {
                         break;

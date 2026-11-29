@@ -65,7 +65,7 @@ fn keep_lane(lane: &str) -> &'static str {
 impl St {
     /// The button in the Song tab's header row, shown while a section is looping.
     pub(super) fn playit_button(&mut self, ui: &mut Ui, view: &View) {
-        let Some(sec) = view.section.clone().filter(|_| !view.whole) else { return };
+        let Some(sec) = view.section.clone() else { return };
         if ui.button("Play a part myself").on_hover_text("Shows a part of this section as chords and tab, so you can learn it and play it yourself in place of the built-in one.").clicked() {
             let mut p: PlayIt = ui.data(|d| d.get_temp(id())).unwrap_or_default();
             if p.section != sec {
