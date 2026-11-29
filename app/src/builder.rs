@@ -36,7 +36,8 @@ pub enum Job {
     Undo { then_loop: Option<String> },
     Redo,
     /// Saves the song as a sound file, from the sound already prepared for playing.
-    Export(PathBuf),
+    /// Save the song to a sound file; `everything` leaves no muted or un-soloed part out.
+    Export { path: PathBuf, everything: bool },
     /// Put back a built-in part the person had put their own take in place of.
     PutPart { section: String, lane: String },
 }
@@ -291,6 +292,12 @@ pub struct SecView {
     pub bars: u32,
     pub tempo: f64,
     pub chords: String,
+    /// The bass style the part plays ("" when it has none, or a written-out bass line).
+    pub bass: Option<String>,
+    /// Whether it has drums.
+    pub drums: bool,
+    /// Beats in a bar.
+    pub beats: u8,
 }
 
 /// The song laid out in time, for drawing.
@@ -546,7 +553,7 @@ impl Builder {
                         self.send(Event::CanRedo(None));
                     }
                     let blocks = matches!(name.as_str(), "remove_block" | "reject" | "move_block");
-                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song");
+                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song");
                     let dir = self.ctx.session.dir.clone();
                     let chains_before = if blocks { self.ctx.session.load().ok().map(|s| s.chains) } else { None };
                     let song_before = if songs { song::store::load(&dir).ok().flatten().map(|s| s.rev) } else { None };
@@ -629,8 +636,8 @@ impl Builder {
                     self.send(Event::CanRedo(None));
                     self.send(Event::Called { name: "redo".into(), text, is_error });
                 }
-                Ok(Job::Export(path)) => {
-                    let (text, is_error) = match self.export(&path) {
+                Ok(Job::Export { path, everything }) => {
+                    let (text, is_error) = match self.export(&path, everything) {
                         Ok(t) => (t, false),
                         Err(e) => (format!("Could not save the song: {e:#}."), true),
                     };
@@ -954,10 +961,14 @@ impl Builder {
     }
 
     /// Writes the song through its blocks to a sound file, at a steady loudness.
-    fn export(&mut self, path: &std::path::Path) -> anyhow::Result<String> {
+    fn export(&mut self, path: &std::path::Path, everything: bool) -> anyhow::Result<String> {
         let dir = self.ctx.session.dir.clone();
         let song = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song yet: keep an idea first"))?;
-        let st = self.ctx.session.load()?;
+        let mut st = self.ctx.session.load()?;
+        if everything {
+            st.mute.clear();
+            st.solo = None;
+        }
         let loops = self.whole_song(&song)?;
         let setup = self.ctx.setup(&st)?;
         let r = render::mix::render(&loops, &setup, None, 1, true)?;
@@ -1015,8 +1026,11 @@ impl Builder {
         let mut v = SongView { rev: song.rev, title: song.title.clone(), key: song.key.clone(), total_s: f(&d, "end_s").max(0.1), order: song.order.clone(), all: song.sections.iter().map(|s| s.id.clone()).collect(), ..Default::default() };
         for p in d.get("sections").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
             let id = p.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let chords = song.section(&id).map(|s| s.chords.clone()).unwrap_or_default();
-            v.sections.push(SecView { start_s: f(p, "start_s"), dur_s: f(p, "dur_s"), bars: f(p, "bars") as u32, tempo: f(p, "tempo"), chords, id });
+            let model = song.section(&id);
+            let chords = model.map(|s| s.chords.clone()).unwrap_or_default();
+            let bass = model.and_then(|s| s.bass.as_ref()).map(|b| b.style.clone().unwrap_or_default());
+            let drums = model.is_some_and(|s| s.drums.is_some());
+            v.sections.push(SecView { start_s: f(p, "start_s"), dur_s: f(p, "dur_s"), bars: f(p, "bars") as u32, tempo: f(p, "tempo"), chords, bass, drums, beats: model.map(|s| s.meter[0]).unwrap_or(4), id });
         }
         for lane in ["kick", "snare", "hats", "cymbals", "toms", "bass", "guitar", "keys", "lead", "voice"] {
             let ev: Vec<[f32; 4]> = d
@@ -1029,7 +1043,12 @@ impl Builder {
         }
         for t in d.get("takes").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
             let s = |k: &str| t.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-            v.takes.push((s("lane"), f(t, "start_s") as f32, f(t, "dur_s") as f32, s("name")));
+            // A take is drawn only inside its own part: past the part's end it is not heard.
+            let (start, mut dur) = (f(t, "start_s"), f(t, "dur_s"));
+            if let Some(p) = v.sections.iter().find(|p| p.id == s("section") && start >= p.start_s - 0.01 && start < p.start_s + p.dur_s) {
+                dur = dur.min(p.start_s + p.dur_s - start);
+            }
+            v.takes.push((s("lane"), start as f32, dur as f32, s("name")));
             v.take_ids.push((s("section"), s("id")));
             v.take_loops.push(t.get("looped").and_then(|x| x.as_bool()).unwrap_or(false));
         }
@@ -1048,7 +1067,8 @@ impl Builder {
             let Some(sec) = song.section(&id) else { continue };
             let beats = sec.bars as f64 * sec.meter[0] as f64 * 4.0 / (sec.meter[1].max(1) as f64);
             let dur = beats * 60.0 / sec.tempo.max(20.0);
-            v.sections.push(SecView { start_s: at, dur_s: dur, bars: sec.bars, tempo: sec.tempo, chords: sec.chords.clone(), id });
+            let bass = sec.bass.as_ref().map(|b| b.style.clone().unwrap_or_default());
+            v.sections.push(SecView { start_s: at, dur_s: dur, bars: sec.bars, tempo: sec.tempo, chords: sec.chords.clone(), bass, drums: sec.drums.is_some(), beats: sec.meter[0], id });
             at += dur;
         }
         v.total_s = at.max(0.1);

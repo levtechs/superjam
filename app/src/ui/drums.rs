@@ -670,7 +670,7 @@ impl St {
                     edit = Some(e);
                 }
             }
-            if ui.selectable_label(dv.part.crash, "Crash at the start").on_hover_text("A crash cymbal on the first beat when this part comes after a different one.").clicked() {
+            if lit(ui, dv.part.crash, "Crash at the start").on_hover_text("A crash cymbal on the first beat when this part comes after a different one.").clicked() {
                 crash = Some(!dv.part.crash);
             }
         });
@@ -691,7 +691,7 @@ impl St {
             let f = dv.part.fill.to_lowercase();
             for (label, val) in [("at the end", "end"), ("every 4 bars", "end+every 4"), ("none", "none")] {
                 let on = if val == "end" { f.is_empty() || f == "end" } else { f == val };
-                if ui.selectable_label(on, label).clicked() && !on {
+                if lit(ui, on, label).clicked() && !on {
                     self.drums_change(json!({"section": section, "fill": val}), format!("fill {label}"));
                 }
             }
@@ -836,4 +836,13 @@ pub fn chip_label(found: &[Found], i: usize) -> String {
 /// The grid step a tap at `pos` frames into a loop of `frames` frames lands on.
 pub fn tap_step(pos: usize, frames: usize, steps: i64) -> i64 {
     ((pos as f64 / frames as f64 * steps as f64).round() as i64).rem_euclid(steps.max(1))
+}
+
+/// A choice that shows clearly when it is on: filled in the brand colour, dark text.
+fn lit(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
+    if on {
+        ui.add(egui::Button::new(RichText::new(label).color(Color32::from_gray(20)).strong()).fill(crate::widgets::BRAND))
+    } else {
+        ui.button(label)
+    }
 }

@@ -87,6 +87,16 @@ impl St {
 
     /// Mutes or brings back sources (instant; remembered in the project).
     pub(crate) fn set_mute(&mut self, sources: &[&'static str], on: bool) {
+        // Muting the part that is soloed ends the solo: the two together would mean silence.
+        let solo = self.view.as_ref().and_then(|v| v.solo.clone()).filter(|x| !x.is_empty());
+        if on {
+            if let Some(x) = solo {
+                let covered = if x == "drums" { render::sources::DRUM_BUSES.iter().all(|d| sources.contains(d)) } else { sources.contains(&x.as_str()) };
+                if covered {
+                    self.set_solo("");
+                }
+            }
+        }
         if let Some(v) = self.view.as_mut() {
             for s in sources {
                 if let Some(i) = render::sources::SOURCES.iter().position(|x| x == s) {
@@ -102,6 +112,23 @@ impl St {
 
     /// Hears only this, or everything again with "" (instant; remembered in the project).
     pub(crate) fn set_solo(&mut self, target: &str) {
+        // Soloing a muted part brings it back: solo means "hear this".
+        if !target.is_empty() {
+            let srcs: Vec<&'static str> = if target == "drums" { render::sources::DRUM_BUSES.to_vec() } else { render::sources::SOURCES.iter().copied().filter(|s| *s == target).collect() };
+            let muted: Vec<&'static str> = srcs.into_iter().filter(|s| self.view.as_ref().and_then(|v| render::sources::SOURCES.iter().position(|x| x == s).map(|i| v.mute[i])).unwrap_or(false)).collect();
+            if !muted.is_empty() {
+                if let Some(v) = self.view.as_mut() {
+                    for s in &muted {
+                        if let Some(i) = render::sources::SOURCES.iter().position(|x| x == s) {
+                            v.mute[i] = false;
+                        }
+                    }
+                }
+                for s in &muted {
+                    self.call_quiet("set_mix", json!({ "target": s, "mute": false }));
+                }
+            }
+        }
         if let Some(v) = self.view.as_mut() {
             v.solo = if target.is_empty() { None } else { Some(target.to_string()) };
         }
@@ -189,10 +216,7 @@ impl St {
             if let Some(iv) = view.ideas.iter().find(|i| i.idea.section == id).cloned() {
                 self.idea_details(ui, &view, &iv);
             } else {
-                ui.label(RichText::new("Chords").weak());
-                ui.label(if sec.chords.trim().is_empty() { "none" } else { sec.chords.as_str() });
-                ui.add_space(4.0);
-                ui.label(RichText::new("Your agent wrote this part. Ask it for changes in plain words, e.g. \"make the chorus drums busier\", or play over it and keep a take (K).").weak().small());
+                self.part_details(ui, &sec);
             }
         });
     }
@@ -205,10 +229,83 @@ impl St {
         let path = std::path::absolute(&path).unwrap_or(path);
         let _ = std::fs::create_dir_all(self.project.join("exports"));
         self.last_export = Some(path.clone());
-        if self.builder.jobs.send(crate::builder::Job::Export(path)).is_ok() {
+        // Parts that play but would not be in the file (muted, or not the soloed one): ask first.
+        let out = self.left_out();
+        if !out.is_empty() {
+            self.export_ask = Some((path, out));
+            return;
+        }
+        self.export_now(path, false);
+    }
+
+    fn export_now(&mut self, path: std::path::PathBuf, everything: bool) {
+        if self.builder.jobs.send(crate::builder::Job::Export { path, everything }).is_ok() {
             self.busy += 1;
             self.saving = true;
             self.say("Saving the song…", false);
+        }
+    }
+
+    /// The parts that play in the song but are silenced now (muted, or not the soloed one).
+    fn left_out(&self) -> Vec<String> {
+        let Some(v) = self.view.as_ref() else { return vec![] };
+        let solo = v.solo.clone().filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        for (i, s) in render::sources::SOURCES.iter().enumerate() {
+            if v.silent.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            let drum = render::sources::DRUM_BUSES.contains(s);
+            let quiet = v.mute.get(i).copied().unwrap_or(false)
+                || match solo.as_deref() {
+                    None => false,
+                    Some("drums") => !drum,
+                    Some(x) => x != *s,
+                };
+            if quiet {
+                let name = if drum { "drums".to_string() } else { crate::widgets::target_title(s).to_lowercase() };
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    /// Asks before saving a song with parts left out.
+    pub(super) fn export_window(&mut self, ctx: &egui::Context) {
+        let Some((path, out)) = self.export_ask.clone() else { return };
+        let list = match out.len() {
+            1 => format!("Your {} is silenced", out[0]),
+            _ => format!("Your {} and {} are silenced", out[..out.len() - 1].join(", "), out[out.len() - 1]),
+        };
+        let mut choice: Option<Option<bool>> = None;
+        egui::Window::new("Save the song").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label(format!("{list} (muted, or something else is soloed)."));
+            ui.label(RichText::new("Should the file have them anyway?").weak());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Save everything").strong()).clicked() {
+                    choice = Some(Some(true));
+                }
+                if ui.button("Save it as I hear it").clicked() {
+                    choice = Some(Some(false));
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(None);
+                }
+            });
+        });
+        match choice {
+            Some(Some(everything)) => {
+                self.export_ask = None;
+                self.export_now(path, everything);
+            }
+            Some(None) => {
+                self.export_ask = None;
+                self.say("Nothing was saved.", false);
+            }
+            None => {}
         }
     }
 
@@ -605,4 +702,111 @@ fn chord_bars(chords: &str) -> Vec<String> {
         out.push(bar);
     }
     out
+}
+
+impl St {
+    /// The fine controls of a written part (one your agent wrote, or one copied from an idea):
+    /// its chords, tempo, length and bass. Every change can be undone.
+    fn part_details(&mut self, ui: &mut Ui, sec: &crate::builder::SecView) {
+        let id = sec.id.clone();
+        let name = format!("\"{id}\"");
+        let then_loop = Some(id.clone());
+        egui::Grid::new(("part-details", id.as_str())).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label(RichText::new("Chords").weak());
+            ui.vertical(|ui| {
+                let focused_key = egui::Id::new(("part-chords-focus", id.as_str()));
+                let editing = ui.data(|d| d.get_temp::<bool>(focused_key)).unwrap_or(false);
+                let text = self.jam.chords.entry(format!("part:{id}")).or_insert_with(|| sec.chords.clone());
+                if !editing && *text != sec.chords && self.busy == 0 {
+                    *text = sec.chords.clone();
+                }
+                let r = ui.add(egui::TextEdit::multiline(text).hint_text("none: type chords, one bar between each |").desired_rows(1).desired_width(360.0)).on_hover_text("One bar between each |, e.g. \"C | G | Am F | %\" (% repeats the bar before). The bass and keys follow them.");
+                let focused = r.has_focus();
+                ui.data_mut(|d| d.insert_temp(focused_key, focused));
+                let bad_key = egui::Id::new(("part-chords-unreadable", id.as_str()));
+                if r.lost_focus() && text.trim() != sec.chords.trim() {
+                    let chords = text.clone();
+                    match super::jam::unreadable_chord(&chords) {
+                        Some(word) => {
+                            ui.data_mut(|d| d.insert_temp(bad_key, word));
+                        }
+                        None => {
+                            ui.data_mut(|d| d.remove::<String>(bad_key));
+                            self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: chords changed. The bass and keys follow them."), then_loop.clone());
+                        }
+                    }
+                }
+                if let Some(word) = ui.data(|d| d.get_temp::<String>(bad_key)) {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(crate::widgets::BAD, format!("\"{word}\" is not a chord I can read, so nothing changed."));
+                        if ui.small_button("Put the old chords back").clicked() {
+                            self.jam.chords.insert(format!("part:{id}"), sec.chords.clone());
+                            ui.data_mut(|d| d.remove::<String>(bad_key));
+                        }
+                    });
+                }
+            });
+            ui.end_row();
+
+            ui.label(RichText::new("Tempo").weak());
+            ui.horizontal(|ui| {
+                let key = egui::Id::new(("part-tempo", id.as_str()));
+                let mut bpm = ui.data(|d| d.get_temp::<f64>(key)).unwrap_or(sec.tempo);
+                let r = ui.add(egui::DragValue::new(&mut bpm).range(40.0..=240.0).speed(0.5).fixed_decimals(0).suffix(" bpm")).on_hover_text("Drag, or click and type. The band plays this part at this tempo; your recorded takes are not stretched.");
+                if r.dragged() || r.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(key, bpm));
+                } else {
+                    ui.data_mut(|d| d.remove::<f64>(key));
+                }
+                if (r.drag_stopped() || r.lost_focus()) && (bpm - sec.tempo).abs() >= 0.5 {
+                    ui.data_mut(|d| d.remove::<f64>(key));
+                    self.call_undo("set_section", json!({"section": id, "tempo": bpm.round()}), format!("{name} now plays at {} bpm.", bpm.round()), then_loop.clone());
+                }
+            });
+            ui.end_row();
+
+            ui.label(RichText::new("Length").weak());
+            ui.horizontal(|ui| {
+                for bars in [2u32, 4, 8, 16] {
+                    if ui.selectable_label(sec.bars == bars, format!("{bars} bars")).clicked() && sec.bars != bars {
+                        self.call_undo("set_section", json!({"section": id, "bars": bars}), format!("{name} is now {bars} bars long."), then_loop.clone());
+                    }
+                }
+                if ![2u32, 4, 8, 16].contains(&sec.bars) {
+                    ui.label(RichText::new(format!("now {} bars", sec.bars)).weak());
+                }
+            });
+            ui.end_row();
+
+            ui.label(RichText::new("Bass").weak());
+            ui.horizontal_wrapped(|ui| {
+                let now = sec.bass.clone();
+                if now.as_deref() == Some("") {
+                    let _ = ui.selectable_label(true, "written out").on_hover_text("Your agent wrote this bass line note by note. Pick a style to replace it.");
+                }
+                // Only the styles that fit the part's beats in a bar (a waltz bass in a 4/4 part is no help).
+                let other_meter = |label: &str| ["3/4", "6/8", "4/4", "5/4", "7/8"].iter().any(|m| label.contains(m) && !m.starts_with(&sec.beats.to_string()));
+                for st in band::bass::builtin_styles().into_iter().filter(|st| !other_meter(&st.label)) {
+                    let on = now.as_deref() == Some(st.name.as_str());
+                    if ui.selectable_label(on, &st.label).clicked() && !on {
+                        self.call_undo("set_bass", json!({"section": id, "style": st.name}), format!("{name}: the bass now plays {}.", st.label.to_lowercase()), then_loop.clone());
+                    }
+                }
+                if ui.selectable_label(now.is_none(), "none").clicked() && now.is_some() {
+                    self.call_undo("remove_from_song", json!({"section": id, "part": "bass"}), format!("{name} has no bass now."), then_loop.clone());
+                }
+            });
+            ui.end_row();
+
+            ui.label(RichText::new("Drums").weak());
+            ui.horizontal(|ui| {
+                if ui.button(if sec.drums { "Change the drums" } else { "Add drums" }).on_hover_text("Opens the Drums panel for this part: grooves, one-click changes, feel, tapping in.").clicked() {
+                    self.want_panel = Some(super::Tab::Drums);
+                }
+            });
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Play over this part and press K to keep a take on it. Your agent can change anything here too: ask it in plain words, e.g. \"make the chorus drums busier\".").weak().small());
+    }
 }

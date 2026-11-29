@@ -40,6 +40,8 @@ pub struct JamSt {
     pub last_keep: Option<(usize, bool)>,
     /// After such an Undo: the next keep goes the other way from the usual, as the undone one did.
     pub again_other: bool,
+    /// The stretch of the tape that Undo just gave back: the flip is for that phrase only.
+    pub again_for: Option<(u64, u64)>,
     pub lane: usize,
     pub genre: usize,
     pub tighten: bool,
@@ -58,7 +60,7 @@ pub struct JamSt {
     drag_from: Option<u64>,
     pub keeping: bool,
     level: f32,
-    chords: HashMap<String, String>,
+    pub(crate) chords: HashMap<String, String>,
     sent_lane: Option<(u8, bool)>,
     /// The idea whose card should be scrolled into view.
     pub reveal: Option<String>,
@@ -77,6 +79,7 @@ impl Default for JamSt {
             learning: None,
             last_keep: None,
             again_other: false,
+            again_for: None,
             lane: 0,
             genre: 0,
             tighten: true,
@@ -217,14 +220,15 @@ impl St {
     /// is looping (its id), or `None` for a new idea.
     pub fn keep_target(&self) -> Option<String> {
         let view = self.view.as_ref()?;
-        if !self.playing {
-            return None;
-        }
         let sec = view.section.clone()?;
-        // A lead, a bass or a voice goes on top of the looping part. Guitar goes on top only when that
-        // part has no recorded guitar yet: another guitar phrase over an idea is usually a new idea.
         let lane = LANES[self.jam.lane.min(LANES.len() - 1)].0;
-        if lane != "guitar" || !section_has_take(view, &sec, lane) { Some(sec) } else { None }
+        // A lead, a bass or a voice goes on top of the selected part, playing or not: on its own
+        // it is almost never an idea. Guitar goes on top only when played along and that part has
+        // no recorded guitar yet: another guitar phrase over an idea is usually a new idea.
+        if lane != "guitar" {
+            return Some(sec);
+        }
+        if self.playing && !section_has_take(view, &sec, lane) { Some(sec) } else { None }
     }
 
     /// Keeps the selected stretch of the tape, or the last phrase played.
@@ -234,8 +238,8 @@ impl St {
         if self.jam.keeping {
             return;
         }
-        let other = other || std::mem::take(&mut self.jam.again_other);
-        self.jam.last_keep = Some((self.jam.lane, other));
+        let flip = std::mem::take(&mut self.jam.again_other);
+        let flip_for = self.jam.again_for.take();
         let Some(view) = self.view.clone() else { return };
         let rate = self.remote.rate as f64;
         let tape = self.remote.tape.clone();
@@ -259,6 +263,13 @@ impl St {
             self.say(if self.listening() { "Nothing to keep yet: play something first." } else { "Nothing to keep yet. Switch on Listen and play something." }, true);
             return;
         };
+        // After an Undo, K keeps that same phrase the other way; a new phrase goes the usual way.
+        let same = flip_for.is_none_or(|(ka, kb)| {
+            let len = b.saturating_sub(a).max(1);
+            (b.min(kb)).saturating_sub(a.max(ka)) * 2 > len
+        });
+        let other = other || (flip && same);
+        self.jam.last_keep = Some((self.jam.lane, other));
         let a = a.max(lo);
         let from = a.saturating_sub((2.0 * rate) as u64).max(lo);
         let to = (b + (2.0 * rate) as u64).min(hi);
@@ -305,7 +316,11 @@ impl St {
             (None, false, true, _) if !fits => (known_bpm, bar_line, None, None),
             (None, true, true, _) if !fits => (known_bpm, bar_line, onto, loop_at),
             (None, true, true, _) => (known_bpm, bar_line, None, None),
-            // Played alone, but meant for the selected idea: it takes that idea's tempo.
+            // A lead, voice or bass played alone while an idea is selected goes on that idea, at its
+            // tempo; `other` makes it an idea of its own.
+            (None, false, false, Some(sec)) if lane != "guitar" => (Some(view.bpm), None, Some(sec), None),
+            (None, true, false, Some(_)) if lane != "guitar" => (known_bpm, bar_line, None, None),
+            // Guitar played alone, but meant for the selected idea: it takes that idea's tempo.
             (None, true, false, Some(sec)) => (Some(view.bpm), None, Some(sec), None),
             _ => (known_bpm, bar_line, onto, loop_at),
         };

@@ -125,6 +125,8 @@ pub struct St {
     /// What the last Undo took back, and what a Redo is bringing back (to name them).
     undid: Option<String>,
     redoing: Option<String>,
+    /// An export waiting for the person to say whether silenced parts go in the file.
+    pub(crate) export_ask: Option<(PathBuf, Vec<String>)>,
     /// The song is being saved to a file.
     pub saving: bool,
     /// How many times the engine stopped by itself at the song's end, as last seen.
@@ -171,11 +173,13 @@ fn layout(preset: &str) -> DockState<Tab> {
             dock
         }
         _ => {
-            let mut dock = DockState::new(vec![Tab::Blocks]);
+            // The song across the top left, Mixer and Agents side by side under it, and the blocks
+            // in a tall column on the right (a chain of blocks reads top to bottom there).
+            let mut dock = DockState::new(vec![Tab::Jam, Tab::Song, Tab::Drums]);
             let surface = dock.main_surface_mut();
-            let [main, _] = surface.split_above(NodeIndex::root(), 0.50, vec![Tab::Jam, Tab::Song, Tab::Drums]);
-            let [_, right] = surface.split_right(main, 0.72, vec![Tab::Mixer]);
-            surface.split_below(right, 0.56, vec![Tab::Agents]);
+            let [main, _] = surface.split_right(NodeIndex::root(), 0.73, vec![Tab::Blocks]);
+            let [_, bottom] = surface.split_below(main, 0.60, vec![Tab::Mixer]);
+            surface.split_right(bottom, 0.52, vec![Tab::Agents]);
             dock
         }
     }
@@ -334,6 +338,7 @@ impl App {
                 redo: None,
                 undid: None,
                 redoing: None,
+                export_ask: None,
                 saving: false,
                 ends_seen: 0,
                 want_home: false,
@@ -379,8 +384,8 @@ impl App {
         // bottom: Blocks; the side: Mixer, Agents), not over whatever had the focus.
         let group: &[Tab] = match tab {
             Tab::Song | Tab::Jam | Tab::Drums | Tab::Loop | Tab::Section(_) => &[Tab::Song, Tab::Jam, Tab::Drums, Tab::Loop],
-            Tab::Blocks => &[Tab::Blocks, Tab::Mixer, Tab::Agents],
-            Tab::Mixer | Tab::Agents => &[Tab::Mixer, Tab::Agents, Tab::Blocks],
+            Tab::Blocks => &[Tab::Blocks],
+            Tab::Mixer | Tab::Agents => &[Tab::Mixer, Tab::Agents],
         };
         for g in group {
             if let Some(at) = self.dock.find_tab(g) {
@@ -400,10 +405,10 @@ impl App {
                 self.dock.main_surface_mut().split_above(root, 0.55, vec![tab]);
             }
             Tab::Blocks => {
-                self.dock.main_surface_mut().split_below(root, 0.55, vec![tab]);
+                self.dock.main_surface_mut().split_right(root, 0.73, vec![tab]);
             }
             Tab::Mixer | Tab::Agents => {
-                self.dock.main_surface_mut().split_right(root, 0.72, vec![tab]);
+                self.dock.main_surface_mut().split_below(root, 0.62, vec![tab]);
             }
         }
     }
@@ -535,6 +540,7 @@ impl App {
         self.st.drums_after_frame(&ctx);
         self.st.playit_window(&ctx);
         self.st.take_window(&ctx);
+        self.st.export_window(&ctx);
         if self.st.playing || self.st.listening() {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.st.busy > 0 || !self.st.edits.is_empty() {
@@ -852,7 +858,7 @@ impl St {
                                     let mut more = String::new();
                                     if w.starts_with("the new idea ") || w.ends_with("you just kept") {
                                         if self.kept_mark {
-                                            self.jam.kept.pop();
+                                            self.jam.again_for = self.jam.kept.pop().map(|(a, b, _)| (a, b));
                                             self.kept_mark = false;
                                         }
                                         // "Keep as" goes back to what it was, and K now keeps it the other way:
@@ -1045,7 +1051,7 @@ impl St {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if d.can_go_back {
                     if ui.button("Undo song changes").on_hover_text("Puts the song back to how it was before these changes. Nothing is lost: your agent can bring them back.").clicked() {
-                        self.call("reject_song", json!({}));
+                        self.call_with("reject_song", json!({}), Pending { say: None, undo: Some(("the \"Undo song changes\" (your agent's changes are back)".to_string(), None)) });
                     }
                 }
                 let keep = egui::Button::new(RichText::new("Keep song changes").strong().color(Color32::from_gray(20))).fill(DRAFT);
@@ -1569,6 +1575,27 @@ impl St {
                     continue;
                 }
                 let colour = target_colour(chain.target);
+                // A narrow panel (the column on the right) stacks a chain top to bottom; a wide one
+                // lays it out left to right.
+                if ui.available_width() < 640.0 {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(target_title(chain.target)).strong().color(colour));
+                        ui.label(RichText::new(match chain.blocks.len() {
+                            1 => "1 block".to_string(),
+                            n => format!("{n} blocks, top to bottom"),
+                        }).small().weak());
+                    });
+                    for (b, block) in chain.blocks.iter().enumerate() {
+                        if b > 0 {
+                            let (r, _) = ui.allocate_exact_size(vec2(60.0, 14.0), egui::Sense::hover());
+                            let col = ui.visuals().weak_text_color();
+                            ui.painter().arrow(r.center_top() + vec2(0.0, 1.0), vec2(0.0, 12.0), Stroke::new(1.5, col));
+                        }
+                        self.card(ui, &view, c, b, block, colour, chain.blocks.len());
+                    }
+                    ui.add_space(12.0);
+                    continue;
+                }
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(vec2(78.0, 60.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(78.0);
@@ -1812,17 +1839,23 @@ impl St {
                 self.group_fader(ui, &view, 1, "master", "How loud everything together is. Turn it down when the top bar says it is too loud.");
             });
         });
+        // One line that is always there (so the rows below never move under the mouse): what
+        // solo is doing, or what M and S are for.
+        ui.horizontal(|ui| {
+            ui.set_min_height(20.0);
+            if let Some(solo) = view.solo.clone().filter(|s| !s.is_empty()) {
+                ui.label(RichText::new(format!("Only the {} can be heard.", target_title(&solo).to_lowercase())).color(DRAFT).small());
+                if ui.small_button("Hear everything").clicked() {
+                    self.set_solo("");
+                    self.say("Everything can be heard again.", false);
+                }
+            } else {
+                ui.label(RichText::new("M silences a part. S hears only that part.").weak().small());
+            }
+        });
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let drums_solo = view.solo.as_deref() == Some("drums");
-            if let Some(solo) = view.solo.clone().filter(|s| !s.is_empty()) {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Only the {} can be heard.", target_title(&solo).to_lowercase())).color(DRAFT).small());
-                    if ui.small_button("Hear everything").clicked() {
-                        self.call("set_mix", json!({ "solo": "" }));
-                    }
-                });
-            }
             let mut any = false;
             for (i, s) in SOURCES.iter().enumerate() {
                 if DRUM_BUSES.contains(s) {
@@ -1904,11 +1937,14 @@ impl St {
         ui.horizontal(|ui| {
             ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(target_title(s)).color(if quiet { ui.visuals().weak_text_color() } else { target_colour(s) })).truncate()).on_hover_text(row_hint(s, view.silent[i]));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let name = target_title(s).to_lowercase();
                 if ui.selectable_label(solo, "S").on_hover_text("Solo: hear only this. Click again to hear everything.").clicked() {
                     self.set_solo(if solo { "" } else { s });
+                    self.say(if solo { "Everything can be heard again.".to_string() } else { format!("Only the {name} can be heard. Click S again to hear everything.") }, false);
                 }
                 if ui.selectable_label(muted, "M").on_hover_text("Mute: silence this. Click again to bring it back.").clicked() {
                     self.set_mute(&[s], !muted);
+                    self.say(if muted { format!("Back: {name}.") } else { format!("Muted: {name}.") }, false);
                 }
                 ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(40.0);
                 let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1}")).max_decimals(1)).on_hover_text("How loud this is. Higher is louder; 6 more is about twice as loud.");
