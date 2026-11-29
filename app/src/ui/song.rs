@@ -316,7 +316,10 @@ impl St {
             return;
         }
         let v = ui.visuals().clone();
-        let label_w = 92.0;
+        // In a part's own tab the rows are named for the instrument that plays there (a lane can hold a
+        // trumpet in one part and keys in another), which needs a little more room.
+        let part_inst: Vec<(String, String)> = only.and_then(|id| song.sections.iter().find(|x| x.id == id)).map(|x| x.parts.clone()).unwrap_or_default();
+        let label_w = if part_inst.is_empty() { 92.0 } else { 128.0 };
         let name_h = 20.0;
         let has_chords = song.sections.iter().any(|s| !s.chords.trim().is_empty());
         let head = if has_chords { name_h + 15.0 } else { name_h };
@@ -430,7 +433,8 @@ impl St {
             let solo_target = *label;
             let soloed = view.solo.as_deref() == Some(solo_target);
             let quiet = muted || view.solo.as_deref().is_some_and(|s| !s.is_empty() && s != solo_target);
-            p.text(egui::pos2(rect.left() + 6.0, top + row_h * 0.5), egui::Align2::LEFT_CENTER, *label, egui::FontId::proportional(11.0), if quiet { v.weak_text_color() } else { colour });
+            let shown = part_inst.iter().find(|(lane, _)| lane == label).map(|(_, inst)| inst_title(inst).to_lowercase()).unwrap_or_else(|| label.to_string());
+            p.text(egui::pos2(rect.left() + 6.0, top + row_h * 0.5), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.0), if quiet { v.weak_text_color() } else { colour });
             if row_h >= 16.0 {
                 let sr = egui::Rect::from_center_size(egui::pos2(rect.left() + label_w - 14.0, top + row_h * 0.5), vec2(18.0, 16.0));
                 let mr = sr.translate(vec2(-21.0, 0.0));
