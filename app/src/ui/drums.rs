@@ -75,11 +75,12 @@ pub fn view_for(song: Option<&song::Song>, section: Option<&str>) -> Option<Arc<
     let sec = song.section(section?)?;
     let part = sec.drums.clone()?;
     let seed = song::perform::seed_for(song.seed, 1, "drums");
-    let mut looped = part.clone();
-    looped.crash = false;
+    // Shown as the part plays in the song when another part follows it, so a crash at the start
+    // and a fill at the end that the person switched on can be seen on the grid.
+    let looped = part.clone();
     let qpb = sec.quarters_per_bar();
     let empty = Pattern::new(sec.tempo, (sec.meter[0], sec.meter[1]), sec.bars);
-    let (played, problem) = match song::perform::section_drums(song, sec, &looped, 1, false, false, seed) {
+    let (played, problem) = match song::perform::section_drums(song, sec, &looped, 1, true, true, seed) {
         Ok((p, _)) => (p, None),
         Err(e) => (empty.clone(), Some(format!("{e:#}"))),
     };
@@ -348,7 +349,7 @@ impl St {
         if view.ideas.iter().any(|i| i.idea.section == id) {
             format!("idea {}", id.to_uppercase())
         } else {
-            format!("section {id}")
+            format!("\"{id}\"")
         }
     }
 
