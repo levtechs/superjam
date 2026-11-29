@@ -211,16 +211,28 @@ fn main() {
                     click_at(&mut h, r.center().x, r.center().y);
                     settle(&mut h, 0.3);
                 }
-                "measure" => {
+                "measure" | "measure-at" => {
                     // Clicks, then counts how long until the result is in place and sounding.
-                    let r = find(&h, rest)?;
+                    let at = if cmd == "measure-at" {
+                        let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                        egui::pos2(v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0))
+                    } else {
+                        find(&h, rest)?.center()
+                    };
                     let t0 = Instant::now();
-                    click_at(&mut h, r.center().x, r.center().y);
+                    click_at(&mut h, at.x, at.y);
                     h.step();
                     h.step();
                     let mut last = t0;
+                    let had_song = app(&h).st.view.as_ref().and_then(|v| v.song.as_ref()).map(|s| s.rev);
+                    let mut shown = false;
                     while t0.elapsed() < Duration::from_secs(60) {
                         h.step();
+                        let now_song = app(&h).st.view.as_ref().and_then(|v| v.song.as_ref()).map(|s| s.rev);
+                        if !shown && now_song.is_some() && now_song != had_song {
+                            shown = true;
+                            println!("  SHOWN after {} ms", t0.elapsed().as_millis());
+                        }
                         if !app(&h).st.busy() && !app(&h).st.jam.keeping {
                             last = Instant::now();
                             break;
@@ -387,7 +399,14 @@ fn main() {
         }
         let a = app(&h);
         let v = a.st.view.as_ref();
-        let what = v.map(|v| if v.whole { "the whole song".to_string() } else { v.section.clone().map(|s| format!("idea/section {s}")).unwrap_or_else(|| "practice loop".into()) }).unwrap_or_default();
+        let what = v.map(|v| {
+            let at = a.st.playhead() as f64 / v.rate.max(1) as f64;
+            let base = if v.whole { "the song".to_string() } else { "practice loop".to_string() };
+            match (&v.section, v.range) {
+                (Some(s), Some((lo, hi))) => format!("{base}, looping {s} ({:.1}-{:.1} s), playhead {at:.1} s", lo as f64 / v.rate as f64, hi as f64 / v.rate as f64),
+                _ => format!("{base}, playhead {at:.1} s"),
+            }
+        }).unwrap_or_default();
         println!("  status line: \"{}\"{}", a.st.status, a.st.problem.as_ref().map(|p| format!("  PROBLEM: {p}")).unwrap_or_default());
         println!("  {} · {} · listening {} · ideas {} · blocks {}", if a.st.playing { "playing" } else { "stopped" }, what, a.st.listening(), v.map(|v| v.ideas.len()).unwrap_or(0), v.map(|v| v.blocks().count()).unwrap_or(0));
     }

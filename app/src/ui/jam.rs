@@ -217,7 +217,14 @@ impl St {
     /// is looping (its id), or `None` for a new idea.
     pub fn keep_target(&self) -> Option<String> {
         let view = self.view.as_ref()?;
-        if self.playing { view.section.clone() } else { None }
+        if !self.playing {
+            return None;
+        }
+        let sec = view.section.clone()?;
+        // A lead, a bass or a voice goes on top of the looping part. Guitar goes on top only when that
+        // part has no recorded guitar yet: another guitar phrase over an idea is usually a new idea.
+        let lane = LANES[self.jam.lane.min(LANES.len() - 1)].0;
+        if lane != "guitar" || !section_has_take(view, &sec, lane) { Some(sec) } else { None }
     }
 
     /// Keeps the selected stretch of the tape, or the last phrase played.
@@ -286,13 +293,17 @@ impl St {
         };
         // While a part is being learned ("Play a part myself"), what is kept is a take on that part.
         let learning = self.jam.learning.clone().filter(|p| view.section.as_deref() == Some(p.as_str()));
+        // On top of the looping part only when it fits there (see `keep_target`).
+        let lane = LANES[self.jam.lane.min(LANES.len() - 1)].0;
+        let fits = onto.as_ref().is_some_and(|s| lane != "guitar" || !section_has_take(&view, s, lane));
         let (known_bpm, bar_line, onto, loop_at) = match (learning, other, onto.is_some(), view.section.clone()) {
             // Played along with the part: its tempo and bar lines are known.
             (Some(_), _, true, _) => (known_bpm, bar_line, onto, loop_at),
             // Played with the loop stopped: it still goes on the part, at the part's tempo, starting on its first note.
             (Some(part), _, false, _) => (Some(view.bpm), None, Some(part), None),
-            // The other way round, when asked for.
-            // Played along with an idea, but wanted as an idea of its own.
+            // Played along: on top when it fits, else a new idea at the loop's tempo; `other` swaps the two.
+            (None, false, true, _) if !fits => (known_bpm, bar_line, None, None),
+            (None, true, true, _) if !fits => (known_bpm, bar_line, onto, loop_at),
             (None, true, true, _) => (known_bpm, bar_line, None, None),
             // Played alone, but meant for the selected idea: it takes that idea's tempo.
             (None, true, false, Some(sec)) => (Some(view.bpm), None, Some(sec), None),
@@ -756,7 +767,7 @@ impl St {
                     self.rekeep(&id, Some(t), true);
                 }
                 if let Some((n, of)) = take.pass {
-                    ui.label(RichText::new(format!("Pass {n} of {of}")).weak()).on_hover_text("You played it several times; the cleanest pass was kept.");
+                    ui.label(RichText::new(format!("try {n} of {of}")).weak()).on_hover_text("You played it several times; the cleanest try was kept.");
                     if ui.small_button("Keep all").clicked() {
                         self.rekeep(&id, None, false);
                     }
@@ -895,4 +906,12 @@ impl St {
             }
         });
     }
+}
+
+/// True when a part already has a recorded take on that lane.
+pub(crate) fn section_has_take(view: &crate::builder::View, sec: &str, lane: &str) -> bool {
+    if let Some(iv) = view.ideas.iter().find(|i| i.idea.section == sec) {
+        return iv.takes.iter().any(|t| t.0 == lane);
+    }
+    view.song.as_ref().is_some_and(|sv| sv.takes.iter().zip(sv.take_ids.iter()).any(|(t, (s, _))| s == sec && t.0 == lane))
 }

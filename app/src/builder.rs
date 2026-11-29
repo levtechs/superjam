@@ -35,6 +35,8 @@ pub enum Job {
     /// song change, `then_loop` is the section to loop again.
     Undo { then_loop: Option<String> },
     Redo,
+    /// Saves the song as a sound file, from the sound already prepared for playing.
+    Export(PathBuf),
     /// Put back a built-in part the person had put their own take in place of.
     PutPart { section: String, lane: String },
 }
@@ -572,6 +574,13 @@ impl Builder {
                     self.send(Event::CanRedo(None));
                     self.send(Event::Called { name: "redo".into(), text, is_error });
                 }
+                Ok(Job::Export(path)) => {
+                    let (text, is_error) = match self.export(&path) {
+                        Ok(t) => (t, false),
+                        Err(e) => (format!("Could not save the song: {e:#}."), true),
+                    };
+                    self.send(Event::Called { name: "export".into(), text, is_error });
+                }
                 Ok(Job::Keep(job)) => {
                     if self.redo.take().is_some() {
                         self.send(Event::CanRedo(None));
@@ -783,7 +792,7 @@ impl Builder {
 
     fn look_inner(&mut self) {
         self.activity();
-        let st = match self.ctx.session.load() {
+        let mut st = match self.ctx.session.load() {
             Ok(s) => s,
             Err(e) => return self.problem(format!("could not read the session: {e:#}")),
         };
@@ -806,10 +815,40 @@ impl Builder {
         };
         // With a song, the song is what plays, always; a selected section is only a loop range.
         self.whole = song.as_ref().is_some_and(|s| !s.order.is_empty());
+        // A song of several parts opens playing through, not stuck in the loop it was left on.
+        if self.key.is_empty() && st.loop_cfg.section.is_some() && song.as_ref().is_some_and(|s| s.order.len() > 1) {
+            let _ = self.ctx.session.update(|s| {
+                s.loop_cfg.section = None;
+                Ok(())
+            });
+            st.loop_cfg.section = None;
+        }
         let key = if self.whole { format!("{}|song {}", blocks_key(&st), song.as_ref().map(|s| s.rev).unwrap_or(0)) } else { structure_key(&st) };
         let same = key == self.key;
         if std::env::var_os("SJ_TRACE").is_some() {
             eprintln!("look: song rev {:?}, same {same}, key {key}", song.as_ref().map(|s| s.rev));
+        }
+        // Opening a project: show the song at once and let the sound follow.
+        if let (true, Some(s), true) = (self.whole, &song, self.key.is_empty()) {
+            if self.whole_loops.as_ref().map(|w| w.0) != Some(s.rev) {
+                if let Some(sv) = self.song_view(s) {
+                    let frames = (sv.total_s * render::RATE as f64) as usize;
+                    let ph = Arc::new(Loops {
+                        rate: render::RATE,
+                        frames: 1,
+                        bpm: sv.sections.first().map(|x| x.tempo).unwrap_or(120.0),
+                        beats: 0.0,
+                        tracks: vec![kit::Stem { l: vec![0.0], r: vec![0.0] }; SOURCES.len()],
+                        about: String::new(),
+                    });
+                    if let Ok(mut view) = self.view(&st, &ph, song.as_ref(), "opening") {
+                        let r = render::RATE as f64;
+                        view.frames = frames;
+                        view.range = view.section.as_ref().and_then(|id| sv.sections.iter().find(|x| &x.id == id)).map(|x| ((x.start_s * r) as usize, (((x.start_s + x.dur_s) * r) as usize).min(frames)));
+                        self.send(Event::Updated { view });
+                    }
+                }
+            }
         }
         let loops = match (self.whole, &song) {
             (true, Some(s)) => self.whole_song(s),
@@ -844,6 +883,34 @@ impl Builder {
             }
             Err(e) => self.problem(format!("{e:#}")),
         }
+    }
+
+    /// Writes the song through its blocks to a sound file, at a steady loudness.
+    fn export(&mut self, path: &std::path::Path) -> anyhow::Result<String> {
+        let dir = self.ctx.session.dir.clone();
+        let song = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song yet: keep an idea first"))?;
+        let st = self.ctx.session.load()?;
+        let loops = self.whole_song(&song)?;
+        let setup = self.ctx.setup(&st)?;
+        let r = render::mix::render(&loops, &setup, None, 1, true)?;
+        let (x, _gain, _before, _after, _limited) = song::balance::to_loudness(&r.audio, render::RATE, -16.0, -1.0);
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        render::sources::write_wav(path, &x, render::RATE)?;
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let secs = x.l.len() as f64 / render::RATE as f64;
+        let mut text = format!("The song is saved as \"{name}\" ({}:{:02}). \"Show the file\" opens its folder.", (secs / 60.0) as u32, (secs % 60.0) as u32);
+        // Say when not everything is in the file.
+        if let Some(solo) = st.solo.as_ref().filter(|s| !s.is_empty()) {
+            text.push_str(&format!(" Only the {} is in it, because it is soloed.", crate::widgets::target_title(solo).to_lowercase()));
+        } else {
+            let muted: Vec<String> = st.mute.iter().map(|t| crate::widgets::target_title(t).to_lowercase()).collect();
+            if !muted.is_empty() {
+                text.push_str(&format!(" Left out because muted: {}.", muted.join(", ")));
+            }
+        }
+        Ok(text)
     }
 
     /// Every part of the whole song, ready to play through the blocks.
@@ -1026,7 +1093,8 @@ impl Builder {
                     more = format!("It is {} long and repeats under the {word}'s {}. {more}", bars(take.bars), bars(had));
                 }
                 if let Some((n, of)) = take.pass {
-                    more = format!("You played it {of} times; pass {n}, the cleanest, is used. {more}");
+                    let nth = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"].get(n.saturating_sub(1) as usize).copied().unwrap_or("last");
+                    more = format!("You played it {of} times; your {nth} try was the cleanest, so that one is used. {more}");
                 }
                 let before = song.rev;
                 let saved = song::store::save(&dir, song, &format!("the human added a {lane} take to {id}"))?;
@@ -1412,7 +1480,9 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
         },
         "get_faust_doc" => "read the manual".to_string(),
         "get_guide" => "read the guide".to_string(),
+        "set_slider" if blk.trim().is_empty() => "moved a block's slider".to_string(),
         "set_slider" => format!("moved the slider of{blk}"),
+        "set_option" if blk.trim().is_empty() => "changed a block's setting".to_string(),
         "set_option" => format!("changed a setting of{blk}"),
         "move_block" => format!("reordered the blocks ({})", blk.trim()),
         "remove_block" => format!("removed the block{blk}"),

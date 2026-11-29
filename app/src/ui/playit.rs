@@ -66,14 +66,23 @@ impl St {
     /// The button in the Song tab's header row, shown while a section is looping.
     pub(super) fn playit_button(&mut self, ui: &mut Ui, view: &View) {
         let Some(sec) = view.section.clone() else { return };
+        self.playit_button_for(ui, &sec);
+    }
+
+    /// The same, for a given part: learning it loops it.
+    pub(super) fn playit_button_for(&mut self, ui: &mut Ui, sec: &str) {
+        let sec = sec.to_string();
         if ui.button("Play a part myself").on_hover_text("Shows a part of this section as chords and tab, so you can learn it and play it yourself in place of the built-in one.").clicked() {
             let mut p: PlayIt = ui.data(|d| d.get_temp(id())).unwrap_or_default();
             if p.section != sec {
                 p = PlayIt::default();
-                p.section = sec;
+                p.section = sec.clone();
             }
             p.open = true;
             ui.data_mut(|d| d.insert_temp(id(), p));
+            if self.view.as_ref().and_then(|v| v.section.as_deref()) != Some(sec.as_str()) {
+                self.select(Some(sec.clone()));
+            }
         }
     }
 

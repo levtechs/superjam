@@ -108,6 +108,10 @@ pub struct St {
     pub(crate) view_range: (Option<(usize, usize)>, bool),
     /// A panel to bring to the front (or open) after this frame.
     pub(crate) want_panel: Option<Tab>,
+    /// The panels open in the window, for the Panels menu.
+    pub(crate) open_tabs: Vec<Tab>,
+    /// "Back to the song" was pressed in a part's tab.
+    pub(crate) want_close_part: bool,
     /// A panel arrangement to switch to after this frame.
     want_layout: Option<String>,
     /// The song timeline's zoom and scroll.
@@ -116,6 +120,8 @@ pub struct St {
     pub(crate) last_export: Option<PathBuf>,
     /// What Redo would bring back.
     pub redo: Option<String>,
+    /// The song is being saved to a file.
+    pub saving: bool,
     /// How many times the engine stopped by itself at the song's end, as last seen.
     ends_seen: u64,
     /// Go to the home page after this frame.
@@ -179,6 +185,8 @@ pub struct App {
     /// The home page is showing.
     pub home: bool,
     home_ui: home::Home,
+    /// The person has been in a project this time (so "Back to …" means something).
+    visited: bool,
 }
 
 impl App {
@@ -274,6 +282,7 @@ impl App {
             styled: false,
             home: false,
             home_ui: home::Home::default(),
+            visited: false,
             st: St {
                 project,
                 want_project: None,
@@ -311,10 +320,13 @@ impl App {
                 seq_done: 0,
                 view_range: (None, false),
                 want_panel: None,
+                open_tabs: Vec::new(),
+                want_close_part: false,
                 want_layout: None,
                 tl: song::Timeline::default(),
                 last_export: None,
                 redo: None,
+                saving: false,
                 ends_seen: 0,
                 want_home: false,
                 reset_layout: false,
@@ -343,23 +355,48 @@ impl App {
             return;
         }
         if matches!(tab, Tab::Section(_)) {
+            // One part at a time, as a tab beside the Song, at full size.
+            self.close_part();
             if let Some(at) = self.dock.find_tab(&Tab::Song) {
-                self.dock[at.surface].split_below(at.node, 0.5, vec![tab]);
+                let (surface, node) = (at.surface, at.node);
+                if let Some(leaf) = self.dock[surface][node].get_leaf_mut() {
+                    leaf.tabs.push(tab);
+                    leaf.active = egui_dock::TabIndex(leaf.tabs.len() - 1);
+                }
+                self.dock.set_focused_node_and_surface(egui_dock::NodePath { surface, node });
                 return;
             }
         }
         self.dock.push_to_focused_leaf(tab);
     }
 
+    /// Closes the open part tab, if there is one, and shows the Song.
+    fn close_part(&mut self) {
+        let open: Vec<Tab> = self.dock.iter_all_tabs().map(|(_, t)| t.clone()).filter(|t| matches!(t, Tab::Section(_))).collect();
+        for t in open {
+            if let Some(at) = self.dock.find_tab(&t) {
+                let _ = self.dock.remove_tab(at);
+            }
+        }
+        if let Some(at) = self.dock.find_tab(&Tab::Song) {
+            let _ = self.dock.set_active_tab(at);
+        }
+    }
+
     /// The start page: new project, the open one, and every project as a card.
     fn home_page(&mut self, ui: &mut Ui) {
         let projects = sj::session::projects();
         let current = self.st.project.clone();
-        let action = egui::CentralPanel::default().show(ui, |ui| self.home_ui.ui(ui, &projects, Some(current.as_path()))).inner;
+        let back = if self.visited { Some(current.as_path()) } else { None };
+        let action = egui::CentralPanel::default().show(ui, |ui| self.home_ui.ui(ui, &projects, back)).inner;
         let ctx = ui.ctx().clone();
         match action {
-            Some(home::HomeAction::Back) => self.home = false,
+            Some(home::HomeAction::Back) => {
+                self.home = false;
+                self.visited = true;
+            }
             Some(home::HomeAction::Open(dir)) => {
+                self.visited = true;
                 if dir == self.st.project {
                     self.home = false;
                 } else {
@@ -367,7 +404,10 @@ impl App {
                 }
             }
             Some(home::HomeAction::New(name)) => match sj::session::new_project(&name) {
-                Ok(dir) => self.open_project(&ctx, dir),
+                Ok(dir) => {
+                    self.visited = true;
+                    self.open_project(&ctx, dir)
+                }
                 Err(e) => self.home_ui.notice = format!("Could not make the project: {e:#}"),
             },
             None => {}
@@ -395,6 +435,7 @@ impl App {
             self.st.import_file(&p);
         }
         let ctx = ui.ctx().clone();
+        self.st.open_tabs = self.dock.iter_all_tabs().map(|(_, t)| t.clone()).collect();
         self.st.jam.learning = playit::open_section(&ctx);
         if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
             self.st.toggle_play();
@@ -423,6 +464,9 @@ impl App {
             self.dock = layout(&name);
             self.st.settings.layout = Some(name);
             crate::settings::save(&self.st.settings);
+        }
+        if std::mem::take(&mut self.st.want_close_part) {
+            self.close_part();
         }
         if let Some(tab) = self.st.want_panel.take() {
             self.open_panel(tab);
@@ -622,6 +666,8 @@ impl St {
     pub fn working(&self) -> Option<&'static str> {
         if self.jam.keeping {
             Some("Keeping…")
+        } else if self.saving {
+            Some("Saving the song…")
         } else if self.busy > 0 {
             Some("Working…")
         } else if self.builder.working.load(std::sync::atomic::Ordering::Relaxed) {
@@ -704,7 +750,10 @@ impl St {
                             back_to_guitar = true;
                         }
                     }
-                    let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part");
+                    if name == "export" {
+                        self.saving = false;
+                    }
+                    let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part" | "export");
                     let pending = if own { Pending::default() } else { self.pending.pop_front().unwrap_or_default() };
                     if !is_error {
                         let can_undo = matches!(name.as_str(), "remove_block" | "reject" | "move_block" | "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song");
@@ -743,7 +792,14 @@ impl St {
                                             self.jam.again_other = other;
                                         }
                                     }
-                                    format!("Undone: {w}.{more}")
+                                    match w.strip_prefix("Discarded ").or_else(|| w.strip_prefix("discarded ")) {
+                                        Some(rest) => {
+                                            let mut c = rest.chars();
+                                            let rest = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+                                            format!("{} is back.{more}", rest.trim_end_matches('.'))
+                                        }
+                                        None => format!("Undone: {}.{more}", w.trim_end_matches('.')),
+                                    }
                                 }
                                 None => first,
                             },
@@ -755,6 +811,12 @@ impl St {
                             _ => first,
                         };
                         let first = if back_to_guitar { format!("{first} \"Keep as\" is back on Guitar.") } else { first };
+                        // Either way can be swapped straight after: Undo, then K goes the other way.
+                        let first = if name == "keep" && !is_error && first.starts_with("Added on top of") {
+                            format!("{first} Meant a new idea? Press Undo, then K.")
+                        } else {
+                            first
+                        };
                         self.say(first, is_error);
                     }
                 }
@@ -992,7 +1054,7 @@ impl St {
             if howl {
                 ui.label(RichText::new("These speakers sit next to that microphone. Hearing yourself through them howls: plug in headphones or an audio interface first.").small().color(DRAFT));
             }
-            ui.label(RichText::new("No sound? Open the Mac's Audio MIDI Setup and set the device to 48000 Hz.").weak().small());
+            ui.label(RichText::new("No sound? Pick another output above, or check the Mac's own sound settings.").weak().small());
             if s != self.settings {
                 let new_output = s.output != self.settings.output;
                 let new_input = s.input != self.settings.input || s.input_channel != self.settings.input_channel;
@@ -1109,6 +1171,18 @@ impl St {
                 let (bar, _) = self.bar_at(at);
                 let t = at.max(0.0) as u64;
                 ui.label(RichText::new(format!("bar {:<3} {}:{:02}", bar.floor() as i64, t / 60, t % 60)).monospace()).on_hover_text("Where the playhead is.");
+                // What Play does, in one word or two; while looping, a click plays the song on through.
+                if v.whole {
+                    let looping = v.section.as_ref().map(|id| song::section_label(v, id));
+                    let (text, tip) = match &looping {
+                        Some(name) => (RichText::new(format!("Looping {name}")).color(BRAND).strong(), "Play goes round this part. Click to play the song on through instead."),
+                        None => (RichText::new("Song").weak(), "Play plays the song through. Click a part's name in Song (or Loop on an idea) to loop it."),
+                    };
+                    if ui.add(egui::Button::new(text).frame(false)).on_hover_text(tip).clicked() && looping.is_some() {
+                        self.select(None);
+                        self.say("Playing the song on through (the loop is off).", false);
+                    }
+                }
             }
             let mut tempo_note: Option<String> = None;
             if let Some(v) = &self.view {
@@ -1159,8 +1233,10 @@ impl St {
             self.sound_menu(ui);
             ui.separator();
             ui.menu_button("Panels", |ui| {
+                ui.label(RichText::new("Open panels are highlighted. Click one to bring it forward or open it.").weak().small());
                 for (tab, label) in [(Tab::Song, "Song"), (Tab::Jam, "Jam"), (Tab::Drums, "Drums"), (Tab::Blocks, "Blocks"), (Tab::Mixer, "Mixer"), (Tab::Agents, "Agents")] {
-                    if ui.button(label).clicked() {
+                    let open = self.open_tabs.contains(&tab);
+                    if ui.selectable_label(open, label).clicked() {
                         self.want_panel = Some(tab);
                         ui.close();
                     }

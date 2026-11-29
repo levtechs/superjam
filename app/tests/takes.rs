@@ -94,7 +94,8 @@ fn a_take_can_be_changed_copied_and_taken_off() {
         },
         None,
     );
-    wait(&mut h, "the verse to loop", |a| a.st.view.as_ref().map(|v| v.section.as_deref() == Some("verse") && v.song.is_some()).unwrap_or(false));
+    // A song of several parts opens playing through (no part looped).
+    wait(&mut h, "the song to show", |a| a.st.view.as_ref().map(|v| v.song.as_ref().is_some_and(|s| !s.take_ids.is_empty())).unwrap_or(false));
     h.state_mut().as_mut().unwrap().show(Tab::Song);
     h.step();
 

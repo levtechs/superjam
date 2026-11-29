@@ -393,7 +393,9 @@ impl St {
         let name = self.view.as_ref().map(|v| St::section_title(v, section)).unwrap_or_else(|| section.to_string());
         let mut c = name.chars();
         let name = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
-        format!("{name}: {what}")
+        let what = what.trim_end();
+        let stop = if what.ends_with(['.', '!', '?']) { "" } else { "." };
+        format!("{name}: {what}{stop}")
     }
 
     /// Works out the new beat off the window's thread and sends it.

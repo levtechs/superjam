@@ -146,7 +146,7 @@ impl St {
                 if self.tl.px_per_s > 0.0 && ui.small_button("Fit").on_hover_text("Shows the whole song.").clicked() {
                     self.tl = Timeline::default();
                 }
-                ui.label(RichText::new("Pinch to zoom, swipe to scroll").weak().small());
+                ui.label(RichText::new("Pinch to zoom, swipe to scroll. Drag a part's name to move it; right-click it for more.").weak().small());
             });
         });
         ui.add_space(2.0);
@@ -166,6 +166,10 @@ impl St {
         };
         let looped = view.section.as_deref() == Some(id);
         ui.horizontal(|ui| {
+            if ui.button("Back to the song").on_hover_text("Closes this part and shows the whole song.").clicked() {
+                self.want_close_part = true;
+            }
+            ui.separator();
             ui.label(RichText::new(section_label(&view, id)).strong());
             ui.label(RichText::new(format!("{} bars · {:.0} bpm", sec.bars, sec.tempo)).weak());
             if ui.add(egui::Button::new("Loop").selected(looped)).on_hover_text("Play goes round this part. Click again to play the song on through.").clicked() {
@@ -175,11 +179,9 @@ impl St {
                 self.select(Some(id.to_string()));
                 self.want_panel = Some(Tab::Drums);
             }
-            if looped {
-                self.playit_button(ui, &view);
-            }
+            self.playit_button_for(ui, id);
         });
-        let h = (ui.available_height() * 0.45).clamp(140.0, 360.0);
+        let h = (ui.available_height() * 0.5).clamp(160.0, 460.0);
         ui.allocate_ui(vec2(ui.available_width(), h), |ui| self.timeline(ui, &view, &song, Some(id)));
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -202,7 +204,11 @@ impl St {
         let path = std::path::absolute(&path).unwrap_or(path);
         let _ = std::fs::create_dir_all(self.project.join("exports"));
         self.last_export = Some(path.clone());
-        self.call_say("export_song_wav", json!({ "path": path.display().to_string() }), format!("The song is saved as \"{}\". \"Show the file\" opens its folder.", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+        if self.builder.jobs.send(crate::builder::Job::Export(path)).is_ok() {
+            self.busy += 1;
+            self.saving = true;
+            self.say("Saving the song…", false);
+        }
     }
 
     /// The song (or one part of it, `only`) drawn in time, with a row per player.
@@ -274,7 +280,13 @@ impl St {
             let h = egui::Rect::from_min_max(egui::pos2(x0 + 1.0, rect.top() + 1.0), egui::pos2(x1 - 1.0, rect.top() + name_h - 2.0));
             lp.rect_filled(h, 3.0, if looped { dim(BRAND, 0.8) } else { v.faint_bg_color });
             let title = section_label(view, &s.id);
-            let name = if x1 - x0 > 110.0 { format!("{title}  {} bars", s.bars) } else { title };
+            // Orange means one thing only: this part is looping.
+            let name = match (looped, x1 - x0 > 150.0, x1 - x0 > 110.0) {
+                (true, true, _) => format!("{title}  {} bars · looping", s.bars),
+                (true, false, _) => format!("{title} · looping"),
+                (false, _, true) => format!("{title}  {} bars", s.bars),
+                _ => title,
+            };
             lp.with_clip_rect(h).text(h.left_center() + vec2(5.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(11.0), if looped { Color32::from_gray(20) } else { v.text_color() });
             lp.line_segment([egui::pos2(x0, rect.top()), egui::pos2(x0, rect.bottom())], Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color));
             if view.song_draft.as_ref().is_some_and(|d| d.sections.contains(&s.id)) {
@@ -400,6 +412,57 @@ impl St {
         let at = resp.interact_pointer_pos();
         let in_lanes = at.is_some_and(|p| lanes.contains(p));
         let sec_at = |t: f64| song.sections.iter().find(|s| t >= s.start_s && t < s.start_s + s.dur_s).map(|s| s.id.clone());
+        // Drag a part's name along the top to move it in the song.
+        let drag_key = egui::Id::new("song-drag-part");
+        if only.is_none() && song.order.len() == song.sections.len() {
+            if resp.drag_started() {
+                let origin = ui.input(|i| i.pointer.press_origin());
+                if let Some(o) = origin.filter(|o| lanes.contains(*o) && o.y < rect.top() + name_h) {
+                    let t = t_of(o.x);
+                    if let Some(i) = song.sections.iter().position(|s| t >= s.start_s && t < s.start_s + s.dur_s) {
+                        ui.data_mut(|d| d.insert_temp(drag_key, i));
+                    }
+                }
+            }
+            if let Some(from) = ui.data(|d| d.get_temp::<usize>(drag_key)) {
+                // Where it would land: before the part under the pointer, or after it past its middle.
+                let px = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x).unwrap_or(lanes.left());
+                let t = t_of(px);
+                let mut to = song.sections.len();
+                for (k, s) in song.sections.iter().enumerate() {
+                    if t < s.start_s + s.dur_s * 0.5 {
+                        to = k;
+                        break;
+                    }
+                }
+                let edge_t = song.sections.get(to).map(|s| s.start_s).unwrap_or(song.total_s);
+                let x = lanes.left() + ((edge_t - tl.left_s) as f32) * pps;
+                let p = ui.painter_at(rect);
+                p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(3.0, BRAND));
+                let label = section_label(view, &song.sections[from].id);
+                p.text(egui::pos2(px + 8.0, rect.top() + 4.0), egui::Align2::LEFT_TOP, format!("move {label} here"), egui::FontId::proportional(12.0), BRAND);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if resp.drag_stopped() {
+                    ui.data_mut(|d| d.remove::<usize>(drag_key));
+                    if to != from && to != from + 1 {
+                        let mut order = song.order.clone();
+                        let moved = order.remove(from);
+                        let at = if to > from { to - 1 } else { to };
+                        order.insert(at, moved);
+                        let where_ = match song.sections.get(to) {
+                            Some(s) => format!("before {}", section_label(view, &s.id)),
+                            None => "to the end".to_string(),
+                        };
+                        self.call_undo("set_song", json!({ "order": order }), format!("Moved {label} {where_}."), None);
+                    }
+                    return;
+                }
+                if !resp.dragged() {
+                    ui.data_mut(|d| d.remove::<usize>(drag_key));
+                }
+                return;
+            }
+        }
         if resp.double_clicked() && in_lanes {
             if let Some(id) = at.filter(|p| p.y < rect.top() + head).and_then(|p| sec_at(t_of(p.x))) {
                 self.open_section(&id);
@@ -416,7 +479,15 @@ impl St {
                     self.toggle_loop(&id);
                 }
             } else {
-                let _ = self.remote.send(Msg::Seek((t * rate) as usize));
+                // A click outside the looped part ends the loop: the song plays on from there.
+                let f = (t * rate) as usize;
+                if let Some((lo, hi)) = self.view_range.0 {
+                    if f < lo || f >= hi {
+                        self.select(None);
+                        self.say("Playing on through from there (the loop is off).", false);
+                    }
+                }
+                let _ = self.remote.send(Msg::Seek(f));
             }
         }
         // A part's own menu (right-click its name or anywhere in it).

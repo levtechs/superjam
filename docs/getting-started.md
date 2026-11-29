@@ -27,7 +27,19 @@ python3 tools/install.py --plugin   # /Applications/SuperJam.app, `superjam` and
 Then open SuperJam from Applications, Spotlight or Launchpad, or type `superjam`. The app carries its own
 sound-code compiler, so it no longer needs this repository; it needs Node (`node` on the Mac) and the data
 folder. Leave out `--plugin` to keep your opencode config as it is. Opening a project by double-clicking its
-folder in Finder does not work yet; use the project menu in the top bar, or `superjam "Name.sj"`.
+folder in Finder does not work yet; use the start page, **File > Open recent**, or `superjam "Name.sj"`.
+
+SuperJam opens on its **start page**: your recent projects and the demo songs as cards, and **New project**.
+Click the SuperJam logo in the top bar to come back to it.
+
+## The top bar
+
+From the left, as in SuperBrick: the logo (start page), **File** (new project, open recent, export, Show in
+Finder), **Undo** and **Redo** (Cmd+Z, Shift+Cmd+Z), back to the start, **Play/Pause** (Space), where the
+playhead is, the tempo, **Listen**, **Keep** (K), **Sound**, **Panels**, **Layout** and **Theme**.
+
+- **Panels**: close any panel with the x on its tab; bring it back from here.
+- **Layout**: **Default**, **Jam** (the tape and ideas big) or **Song** (the timeline big).
 
 ## 2. Hear the practice drummer
 
@@ -66,7 +78,11 @@ On the idea's card:
 - **Drummer** and **Bass**: click another one. They change at once.
 - **Tempo wrong?**: if the tempo was read wrongly, the other likely tempos are one click away. This happens
   most with a recording made without the drummer playing, so jam along with the drummer when you can.
-- **Undo** (bottom right, or Cmd+Z) takes back the last change. After a keep it also puts **Keep as** back, so pressing K again keeps the same phrase the same way.
+- **Loop** on the card plays just that idea round and round; click it again to play on through. **Open** gives
+  the idea its own tab.
+- Keeping never starts or switches the music by itself. Your first idea becomes the loop; later ones wait until
+  you press **Loop** on their card.
+- **Undo** (top left, or Cmd+Z) takes back the last change, **Redo** brings it back. After a keep it also puts **Keep as** back, so pressing K again keeps the same phrase the same way.
 
 ## 5. Shape the drums
 
@@ -90,7 +106,8 @@ Then ask in plain words. Things that work now:
   The agent writes a **block**: one effect with one slider. It appears in the **Blocks** panel as a draft. Move
   the slider, switch **Hear** to **Without** to compare, then **Keep** or **Discard**.
 - "Write a song from idea A: intro, verse, chorus, a bridge, and an ending."
-  A banner says what changed. **Hear the song**, then **Keep song changes** or **Undo song changes**.
+  A banner says what changed. **Hear the song** (plays it from the start), then **Keep song changes** or
+**Undo song changes**.
 - "Make a bass line from my guitar take." "Read this recording and tell me the chords."
 - "Match the guitar tone of this recording: /path/to/file.wav." This gets the family of a sound, not a clone.
 - "Play the whole song from the bridge." "Stop." "Loop the chorus."
@@ -102,15 +119,20 @@ The agent cannot hear. It works from measurements and pictures of the sound, so 
 
 The **Song** tab shows the whole song on a timeline: every part, the drums, bass, your takes. Each bar's chord is written under the part names.
 
-- **Play the whole song**, or click a part's name to loop just that part.
-- **Order**: move parts earlier or later, repeat one, take one out.
+- **Play** plays the song from the playhead. **Click a part's name** to loop just that part; click it again to
+  play on through. Click below the names to move the playhead.
+- **Pinch** to zoom in on the timeline, **swipe with two fingers** to move along it; **Fit** shows it all again.
+- **M** and **S** on each row silence that instrument, or play only it.
+- **Double-click a part's name** (or right-click it, **Open it**) to work on that part in its own tab below the
+  song: its own timeline, Loop, its Drums and **Play a part myself**, as a subbuild works in SuperBrick.
+- **Right-click a part** to move it earlier or later, play it twice, take it out of the song, or add a part.
 - **Export** writes a WAV into the project's `exports` folder.
 - **Click one of your takes** on the timeline to change it: which bar it starts at, how long it plays, whether
   it repeats, how much of its start to skip, its level. You can also copy it to another part or take it off.
-- **Play a part myself** shows a part the agent wrote (bass, lead, keys or guitar) as a chord chart and tab.
+- **Play a part myself** (in a part's own tab) shows a part the agent wrote (bass, lead, keys or guitar) as a chord chart and tab.
   It can silence the built-in player while you play along, and then use your take in its place.
 
-Every change in this tab can be taken back with **Undo** (bottom right, or Cmd+Z).
+Every change in this tab can be taken back with **Undo** (top left, or Cmd+Z).
 
 ### Songs to open first
 
@@ -120,8 +142,8 @@ Four songs the agent wrote overnight can be added to the project list:
 python3 tools/demo_projects.py
 ```
 
-An empty project then offers them on its first screen ("Or look at a finished song first:"). They are also
-under the project name (top left) in **Open another**, as "Demo - ...". The one called
+They are on the start page under "Songs to open first", and an empty project offers them too. They are also in
+**File > Open recent**, as "Demo - ...". The one called
 "Two Bars of Sunday (your takes)" is built around two of your own recordings. Nothing is overwritten if you
 run the command twice.
 
