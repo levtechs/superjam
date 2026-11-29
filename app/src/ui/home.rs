@@ -208,7 +208,9 @@ impl Home {
         let title = one_line(&painter, &name, FontId::proportional(15.0), visuals.strong_text_color(), width);
         painter.galley(Pos2::new(x, tile.max.y + 10.0), title, visuals.strong_text_color());
         let ms = p.changed.duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let mut meta = crate::widgets::ago(ms);
+        // An example song is not the person's work: when it was touched means nothing to them.
+        let demo = p.dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(DEMO));
+        let mut meta = if demo { "example song".to_string() } else { crate::widgets::ago(ms) };
         if let Some((_, Some(t))) = thumb {
             let n = t.blocks.len();
             let s = t.seconds.round() as u64;

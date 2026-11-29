@@ -122,6 +122,9 @@ pub struct St {
     pub(crate) last_export: Option<PathBuf>,
     /// What Redo would bring back.
     pub redo: Option<String>,
+    /// What the last Undo took back, and what a Redo is bringing back (to name them).
+    undid: Option<String>,
+    redoing: Option<String>,
     /// The song is being saved to a file.
     pub saving: bool,
     /// How many times the engine stopped by itself at the song's end, as last seen.
@@ -329,6 +332,8 @@ impl App {
                 tl: song::Timeline::default(),
                 last_export: None,
                 redo: None,
+                undid: None,
+                redoing: None,
                 saving: false,
                 ends_seen: 0,
                 want_home: false,
@@ -652,7 +657,8 @@ impl St {
         };
         if self.builder.jobs.send(Job::Redo).is_ok() {
             self.busy += 1;
-            self.say(format!("Bringing back {what}…"), false);
+            self.redoing = Some(what.clone());
+            self.say(format!("Bringing back: {what}…"), false);
         }
     }
 
@@ -706,6 +712,7 @@ impl St {
             return;
         };
         if self.builder.jobs.send(Job::Undo { then_loop }).is_ok() {
+            self.undid = Some(what.trim_end_matches('.').to_string());
             self.say(format!("Taking back: {what}…"), false);
             self.busy += 1;
             self.rewind = true;
@@ -778,7 +785,7 @@ impl St {
                     self.push_all();
                 }
                 Event::CanRedo(what) => {
-                    self.redo = what;
+                    self.redo = what.map(|w| self.undid.clone().unwrap_or(w));
                 }
                 Event::CanUndo(what) => {
                     self.undo = what.map(|w| (w, None));
@@ -819,12 +826,22 @@ impl St {
                         } else if name == "undo" || name == "put_part" {
                             self.undo = None;
                         }
+                        // A Redo can be undone again, under the same name.
+                        if name == "redo" {
+                            if let Some(w) = self.redoing.clone() {
+                                self.undo = Some((w, None));
+                            }
+                        }
                     }
                     // Slider and level writes are routine; only say so when they fail.
                     let routine = matches!(name.as_str(), "set_slider" | "set_option" | "set_mix") && pending.say.is_none();
                     if is_error || !routine {
                         let first = text.lines().find(|l| !l.starts_with("Since your last call") && !l.trim().is_empty()).unwrap_or("").to_string();
                         // Tool answers are written for agents; say these two the way a person would.
+                        let first = match (name.as_str(), is_error, self.redoing.take()) {
+                            ("redo", false, Some(w)) => format!("Redone: {w}."),
+                            _ => first,
+                        };
                         let first = match (name.as_str(), is_error) {
                             ("accept_song", false) => "Kept the song changes.".to_string(),
                             ("reject_song", false) => "Song changes undone. The song is as it was before.".to_string(),
@@ -1286,7 +1303,9 @@ impl St {
                 widgets::meter(ui, [self.jam_level(), self.jam_level()], 46.0).on_hover_text("Input level");
             }
             let keep_tip = if live { "Keeps the phrase you just played (K). Shift+K keeps it the other way: as a new idea, or on the idea that loops." } else { "Switch on Listen and play: then K keeps the phrase you just played." };
-            if ui.add_enabled(live && !self.jam.keeping, egui::Button::new("Keep  K")).on_hover_text(keep_tip).clicked() {
+            // The Jam panel has its own Keep button, which says where the phrase goes; this one is
+            // only for when Jam is closed.
+            if !self.open_tabs.contains(&Tab::Jam) && ui.add_enabled(live && !self.jam.keeping, egui::Button::new("Keep  K")).on_hover_text(keep_tip).clicked() {
                 self.keep_as(false);
             }
             self.sound_menu(ui);

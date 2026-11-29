@@ -875,6 +875,22 @@ impl Builder {
             });
             st.loop_cfg.section = None;
         }
+        // A solo is for listening closely in the moment; left on, the project would open with
+        // most of the band silent and no reason on screen.
+        if self.key.is_empty() && st.solo.as_ref().is_some_and(|x| !x.is_empty()) {
+            let _ = self.ctx.session.update(|s| {
+                s.solo = None;
+                Ok(())
+            });
+            st.solo = None;
+        }
+        // Undo works across a restart for the song itself: its versions are on disk.
+        if self.key.is_empty() && self.undo_keep.is_none() && self.undo_song.is_none() && self.undo_chains.is_empty() {
+            if let Some(parent) = song.as_ref().map(|s| s.parent).filter(|&p| p > 0) {
+                self.undo_song = Some(parent);
+                self.send(Event::CanUndo(Some("the last change to the song (from before you opened it)".into())));
+            }
+        }
         let key = if self.whole { format!("{}|song {}", blocks_key(&st), song.as_ref().map(|s| s.rev).unwrap_or(0)) } else { structure_key(&st) };
         let same = key == self.key;
         if std::env::var_os("SJ_TRACE").is_some() {
@@ -1265,9 +1281,9 @@ impl Builder {
         if sec.drums.is_none() != idea.band.grooves.is_empty() || groove_of(&sec.drums) != idea.band.grooves.first().map(|g| g.id.clone()) {
             new.drums = sec.drums.clone();
             if let Some(g) = groove_of(&sec.drums).and_then(|id| idea.band.grooves.iter().find(|g| g.id == id).cloned()) {
-                if band.grooves.iter().all(|x| x.id != g.id) {
-                    band.grooves.push(g);
-                }
+                // The drummer the person chose stays first, where its chip was.
+                band.grooves.retain(|x| x.id != g.id);
+                band.grooves.insert(0, g);
             }
             stays.push("drummer");
         }
@@ -1275,9 +1291,8 @@ impl Builder {
         if idea.lane != "bass" && (sec.bass.is_none() != idea.band.bass.is_empty() || style_of(&sec.bass) != idea.band.bass.first().map(|b| b.name.clone())) {
             new.bass = sec.bass.clone();
             if let Some(b) = style_of(&sec.bass).and_then(|n| idea.band.bass.iter().find(|b| b.name == n).cloned()) {
-                if band.bass.iter().all(|x| x.name != b.name) {
-                    band.bass.push(b);
-                }
+                band.bass.retain(|x| x.name != b.name);
+                band.bass.insert(0, b);
             }
             stays.push("bass");
         }
