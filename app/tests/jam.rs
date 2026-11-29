@@ -163,7 +163,8 @@ fn a_phrase_becomes_an_idea_and_a_second_part_goes_on_top() {
         let v = app(&h).st.view.as_ref().unwrap();
         let g = &v.ideas[0].idea.band.grooves;
         assert!(g.len() >= 2, "more than one drummer is offered");
-        (format!("{} 2", g[1].style.split('/').next().unwrap()), v.ideas[0].groove.clone())
+        // The chips say how each drummer plays ("rock, busy").
+        (v.ideas[0].groove_words[1].0.clone(), v.ideas[0].groove.clone())
     };
     h.get_by_label(&label).click();
     h.step();

@@ -57,6 +57,7 @@ impl St {
                 let _ = self.remote.send(Msg::Seek(a));
             }
         }
+        self.sel_want = Some(id.clone());
         let _ = self.builder.jobs.send(crate::builder::Job::Select(id));
     }
 

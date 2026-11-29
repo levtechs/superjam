@@ -108,6 +108,8 @@ pub struct St {
     pub(crate) view_range: (Option<(usize, usize)>, bool),
     /// A panel to bring to the front (or open) after this frame.
     pub(crate) want_panel: Option<Tab>,
+    /// A loop choice the person made that the background thread has not shown back yet.
+    pub(crate) sel_want: Option<Option<String>>,
     /// The panels open in the window, for the Panels menu.
     pub(crate) open_tabs: Vec<Tab>,
     /// "Back to the song" was pressed in a part's tab.
@@ -320,6 +322,7 @@ impl App {
                 seq_done: 0,
                 view_range: (None, false),
                 want_panel: None,
+                sel_want: None,
                 open_tabs: Vec::new(),
                 want_close_part: false,
                 want_layout: None,
@@ -367,7 +370,37 @@ impl App {
                 return;
             }
         }
-        self.dock.push_to_focused_leaf(tab);
+        // Back where it belongs: beside a panel of its own group (the top: Song, Jam, Drums; the
+        // bottom: Blocks; the side: Mixer, Agents), not over whatever had the focus.
+        let group: &[Tab] = match tab {
+            Tab::Song | Tab::Jam | Tab::Drums | Tab::Loop | Tab::Section(_) => &[Tab::Song, Tab::Jam, Tab::Drums, Tab::Loop],
+            Tab::Blocks => &[Tab::Blocks, Tab::Mixer, Tab::Agents],
+            Tab::Mixer | Tab::Agents => &[Tab::Mixer, Tab::Agents, Tab::Blocks],
+        };
+        for g in group {
+            if let Some(at) = self.dock.find_tab(g) {
+                let (surface, node) = (at.surface, at.node);
+                if let Some(leaf) = self.dock[surface][node].get_leaf_mut() {
+                    leaf.tabs.push(tab);
+                    leaf.active = egui_dock::TabIndex(leaf.tabs.len() - 1);
+                }
+                self.dock.set_focused_node_and_surface(egui_dock::NodePath { surface, node });
+                return;
+            }
+        }
+        // None of its group is open: give it its own area.
+        let root = egui_dock::NodeIndex::root();
+        match tab {
+            Tab::Song | Tab::Jam | Tab::Drums | Tab::Loop | Tab::Section(_) => {
+                self.dock.main_surface_mut().split_above(root, 0.55, vec![tab]);
+            }
+            Tab::Blocks => {
+                self.dock.main_surface_mut().split_below(root, 0.55, vec![tab]);
+            }
+            Tab::Mixer | Tab::Agents => {
+                self.dock.main_surface_mut().split_right(root, 0.72, vec![tab]);
+            }
+        }
     }
 
     /// Closes the open part tab, if there is one, and shows the Song.
@@ -625,6 +658,28 @@ impl St {
 
     /// Tells the engine the loop range the view has (after the view changed).
     fn sync_range(&mut self) {
+        // A click the background thread has not caught up with yet stays on screen and in the engine.
+        if let Some(want) = self.sel_want.clone() {
+            let caught_up = self.view.as_ref().map(|v| v.section == want).unwrap_or(true);
+            if caught_up {
+                self.sel_want = None;
+            } else if let Some(v) = self.view.as_mut() {
+                let rate = v.rate.max(1) as f64;
+                let found = match (&want, &v.song) {
+                    (Some(id), Some(song)) => song.sections.iter().find(|s| &s.id == id).cloned(),
+                    _ => None,
+                };
+                if want.is_none() || found.is_some() {
+                    v.range = found.as_ref().map(|s| ((s.start_s * rate) as usize, (((s.start_s + s.dur_s) * rate) as usize).min(v.frames)));
+                    v.section = want;
+                    if let Some(s) = &found {
+                        v.bpm = s.tempo;
+                    }
+                } else {
+                    self.sel_want = None;
+                }
+            }
+        }
         let Some(v) = self.view.as_ref() else { return };
         let want = (v.range, v.whole);
         if want != self.view_range {
@@ -783,13 +838,15 @@ impl St {
                                             self.jam.kept.pop();
                                             self.kept_mark = false;
                                         }
-                                        // "Keep as" and the place go back to what they were, so K keeps it the same way again.
+                                        // "Keep as" goes back to what it was, and K now keeps it the other way:
+                                        // on top if it had become a new idea, a new idea if it had gone on top.
                                         if let Some((lane, other)) = self.jam.last_keep.take() {
                                             if self.jam.lane != lane && lane < jam::LANES.len() {
                                                 self.jam.lane = lane;
                                                 more = format!(" \"Keep as\" is on {} again.", jam::LANES[lane].1);
                                             }
-                                            self.jam.again_other = other;
+                                            self.jam.again_other = !other;
+                                            more.push_str(" K now keeps it the other way.");
                                         }
                                     }
                                     match w.strip_prefix("Discarded ").or_else(|| w.strip_prefix("discarded ")) {
@@ -812,8 +869,10 @@ impl St {
                         };
                         let first = if back_to_guitar { format!("{first} \"Keep as\" is back on Guitar.") } else { first };
                         // Either way can be swapped straight after: Undo, then K goes the other way.
-                        let first = if name == "keep" && !is_error && first.starts_with("Added on top of") {
+                        let first = if name == "keep" && !is_error && (first.starts_with("Added on top of") || first.starts_with("Kept your")) {
                             format!("{first} Meant a new idea? Press Undo, then K.")
+                        } else if name == "keep" && !is_error && first.starts_with("New idea") && self.jam.last_keep.is_some_and(|(_, o)| o == false) && self.view.as_ref().is_some_and(|v| v.ideas.len() > 1 && v.section.is_some()) {
+                            format!("{first} Meant it on top of the looping idea? Press Undo, then K.")
                         } else {
                             first
                         };
@@ -1719,6 +1778,12 @@ impl St {
     }
 
     fn mixer_panel(&mut self, ui: &mut Ui) {
+        // A mixer reads as rows of faders; in a wide panel it stays compact on the left.
+        let size = egui::vec2(ui.available_width().min(460.0), ui.available_height());
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| self.mixer_body(ui));
+    }
+
+    fn mixer_body(&mut self, ui: &mut Ui) {
         let Some(view) = self.view.clone() else { return };
         // Always in view, above the rows that scroll.
         ui.horizontal(|ui| {
@@ -1938,4 +2003,9 @@ fn tried_words(what: &str) -> Option<String> {
     let (first, rest) = what.split_once(' ')?;
     let verb = VERBS.iter().find(|(past, _)| *past == first)?.1;
     Some(format!("{verb} {rest}"))
+}
+
+/// A drum style's name in plain words ("New Orleans", "hip hop").
+pub(crate) fn style_word(style: &str) -> String {
+    jam::style_name(style)
 }

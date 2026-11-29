@@ -480,6 +480,28 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
             }
         }
     }
+    // Played along with the band (a known bar line): a phrase of 4 bars whose last note rings
+    // into a fifth bar is a 4-bar phrase. When the last bar holds only a note or two, all in its
+    // first beat, keep it again without that bar.
+    if opts.bar_line.is_some() && !opts.exact {
+        let bars = k.selection.bars.unwrap_or(0);
+        if let (true, Some(start), Some(g)) = (bars >= 3 && bars % 2 == 1, k.selection.bar_start, k.analysis.grid.as_ref()) {
+            let bpb = opts.beats_per_bar.max(1) as f64;
+            let last = g.time_of((start + bars as i64 - 1) as f64 * bpb);
+            let spill: Vec<f64> = k.analysis.onsets.iter().map(|o| o.time).filter(|&t| t > last - 0.04).collect();
+            if spill.len() <= 2 && spill.iter().all(|&t| t < last + g.period * 1.1) {
+                let mut o2 = opts.clone();
+                o2.exact = true;
+                o2.best_pass = false;
+                let from = (k.offset + k.selection.start - 0.05).max(0.0);
+                if let Ok(t2) = keep(audio, rate, (from, k.offset + last - 0.01), &o2, session) {
+                    if t2.bars + 1 == bars {
+                        return Ok(t2);
+                    }
+                }
+            }
+        }
+    }
     // Everything that was selected, as played, so it can be kept again another way.
     let played: Vec<f32> = {
         let a = (k.selection.start * rate as f64).max(0.0) as usize;

@@ -661,8 +661,8 @@ impl St {
             ui.label(RichText::new("Drummer").weak());
             for (n, g) in iv.idea.band.grooves.iter().enumerate() {
                 let on = iv.groove.as_deref() == Some(g.id.as_str());
-                let chip = format!("{} {}", style_name(g.style.split('/').next().unwrap_or("groove")), n + 1);
-                if ui.selectable_label(on, chip.as_str()).on_hover_text(format!("A real drummer's take, recorded at {:.0} bpm. {}", g.bpm, g.why)).clicked() && !on {
+                let (chip, hint) = iv.groove_words.get(n).cloned().unwrap_or_else(|| (format!("{} {}", style_name(g.style.split('/').next().unwrap_or("groove")), n + 1), format!("A real drummer's take, recorded at {:.0} bpm.", g.bpm)));
+                if ui.selectable_label(on, chip.as_str()).on_hover_text(hint).clicked() && !on {
                     self.call_undo("set_drums", json!({"section": id, "groove": g.id}), format!("{name}: the drummer now plays \"{chip}\"."), then_loop.clone());
                 }
             }
@@ -868,7 +868,7 @@ pub(crate) fn unreadable_chord(chords: &str) -> Option<String> {
 }
 
 /// A groove style as a person would write it.
-fn style_name(style: &str) -> String {
+pub(crate) fn style_name(style: &str) -> String {
     match style {
         "neworleans" => "New Orleans".to_string(),
         "hiphop" => "hip hop".to_string(),

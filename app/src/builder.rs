@@ -226,6 +226,61 @@ pub struct IdeaView {
     pub own_bass: bool,
     /// Recorded takes in it: (lane, take id, bars long).
     pub takes: Vec<(String, String, f64)>,
+    /// For each suggested groove: a short name ("rock, busy") and a sentence about it.
+    pub groove_words: Vec<(String, String)>,
+}
+
+/// Plain names for a set of grooves, saying what tells them apart.
+pub fn groove_words(grooves: &[jam::GrooveChoice]) -> Vec<(String, String)> {
+    let Ok(ix) = song::perform::index() else { return grooves.iter().map(|g| (g.style.clone(), String::new())).collect() };
+    let infos: Vec<Option<&band::index::FileInfo>> = grooves.iter().map(|g| ix.find(&g.id)).collect();
+    let mut dens: Vec<f32> = infos.iter().flatten().map(|f| f.density).collect();
+    dens.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mid = dens.get(dens.len() / 2).copied().unwrap_or(1.0).max(0.01);
+    let feats: Vec<Vec<&'static str>> = infos
+        .iter()
+        .map(|f| {
+            let Some(f) = f else { return vec![] };
+            let mut v = Vec::new();
+            if f.half_time_share > 0.5 {
+                v.push("half time");
+            }
+            if f.ride_share > 0.5 {
+                v.push("on the ride");
+            }
+            if f.swing > 0.25 {
+                v.push("swung");
+            }
+            if f.density > mid * 1.2 {
+                v.push("busy");
+            } else if f.density < mid * 0.83 {
+                v.push("sparse");
+            }
+            if f.ghost_share > 0.3 {
+                v.push("ghost notes");
+            }
+            if f.tom_rate > 0.25 {
+                v.push("toms");
+            }
+            if v.is_empty() {
+                v.push("steady");
+            }
+            v
+        })
+        .collect();
+    let style = |g: &jam::GrooveChoice| crate::ui::style_word(g.style.split('/').next().unwrap_or("groove"));
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (i, g) in grooves.iter().enumerate() {
+        // The first feature no other choice has, else the first one.
+        let pick = feats[i].iter().find(|w| feats.iter().enumerate().all(|(j, o)| j == i || !o.contains(w))).or(feats[i].first()).copied().unwrap_or("steady");
+        let mut name = format!("{}, {pick}", style(g));
+        if out.iter().any(|(n, _)| n == &name) {
+            name = format!("{name} {}", i + 1);
+        }
+        let all = feats[i].join(", ");
+        out.push((name, format!("A real drummer's take ({}), recorded at {:.0} bpm: {all}. It plays at your idea's tempo.", style(g), g.bpm)));
+    }
+    out
 }
 
 #[derive(Clone, Default)]
@@ -616,12 +671,9 @@ impl Builder {
                         Err(e) => (format!("Not changed: {e:#}."), true),
                     };
                     if !is_error {
-                        // The take's sound file was written again, so an older version of the song
-                        // would not fit it: nothing before this can be taken back.
-                        self.undo_keep = None;
-                        self.undo_song = None;
-                        self.undo_chains.clear();
-                        self.send(Event::CanUndo(None));
+                        self.redo = None;
+                        self.send(Event::CanRedo(None));
+                        self.send(Event::CanUndo(Some(format!("the new reading of idea {}", section.to_uppercase()))));
                     }
                     self.look();
                     self.send(Event::Called { name: "keep".into(), text, is_error });
@@ -1184,6 +1236,7 @@ impl Builder {
     fn rekeep(&mut self, section: &str, bpm: Option<f64>, best_pass: bool) -> anyhow::Result<String> {
         let dir = self.ctx.session.dir.clone();
         let mut ideas = jam::load_ideas(&dir);
+        let ideas_before = ideas.clone();
         let i = ideas.iter().position(|i| i.section == section).context("that idea is gone")?;
         let idea = ideas[i].clone();
         let played = render::sources::load_wav_mono(&dir.join(&idea.take.played_file), render::RATE)?;
@@ -1238,6 +1291,11 @@ impl Builder {
         }
         ideas[i] = jam::Idea { take, band, layers: vec![], ..idea };
         jam::save_ideas(&dir, &ideas)?;
+        // The new reading is written to new files, so the old version of the song still fits
+        // the old ones: Undo puts the idea back as it was.
+        self.undo_keep = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before, new_idea: None, loop_before: None });
+        self.undo_song = None;
+        self.undo_chains.clear();
         self.rev = None;
         Ok(says)
     }
@@ -1271,6 +1329,7 @@ impl Builder {
                     own_drums: sec.drums.as_ref().map(|d| d.groove.as_deref().unwrap_or("").is_empty()).unwrap_or(false),
                     own_bass: sec.bass.as_ref().map(|b| b.style.as_deref().unwrap_or("").is_empty()).unwrap_or(false),
                     takes: sec.takes.iter().map(|t| (t.lane.clone(), t.id.clone(), t.len_bars.unwrap_or(sec.bars as f64))).collect(),
+                    groove_words: groove_words(&idea.band.grooves),
                     idea,
                 });
             }
