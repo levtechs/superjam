@@ -1176,13 +1176,21 @@ impl St {
                     let mut keys: Vec<&str> = view.ideas.iter().filter(|o| o.idea.section != id && o.idea.take.key_sure >= 0.5).map(|o| o.idea.take.key.as_str()).collect();
                     keys.sort();
                     let common = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]);
-                    let odd = common.filter(|k| *k != take.key && take.key_sure >= 0.5);
+                    let odd = common.filter(|k| !crate::builder::keys_close(k, &take.key) && take.key_sure >= 0.5);
                     ui.label(format!("{} bar{} · {:.0} bpm ·", iv.bars, if iv.bars == 1 { "" } else { "s" }, iv.tempo));
                     match odd {
                         Some(k) => {
                             ui.label(RichText::new(&take.key).color(DRAFT)).on_hover_text(format!(
                                 "Your other ideas are in {k}. They can still go in one song (the band follows each idea's own chords), but going from one to the other will change key."
                             ));
+                            if ui
+                                .add_enabled(!self.busy(), egui::Button::new(format!("Move to {k}")).small())
+                                .on_hover_text("Moves this idea's chords and your recorded playing to that key (the timing stays). Undo puts it back.")
+                                .clicked()
+                            {
+                                let name = super::song::idea_title(&id);
+                                self.call_undo("set_key", serde_json::json!({ "section": id, "key": k }), format!("{name} now plays in {k}. Your recorded playing was moved to match; its timing is unchanged."), None);
+                            }
                         }
                         None => {
                             ui.label(&take.key);

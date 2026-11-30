@@ -190,7 +190,7 @@ impl St {
                 continue;
             }
             if let Some(i) = view.ideas.iter().find(|i| &i.idea.section == id) {
-                if let Some(sig) = key_sig(&i.idea.take.key) {
+                if let Some(sig) = crate::builder::key_sig(&i.idea.take.key) {
                     keyed.push((id.clone(), i.idea.take.key.clone(), sig));
                 }
             }
@@ -204,7 +204,7 @@ impl St {
         }
         let main_key = kc.iter().fold(None::<&(u8, String, usize)>, |best, e| if best.is_none_or(|b| e.2 > b.2) { Some(e) } else { best }).map(|e| (e.0, e.1.clone()));
         let odd_key: Vec<(String, String)> = match &main_key {
-            Some((m, _)) if kc.len() > 1 => keyed.iter().filter(|k| k.2 != *m).map(|k| (k.0.clone(), k.1.clone())).collect(),
+            Some((_, mk)) if kc.len() > 1 => keyed.iter().filter(|k| !crate::builder::keys_close(&k.1, mk)).map(|k| (k.0.clone(), k.1.clone())).collect(),
             _ => Vec::new(),
         };
         if odd.is_empty() && odd_key.is_empty() {
@@ -236,7 +236,15 @@ impl St {
                 if ui.small_button("Hear the change").on_hover_text("Plays the song from just before that part.").clicked() {
                     self.hear_from(&id);
                 }
-                ui.label(RichText::new(format!("Fine if you like it; otherwise play it again in {m} and keep that.")).weak().small());
+                let label = format!("Move {name} to {m}");
+                if ui
+                    .add_enabled(!busy, egui::Button::new(label).small())
+                    .on_hover_text("Moves its chords, written notes and your recorded playing up or down to that key (the timing stays). Undo puts it back.")
+                    .clicked()
+                {
+                    self.call_undo("set_key", json!({ "section": id, "key": m }), format!("{name} now plays in {m}. Your recorded playing in it was moved to match; its timing is unchanged."), None);
+                }
+                ui.label(RichText::new("Or leave it, if you like the change.").weak().small());
             });
         }
     }
@@ -1250,26 +1258,3 @@ pub(crate) fn inst_title(name: &str) -> String {
     }
 }
 
-/// A key name ("E minor", "Bb major") as the tonic of its major key (0 = C), so relative keys match.
-fn key_sig(key: &str) -> Option<u8> {
-    let mut w = key.split_whitespace();
-    let note = w.next()?;
-    let minor = w.next().is_some_and(|m| m.starts_with("min"));
-    let mut ch = note.chars();
-    let base: i32 = match ch.next()?.to_ascii_uppercase() {
-        'C' => 0,
-        'D' => 2,
-        'E' => 4,
-        'F' => 5,
-        'G' => 7,
-        'A' => 9,
-        'B' => 11,
-        _ => return None,
-    };
-    let acc: i32 = ch.map(|c| match c {
-        '#' => 1,
-        'b' => -1,
-        _ => 0,
-    }).sum();
-    Some(((base + acc + if minor { 3 } else { 0 }).rem_euclid(12)) as u8)
-}

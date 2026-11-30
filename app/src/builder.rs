@@ -709,7 +709,7 @@ impl Builder {
                         self.send(Event::CanRedo(None));
                     }
                     let blocks = matches!(name.as_str(), "remove_block" | "reject" | "move_block");
-                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song" | "set_tempo");
+                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song" | "set_tempo" | "set_key");
                     let dir = self.ctx.session.dir.clone();
                     let chains_before = if blocks { self.ctx.session.load().ok().map(|s| s.chains) } else { None };
                     let song_before = if songs { song::store::load(&dir).ok().flatten().map(|s| s.rev) } else { None };
@@ -1985,7 +1985,7 @@ impl Builder {
                     let mine = key_sig(&take.key);
                     let mut keys: Vec<&str> = ideas.iter().filter(|i| i.section != id).map(|i| i.take.key.as_str()).collect();
                     keys.sort();
-                    if let Some(k) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]).filter(|k| mine.is_some() && key_sig(k) != mine) {
+                    if let Some(k) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]).filter(|k| mine.is_some() && !keys_close(k, &take.key)) {
                         says.push_str(&format!(" It is in {}; your other ideas are in {k}, so the key changes where they meet.", take.key));
                     }
                 }
@@ -2381,6 +2381,7 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
         "accept_song" => "kept the song changes".to_string(),
         "reject_song" => "undid the song changes".to_string(),
         "set_tempo" => "changed the tempo".to_string(),
+        "set_key" => "moved a part to another key".to_string(),
         "create_instrument" => format!("made a new sound{}: pick it at the top of a part's Sound list to try it, then keep it", sound_name(v)),
         "revise_instrument" => format!("changed the sound{}", sound_name(v)),
         "accept_instrument" => format!("kept the sound{}", sound_name(v)),
@@ -2524,6 +2525,15 @@ pub fn idea_or_part(id: &str) -> String {
 }
 
 /// A key's signature (0 to 11 sharps around the circle, as a pitch class of its major): E minor and G major are one.
+/// Two keys sound fine side by side when they are the same notes (E minor and G major) or one step apart on
+/// the circle of fifths (G major and D major share six of their seven notes). Unknown keys count as close.
+pub fn keys_close(a: &str, b: &str) -> bool {
+    match (key_sig(a), key_sig(b)) {
+        (Some(x), Some(y)) => matches!((x as i32 - y as i32).rem_euclid(12), 0 | 5 | 7),
+        _ => true,
+    }
+}
+
 pub fn key_sig(key: &str) -> Option<u8> {
     let mut w = key.split_whitespace();
     let note = w.next()?;
