@@ -76,8 +76,9 @@ little, and turns it into **idea A**, looping with a drummer and a bass player.
   If the idea already has your guitar chords and you play a melody over it, the melody goes on top as a lead;
   new chords become a new idea. Undo, then K, keeps it the other way, and the small "Keep somewhere else"
   menu beside Keep keeps the next phrase the other way at once (Shift+K does too).
-- Playing you did not keep is not lost when you close SuperJam or switch projects: it is saved with the project
-  and back on the tape next time you open it (the status line says so), so K or a drag still keeps it.
+- Playing you did not keep is not lost when you close SuperJam or switch projects, or even if it quits
+  suddenly: it is saved with the project a moment after each phrase and back on the tape next time you open it
+  (the status line says so), so K or a drag still keeps it.
   On the tape it is marked "from last time".
 - A part that plays more than once: click its second (or third) time on the Song timeline to loop that one;
   Move earlier/later then moves that copy, and the loop follows it. A part name cut short shows in full on hover.
@@ -124,8 +125,9 @@ Then ask in plain words. Things that work now:
   The agent writes a **block**: one effect with one slider. It appears in the **Blocks** panel as a draft. Move
   the slider, switch **Hear** to **Without** to compare, then **Keep** or **Discard**.
 - "Write a song from idea A: intro, verse, chorus, a bridge, and an ending."
-  A banner says what changed. **Hear the song** (plays it from the start), then **Keep song changes** or
-**Undo song changes**.
+  A banner says what changed (and warns when new chords go under playing you recorded). **Hear it: Before |
+  With the changes** plays the song as it was or as changed, from just before the first change, and the Song
+  timeline shows the chords of the one you hear. Then **Keep song changes** or **Undo song changes**.
 - "Make a bass line from my guitar take." "Read this recording and tell me the chords."
 - "Match the guitar tone of this recording: /path/to/file.wav." This gets the family of a sound, not a clone.
 - "Play the whole song from the bridge." "Stop." "Loop the chorus."
@@ -196,8 +198,9 @@ outro (or your own word); an idea keeps its card in Jam under its new name. Undo
 
 When parts were kept on different days they may not match. The Song tab then says so under its title: a part
 at another tempo gets a button that plays it at the song's tempo (recorded playing is stretched without
-changing its pitch, and Undo puts it back exactly), and a part in another key is named (E minor and G major
-count as the same key).
+changing its pitch, and Undo puts it back exactly), and a part whose chords are not in the song's key is named, with a button that
+moves it (band and recorded playing) by exactly the step that puts it in key. Keys that are the same notes or one
+step apart (E minor and G major, C and G) count as matching.
 
 ## 8. The mix
 
