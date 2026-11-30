@@ -892,6 +892,7 @@ impl St {
                     if name == "keep" {
                         self.jam.keeping = false;
                         self.jam.last_lead_auto = !is_error && text.contains("as a lead:");
+                        self.jam.last_replaced = !is_error && text.starts_with("Recorded your");
                         // A lead, a voice or a bass is the exception: the next thing kept is guitar
                         // again unless the person says otherwise.
                         if !is_error && self.jam.lane != 0 && !playit::is_open(ctx) {
@@ -925,7 +926,15 @@ impl St {
                                     let w = w.trim_end_matches('…').trim_end_matches('.').to_string();
                                     // A keep that was taken back: its stretch of the tape can be kept again.
                                     let mut more = String::new();
-                                    if w.starts_with("the new idea ") || w.ends_with("you just kept") {
+                                    if w.ends_with("you just kept") && std::mem::take(&mut self.jam.last_replaced) {
+                                        // A take recorded again, taken back: the old one is back; nothing to flip.
+                                        if self.kept_mark {
+                                            self.jam.again_for = self.jam.kept.pop().map(|(a, b, _)| (a, b));
+                                            self.kept_mark = false;
+                                        }
+                                        self.jam.last_keep = None;
+                                        more = " The old take is back.".to_string();
+                                    } else if w.starts_with("the new idea ") || w.ends_with("you just kept") {
                                         if self.kept_mark {
                                             self.jam.again_for = self.jam.kept.pop().map(|(a, b, _)| (a, b));
                                             self.kept_mark = false;

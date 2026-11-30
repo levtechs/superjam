@@ -36,6 +36,8 @@ const CARD_W: f32 = 384.0;
 pub struct JamSt {
     /// The part open in "Play a part myself": what is kept goes on it.
     pub learning: Option<String>,
+    /// "Record it again" on a take: (part, take id). The next keep on that part replaces it.
+    pub replace_take: Option<(String, String)>,
     /// "Keep as" and the place chosen for the last keep, so an Undo can put both back.
     pub last_keep: Option<(usize, bool)>,
     /// After such an Undo: the next keep goes the other way from the usual, as the undone one did.
@@ -48,6 +50,8 @@ pub struct JamSt {
     pub keep_over: Option<String>,
     /// The last keep was a melody put on top as a lead by itself.
     pub last_lead_auto: bool,
+    /// The last keep recorded a take again (its Undo brings the old take back, nothing to flip).
+    pub last_replaced: bool,
     /// The stretch of the tape that Undo just gave back: the flip is for that phrase only.
     pub again_for: Option<(u64, u64)>,
     pub lane: usize,
@@ -88,12 +92,14 @@ impl Default for JamSt {
         Self {
             strip_right: None,
             learning: None,
+            replace_take: None,
             last_keep: None,
             again_other: false,
             again_new: false,
             keep_explicit: false,
             keep_over: None,
             last_lead_auto: false,
+            last_replaced: false,
             again_for: None,
             lane: 0,
             genre: 0,
@@ -291,7 +297,7 @@ impl St {
         let other = other || (flip && same);
         let force_new = force_new && same;
         self.jam.last_keep = Some((self.jam.lane, other));
-        self.jam.keep_explicit = other || force_new;
+        self.jam.keep_explicit = other || force_new || self.jam.replace_take.is_some();
         self.jam.keep_over = if self.playing { view.section.clone() } else { None };
         let a = a.max(lo);
         let from = a.saturating_sub((2.0 * rate) as u64).max(lo);
@@ -326,7 +332,9 @@ impl St {
             None => (None, None, None, None),
         };
         // While a part is being learned ("Play a part myself"), what is kept is a take on that part.
-        let learning = self.jam.learning.clone().filter(|p| view.section.as_deref() == Some(p.as_str()));
+        // Recording a take again works like learning that part: what is kept goes on it.
+        let replacing = self.jam.replace_take.clone().filter(|(s, _)| view.section.as_deref() == Some(s.as_str()));
+        let learning = self.jam.learning.clone().or_else(|| replacing.as_ref().map(|r| r.0.clone())).filter(|p| view.section.as_deref() == Some(p.as_str()));
         // On top of the looping part only when it fits there (see `keep_target`).
         let lane = LANES[self.jam.lane.min(LANES.len() - 1)].0;
         let fits = onto.as_ref().is_some_and(|s| lane != "guitar" || !section_has_take(&view, s, lane));
@@ -376,7 +384,11 @@ impl St {
             loop_at,
             from_file: None,
             lead_if_line,
+            replace: replacing.map(|r| r.1),
         };
+        if job.replace.is_some() {
+            self.jam.replace_take = None;
+        }
         if self.builder.jobs.send(Job::Keep(Box::new(job))).is_ok() {
             self.busy += 1;
             self.jam.keeping = true;
@@ -418,6 +430,7 @@ impl St {
             onto: None,
             loop_at: None,
             from_file: Some(name.clone()),
+            replace: None,
             lead_if_line: false,
         };
         if self.builder.jobs.send(Job::Keep(Box::new(job))).is_ok() {

@@ -92,6 +92,8 @@ pub struct KeepJob {
     /// Guitar played over a part that already has guitar: a single-note line goes
     /// on top of `onto` as a lead, anything else becomes a new idea.
     pub lead_if_line: bool,
+    /// "Record it again": the take on `onto` that the new one replaces.
+    pub replace: Option<String>,
 }
 
 /// "a", "a and b", "a, b and c".
@@ -1438,6 +1440,13 @@ impl Builder {
                     more = format!("It sounded like you played at about {own:.0} bpm, but the {word} is at {:.0}: it was fitted to that. {more}", sec.tempo);
                 }
                 jam::layer(sec, &take, &lane)?;
+                // Played again to replace an earlier take: that one comes off (Undo brings it back).
+                let mut replaced = false;
+                if let Some(old) = job.replace.as_ref().filter(|o| **o != take.id) {
+                    let n = sec.takes.len();
+                    sec.takes.retain(|t| t.id != *old);
+                    replaced = sec.takes.len() < n;
+                }
                 let mut new_key = None;
                 if sec.chords.trim().is_empty() && lane == "guitar" && !take.single_line && !take.chords.trim().is_empty() {
                     sec.chords = refit_chords(&take.chords, take.bars.max(1), sec.bars.max(1), sec.meter[0].max(1) as u32);
@@ -1465,6 +1474,9 @@ impl Builder {
                 } else if take.bars < had {
                     more = format!("It repeats under the {word}'s {}. {more}", bars(had));
                 }
+                if replaced {
+                    more = format!("It replaces your earlier take (Undo brings that one back). {more}");
+                }
                 if let Some((n, of)) = take.pass {
                     let nth = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"].get(n.saturating_sub(1) as usize).copied().unwrap_or("last");
                     more = format!("Your {nth} try of {of} was the cleanest, so that one is used. {more}");
@@ -1484,7 +1496,11 @@ impl Builder {
                 }
                 jam::save_ideas(&dir, &ideas)?;
                 let shown = if tail_only { had } else { take.bars };
-                let said = if as_lead && is_idea {
+                let said = if replaced {
+                    let place = if is_idea { format!("idea {}", id.to_uppercase()) } else { format!("\"{id}\"") };
+                    more = more.replace("It replaces your earlier take (Undo brings that one back). ", "");
+                    format!("Recorded your {lane} in {place} again: {}. Undo brings the old take back.", bars(shown))
+                } else if as_lead && is_idea {
                     format!("Your melody went on top of idea {} as a lead: {}.", id.to_uppercase(), bars(shown))
                 } else if is_idea {
                     format!("Added on top of idea {}: {} of {lane}.", id.to_uppercase(), bars(shown))

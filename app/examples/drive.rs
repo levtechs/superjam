@@ -355,6 +355,14 @@ fn main() {
                     h.state_mut().as_mut().unwrap().open_panel(tab);
                     settle(&mut h, 0.4);
                 }
+                "take" => {
+                    // Opens a take's editor: `take PART TAKE-ID`.
+                    let mut w = rest.split_whitespace();
+                    let (Some(sec), Some(tk)) = (w.next(), w.next()) else { return Err("take needs a part and a take id".to_string()) };
+                    let ctx = h.ctx.clone();
+                    h.state_mut().as_mut().unwrap().edit_take(&ctx, sec, tk);
+                    settle(&mut h, 0.4);
+                }
                 "drop" => {
                     // A sound file dropped on the window.
                     let path = std::path::PathBuf::from(rest);

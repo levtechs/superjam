@@ -178,6 +178,22 @@ impl St {
                         .response
                         .on_hover_text("Puts the same recording into another part of the song as well.");
                     }
+                    if ui.button("Record it again").on_hover_text("Loops this part so you can play it again. Press K when you have it: the new take replaces this one (Undo brings this one back).").clicked() {
+                        let lane_at = super::jam::LANES.iter().position(|l| l.0 == t.lane).unwrap_or(0);
+                        self.jam.lane = lane_at;
+                        self.jam.replace_take = Some((sec.clone(), take.clone()));
+                        if self.view.as_ref().and_then(|v| v.section.clone()).as_deref() != Some(sec.as_str()) {
+                            self.select(Some(sec.clone()));
+                        }
+                        if !self.listening() {
+                            self.listen_switch(true);
+                        }
+                        if !self.playing {
+                            self.toggle_play();
+                        }
+                        self.say(format!("Looping {title}. Play your {name} again and press K: it replaces the old take (Undo brings it back)."), false);
+                        e.open = false;
+                    }
                     if ui.button("Take off").on_hover_text("Takes this recording out of this part. The recording itself stays in the project.").clicked() {
                         self.call_undo("remove_from_song", json!({"section": sec, "take": take}), format!("Took your {name} off {title}."), None);
                         e.open = false;
