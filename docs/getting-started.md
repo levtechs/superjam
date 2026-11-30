@@ -106,6 +106,8 @@ The **Drums** tab shows the looping idea's drums as a grid. Click a step to add 
 grooves in words ("half time shuffle"), use the one-click changes (Half time, Busier, Swing, ...), or switch
 on **Tap a beat** and play it in with F (kick), J (snare) and H (hi-hat). Hits you add are played the way that
 drummer plays, not like a machine.
+When the panel is too narrow for every bar's steps to be big enough to click, the grid shows two bars at a
+time ("Showing bars 1-2 / bars 3-4"); while playing it follows the playhead.
 
 ## 6. Bring in the agent
 
@@ -202,6 +204,7 @@ count as the same key).
 The **Mixer** has one level for each instrument, plus **Drums** (the whole kit) and **Everything**, in dB: drag a
 level, or click it and type a number. **M** silences
 a row; **S** plays only that row. Every Mixer change says what it did, and Undo takes it back.
+**Balance it for me** sets the instruments' levels against the drums in one step (one Undo puts them back).
 
 ## When something is wrong
 
