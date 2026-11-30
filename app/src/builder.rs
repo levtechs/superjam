@@ -581,7 +581,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.load_history();
         b.run(job_rx);
     })?;
@@ -649,6 +649,7 @@ struct Builder {
     redos: Vec<Redoable>,
     /// The Mixer as it was when a Mixer change began (see Job::MixMark).
     mix_before: Option<MixSnap>,
+    renames: Vec<(String, String)>,
     /// The undo history as last written to the project folder.
     history_saved: String,
     /// A keep's undo record, until the keep's answer gives it a name.
@@ -1004,6 +1005,9 @@ impl Builder {
                 let rev = now.rev;
                 let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), Some("human".to_string()));
                 anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the song could not be stepped back"));
+                if let Ok(Some(after)) = song::store::load(&dir) {
+                    self.follow(&now, &after);
+                }
                 if let Some(draft) = draft {
                     let p = song::draft::path(&dir);
                     match draft {
@@ -1066,6 +1070,28 @@ impl Builder {
 
     /// After a Redo the loop stays where the person left it; it moves only when the looped part
     /// is gone (or nothing loops and the redone change made a part to loop).
+    /// Ideas and the loop follow sections renamed between two song versions.
+    fn follow(&mut self, before: &song::Song, after: &song::Song) {
+        let map = jam::follow_renames(&self.ctx.session.dir, before, after);
+        self.renames = map.clone();
+        if map.is_empty() {
+            return;
+        }
+        let _ = self.ctx.session.update(|st| {
+            if let Some(cur) = st.loop_cfg.section.clone() {
+                if let Some((_, n)) = map.iter().find(|(o, _)| *o == cur) {
+                    st.loop_cfg.section = Some(n.clone());
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// A section id as it is called after the last rename that was followed.
+    fn renamed_to(&self, id: &str) -> String {
+        self.renames.iter().find(|(o, _)| o == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.to_string())
+    }
+
     fn loop_stays_or(&mut self, fallback: Option<String>) {
         let dir = self.ctx.session.dir.clone();
         let song = song::store::load(&dir).ok().flatten();
@@ -1101,8 +1127,13 @@ impl Builder {
             Redo::Song { before, rev, loop_after } => {
                 let now = song::store::load(&dir)?.map(|s| s.rev).unwrap_or(0);
                 anyhow::ensure!(now == before, "the song has changed since then");
+                let was = song::store::load(&dir).ok().flatten();
                 song::store::restore(&dir, rev)?;
                 let _ = song::draft::after_change(&dir, now, rev, "human");
+                if let (Some(was), Ok(Some(after))) = (was, song::store::load(&dir)) {
+                    self.follow(&was, &after);
+                }
+                let loop_after = loop_after.map(|l| self.renamed_to(&l));
                 self.loop_stays_or(loop_after);
                 Ok(Step::Song { before, draft: None })
             }
@@ -1633,11 +1664,11 @@ impl Builder {
                 jam::save_ideas(&dir, &ideas)?;
                 let shown = if tail_only { had } else { take.bars };
                 let said = if replaced {
-                    let place = if is_idea { format!("idea {}", id.to_uppercase()) } else { format!("\"{id}\"") };
+                    let place = if is_idea { idea_or_part(&id) } else { format!("\"{id}\"") };
                     more = more.replace("It replaces your earlier take (Undo brings that one back). ", "");
                     format!("Recorded your {lane} in {place} again: {}. Undo brings the old take back.", bars(shown))
                 } else if as_lead && is_idea {
-                    format!("Your melody went on top of idea {} as a lead: {}.", id.to_uppercase(), bars(shown))
+                    format!("Your melody went on top of {} as a lead: {}.", idea_or_part(&id), bars(shown))
                 } else if is_idea {
                     format!("Added on top of idea {}: {} of {lane}.", id.to_uppercase(), bars(shown))
                 } else {
@@ -2132,7 +2163,7 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
 
 /// What an agent changed in the song, in words a guitarist would use.
 pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String]) -> Vec<String> {
-    let name = |id: &str| if ideas.iter().any(|i| i == id) { format!("idea {}", id.to_uppercase()) } else { format!("\"{id}\"") };
+    let name = |id: &str| if ideas.iter().any(|i| i == id) { idea_or_part(id) } else { format!("\"{id}\"") };
     let mut out = vec![];
     let Some(old) = old else {
         let mut plays = vec![];
@@ -2247,4 +2278,9 @@ mod erased {
             serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
         }
     }
+}
+
+/// "idea A" for an idea kept under a letter; a named one (renamed to verse, say) by its name in quotes.
+pub fn idea_or_part(id: &str) -> String {
+    if id.chars().count() == 1 && id.chars().all(|c| c.is_ascii_lowercase()) { format!("idea {}", id.to_uppercase()) } else { format!("\"{id}\"") }
 }

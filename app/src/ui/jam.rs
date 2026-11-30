@@ -509,7 +509,7 @@ impl St {
     pub(super) fn keep_name(&self, id: &str) -> String {
         match &self.view {
             Some(v) => Self::section_title(v, id),
-            None => format!("idea {}", id.to_uppercase()),
+            None => crate::builder::idea_or_part(id),
         }
     }
 
@@ -766,7 +766,7 @@ impl St {
             }
             let r = band(*a, *b);
             p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(3.0, GOOD));
-            p.text(r.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("Idea {}", id.to_uppercase()), egui::FontId::proportional(10.0), GOOD);
+            p.text(r.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, super::song::idea_title(&id), egui::FontId::proportional(10.0), GOOD);
         }
         if let Some((a, b)) = self.jam.select {
             let r = band(a, b);
@@ -875,7 +875,7 @@ impl St {
         let id = iv.idea.section.clone();
         let take = &iv.idea.take;
         let looped = view.section.as_deref() == Some(id.as_str());
-        let name = format!("Idea {}", id.to_uppercase());
+        let name = super::song::idea_title(&id);
         let then_loop = looped.then(|| id.clone());
         ui.horizontal(|ui| {
             ui.label(RichText::new("Chords").weak());
@@ -1119,7 +1119,7 @@ impl St {
         let row = egui::Frame::group(ui.style()).fill(fill).stroke(edge).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
-                let title = ui.add(egui::Label::new(RichText::new(format!("Idea {}", id.to_uppercase())).strong().color(BRAND)).sense(egui::Sense::click()));
+                let title = ui.add(egui::Label::new(RichText::new(super::song::idea_title(&id)).strong().color(BRAND)).sense(egui::Sense::click()));
                 if title.on_hover_text("Shows this idea in full beside the list.").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.jam.focus = Some(id.clone());
                 }
@@ -1162,13 +1162,13 @@ impl St {
         let take = &iv.idea.take;
         let looped = view.section.as_deref() == Some(id.as_str());
         let edge = if looped { BRAND } else { ui.visuals().widgets.noninteractive.bg_stroke.color };
-        let _name = format!("Idea {}", id.to_uppercase());
+        let _name = super::song::idea_title(&id);
         let then_loop = looped.then(|| id.clone());
         let card = egui::Frame::group(ui.style()).stroke(Stroke::new(if looped { 1.5 } else { 1.0 }, edge)).show(ui, |ui| {
             ui.set_width(CARD_W);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let title = ui.add(egui::Label::new(RichText::new(format!("Idea {}", id.to_uppercase())).strong().color(BRAND)).sense(egui::Sense::click()));
+                    let title = ui.add(egui::Label::new(RichText::new(super::song::idea_title(&id)).strong().color(BRAND)).sense(egui::Sense::click()));
                     if title.on_hover_text("Click to loop this idea; double-click to open it in its own tab.").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.toggle_loop(&id);
                     }

@@ -62,7 +62,8 @@ pub fn defs() -> Vec<ToolDef> {
                     "meter": {"type": "string", "description": "e.g. 4/4, 3/4, 6/8, 12/8."},
                     "chords": {"type": "string", "description": "One entry per bar separated by '|', e.g. 'E | C#m | A | B'. Several chords in a bar share it evenly ('A B'); '.' holds the previous chord for a beat share ('C#m . . B' = three beats C#m, one B); '%' repeats the previous bar; 'N.C.' is no chord. The bars repeat when the list is shorter than the section. Names: C, Cm, C7, Cmaj7, Cm7, C9, C6, Csus4, Cdim, C5 (power chord), C/G (bass note)..."},
                     "copy_from": {"type": "string", "description": "An existing section id to copy everything from first."},
-                    "rename": {"type": "string", "description": "A new id for this section; the order follows."}
+                    "rename": {"type": "string", "description": "A new id for this section (one word, like verse or chorus-2); the order, the ideas and the loop follow."},
+                    "at": {"type": "integer", "description": "For a new section only: its place in the order, 1 for first (default: the end)."}
                 }),
                 &[],
             ),
@@ -403,6 +404,26 @@ fn change(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
         other => bail!("no song tool named '{other}'"),
     };
     let song = store::save(&ctx.session.dir, song, &note)?;
+    // A renamed section takes its idea (in ideas.json) and the loop with it.
+    if name == "set_section" {
+        if let Some(r) = s(a, "rename").filter(|r| *r != id) {
+            let mut ideas = jam::load_ideas(&ctx.session.dir);
+            if ideas.iter().any(|i| i.section == id) {
+                for i in &mut ideas {
+                    if i.section == id {
+                        i.section = r.clone();
+                    }
+                }
+                let _ = jam::save_ideas(&ctx.session.dir, &ideas);
+            }
+            let _ = ctx.session.update(|st| {
+                if st.loop_cfg.section.as_deref() == Some(id.as_str()) {
+                    st.loop_cfg.section = Some(r.clone());
+                }
+                Ok(())
+            });
+        }
+    }
     // Only what changed: the section that was touched, or the song line.
     let shown = s(a, "rename").filter(|r| !r.is_empty() && name == "set_section").unwrap_or(id.clone());
     let body = match song.section(&shown) {
@@ -600,8 +621,17 @@ fn set_section(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)>
         sec.id = id.to_string();
         let copied = if s(a, "copy_from").is_some() { format!("; copied from '{}' ({}; tempo {} bpm kept, set tempo to change it)", s(a, "copy_from").unwrap_or_default(), copied_text(Some(&sec)).trim_start_matches(": "), bpm(sec.tempo)) } else { String::new() };
         song.sections.push(sec);
-        song.order.push(id.to_string());
-        did.insert(0, format!("created section '{id}' and added it to the end of the order{copied}"));
+        let at = a.get("at").and_then(|v| v.as_u64()).map(|n| (n.max(1) as usize - 1).min(song.order.len()));
+        match at {
+            Some(i) => {
+                song.order.insert(i, id.to_string());
+                did.insert(0, format!("created section '{id}' and put it at place {} of the order{copied}", i + 1));
+            }
+            None => {
+                song.order.push(id.to_string());
+                did.insert(0, format!("created section '{id}' and added it to the end of the order{copied}"));
+            }
+        }
     } else if let Some(from) = s(a, "copy_from") {
         let src = song.section(&from).cloned().ok_or_else(|| anyhow!("no section '{from}' to copy. Sections: {}", ids(song)))?;
         let sec = sec_mut(song, id)?;
@@ -639,6 +669,9 @@ fn set_section(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)>
     }
     if let Some(r) = s(a, "rename") {
         if r != id {
+            if r.trim().is_empty() || r.chars().any(|c| c.is_whitespace() || c == '|') {
+                bail!("a section id is one word, like verse, chorus or chorus-2");
+            }
             if song.section(&r).is_some() {
                 bail!("there is already a section '{r}'");
             }

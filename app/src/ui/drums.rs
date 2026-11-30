@@ -383,7 +383,7 @@ impl St {
 
     fn section_name(&self, view: &View, id: &str) -> String {
         if view.ideas.iter().any(|i| i.idea.section == id) {
-            format!("idea {}", id.to_uppercase())
+            crate::builder::idea_or_part(id)
         } else {
             format!("\"{id}\"")
         }

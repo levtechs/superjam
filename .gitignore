@@ -10,3 +10,5 @@ node_modules
 /docs/video/*.mp4
 /docs/tour/*.mp4
 /docs/reviews/*/
+/undo.json
+/window.json

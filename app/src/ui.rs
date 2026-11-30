@@ -911,7 +911,7 @@ impl St {
 
     /// What a section of the song is called on screen.
     pub(crate) fn section_title(view: &View, id: &str) -> String {
-        if view.ideas.iter().any(|i| i.idea.section == id) { format!("idea {}", id.to_uppercase()) } else { format!("\"{id}\"") }
+        if view.ideas.iter().any(|i| i.idea.section == id) { crate::builder::idea_or_part(id) } else { format!("\"{id}\"") }
     }
 
     /// What is still being done for the person, if anything.

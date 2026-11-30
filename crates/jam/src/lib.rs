@@ -747,6 +747,41 @@ pub fn load_ideas(session: &Path) -> Vec<Idea> {
     std::fs::read_to_string(session.join("ideas.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// Sections renamed between two song versions (old id, new id): the same section, only its id changed.
+pub fn renamed(before: &song::Song, after: &song::Song) -> Vec<(String, String)> {
+    let blank = |s: &song::Section| song::Section { id: String::new(), ..s.clone() };
+    let mut out = vec![];
+    for b in &before.sections {
+        if after.section(&b.id).is_some() {
+            continue;
+        }
+        let bb = blank(b);
+        if let Some(a) = after.sections.iter().find(|a| before.section(&a.id).is_none() && blank(a) == bb) {
+            out.push((b.id.clone(), a.id.clone()));
+        }
+    }
+    out
+}
+
+/// After a song version change (Undo, Redo): ideas whose section was renamed follow it. Returns the renames.
+pub fn follow_renames(session: &Path, before: &song::Song, after: &song::Song) -> Vec<(String, String)> {
+    let map = renamed(before, after);
+    if !map.is_empty() {
+        let mut ideas = load_ideas(session);
+        let mut changed = false;
+        for i in &mut ideas {
+            if let Some((_, n)) = map.iter().find(|(o, _)| *o == i.section) {
+                i.section = n.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = save_ideas(session, &ideas);
+        }
+    }
+    map
+}
+
 pub fn save_ideas(session: &Path, ideas: &[Idea]) -> Result<()> {
     let tmp = session.join(format!("ideas.json.tmp{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string_pretty(ideas)?)?;

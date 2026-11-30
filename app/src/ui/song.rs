@@ -257,7 +257,48 @@ impl St {
             let title = if song.title == "Jam" || song.title.trim().is_empty() { sj::session::project_name(&self.project) } else { song.title.clone() };
             ui.label(RichText::new(&title).strong());
             let keys = view.ideas.iter().map(|i| i.idea.take.key_chord()).collect::<std::collections::BTreeSet<_>>().len();
-            ui.label(RichText::new(format!("{}{}:{:02} · {}{}", if keys > 1 { String::new() } else { format!("in {} · ", song.key) }, total / 60, total % 60, parts_text(&song), if song.ending == "fade" { " · fades out" } else { "" })).weak());
+            ui.label(RichText::new(format!("{}{}:{:02} · {}{}", if keys > 1 { String::new() } else { format!("in {} · ", song.key) }, total / 60, total % 60, parts_text(&song), "")).weak());
+            // How it starts and ends, in two clicks.
+            let busy = self.busy();
+            let first = song.order.first().cloned();
+            let last = song.order.last().cloned();
+            let mut add: Option<(String, String, usize, String)> = None;
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.menu_button("Add an intro or outro  \u{23f7}", |ui| {
+                    for (name, src, at, what) in [("intro", first.clone(), 1usize, "before everything"), ("outro", last.clone(), song.order.len() + 1, "after everything")] {
+                        let Some(src) = src else { continue };
+                        let taken = song.all.iter().any(|x| x == name);
+                        let srcl = section_label(&view, &src);
+                        let text = format!("An {name}: 4 bars of {srcl}, {what}");
+                        let r = ui.add_enabled(!taken, egui::Button::new(text));
+                        let r = if taken { r.on_disabled_hover_text(format!("There is already a part called {name}.")) } else { r.on_hover_text("A copy of that part's first 4 bars, band and your playing. Open it to change it; Undo takes it away.") };
+                        if r.clicked() {
+                            add = Some((name.to_string(), src, at, srcl));
+                            ui.close();
+                        }
+                    }
+                });
+                let now = match song.ending.as_str() { "fade" => "fades out", "stop" => "stops", _ => "rings out" };
+                ui.menu_button(format!("Ending: {now}  \u{23f7}"), |ui| {
+                    for (e, label, say) in [
+                        ("ring", "The last chord rings out", "The song now ends with its last chord ringing out."),
+                        ("fade", "It fades out", "The song now fades out over its last part."),
+                        ("stop", "It stops dead", "The song now stops dead after its last bar."),
+                    ] {
+                        if ui.add(egui::Button::new(label).selected(song.ending == e || (e == "ring" && !matches!(song.ending.as_str(), "fade" | "stop")))).clicked() {
+                            if song.ending != e {
+                                self.call_with("set_song", json!({ "ending": e }), super::Pending { say: Some(say.to_string()), undo: Some(("the ending change".to_string(), None)) });
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if let Some((name, src, at, srcl)) = add {
+                let bars = song.sections.iter().find(|x| x.id == src).map(|x| x.bars).unwrap_or(4).min(4);
+                let say = format!("Added an {name}: {bars} bars of {srcl}, {}. Click its name to hear it; open it to change it.", if name == "intro" { "before everything" } else { "after everything" });
+                self.call_with("set_section", json!({ "section": name, "copy_from": src, "bars": bars, "at": at }), super::Pending { say: Some(say), undo: Some((format!("adding the {name}"), None)) });
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy = self.busy();
                 if ui.add_enabled(!busy, egui::Button::new("Export")).on_hover_text("Saves the whole song, with every block, as a sound file in the project's folder.").clicked() {
@@ -272,7 +313,8 @@ impl St {
                 if self.tl.px_per_s > 0.0 && ui.small_button("Fit").on_hover_text("Shows the whole song.").clicked() {
                     self.tl = Timeline::default();
                 }
-                ui.label(RichText::new("Pinch to zoom, swipe to scroll. Double-click a part's name to open it, drag it to move it, right-click it for more.").weak().small());
+                let hint = "Pinch to zoom, swipe to scroll. Double-click a part's name to open it, drag it to move it, right-click it for more.";
+                ui.add(egui::Label::new(RichText::new(hint).weak().small()).truncate()).on_hover_text(hint);
             });
         });
         // A part that does not match the rest (tempo or key): said once, with a one-click fix for the tempo.
@@ -310,6 +352,39 @@ impl St {
             }
             if ui.add(egui::Button::new("Open it").small()).on_hover_text("Its own panel below: its notes, chords, sounds and takes.").clicked() {
                 self.open_section(&id);
+            }
+            let mut rename: Option<String> = None;
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.menu_button(RichText::new("Name it  \u{23f7}").small(), |ui| {
+                    ui.label(RichText::new("Call it:").weak());
+                    for n in ["intro", "verse", "chorus", "bridge", "solo", "outro"] {
+                        let taken = song.all.iter().any(|x| x == n);
+                        let pick = if taken { (2..10).map(|k| format!("{n}-{k}")).find(|c| !song.all.iter().any(|x| x == c)).unwrap_or_else(|| n.to_string()) } else { n.to_string() };
+                        if ui.button(&pick).clicked() {
+                            rename = Some(pick);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    let key = egui::Id::new(("rename-text", id.clone()));
+                    let mut t: String = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+                    let r = ui.add(egui::TextEdit::singleline(&mut t).hint_text("another name").desired_width(120.0));
+                    ui.data_mut(|d| d.insert_temp(key, t.clone()));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Name it").clicked() || enter) && !t.trim().is_empty() {
+                        rename = Some(t.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join("-"));
+                        ui.data_mut(|d| d.remove::<String>(key));
+                        ui.close();
+                    }
+                });
+            });
+            if let Some(n) = rename.filter(|n| *n != id) {
+                if song.all.iter().any(|x| *x == n) {
+                    self.say(format!("There is already a part called {n}. Pick another name."), true);
+                } else {
+                    let say = format!("{} is now called {n}.", cap_first(&name));
+                    self.call_with("set_section", json!({ "section": id, "rename": n }), super::Pending { say: Some(say), undo: Some((format!("naming {name} {n}"), None)) });
+                }
             }
         });
         if let Some((o, say, label, at)) = order {
@@ -1002,7 +1077,12 @@ pub(crate) fn cap_first(s: &str) -> String {
 
 /// What a part is called on the timeline.
 pub(crate) fn section_label(view: &View, id: &str) -> String {
-    if view.ideas.iter().any(|i| i.idea.section == id) { format!("Idea {}", id.to_uppercase()) } else { id.to_string() }
+    if view.ideas.iter().any(|i| i.idea.section == id) { idea_title(id) } else { id.to_string() }
+}
+
+/// An idea's title: "Idea A" for a letter, else its own name ("Verse").
+pub(crate) fn idea_title(id: &str) -> String {
+    if id.chars().count() == 1 { format!("Idea {}", id.to_uppercase()) } else { cap_first(id) }
 }
 
 /// "7 parts", or "7 parts, 11 in the order" when some are played more than once.
