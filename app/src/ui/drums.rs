@@ -800,7 +800,14 @@ impl St {
         if let Some(e) = edit {
             let mut edits = dv.part.edits.clone();
             edits.push(e.to_string());
-            self.drums_change(json!({"section": section, "edits": edits}), format!("drummer is now {e}"));
+            let what = match e {
+                "swing" => "the drummer swings now".to_string(),
+                "ride" => "the drummer plays the ride instead of the hi-hat now".to_string(),
+                "softer" => "the drummer plays more gently now".to_string(),
+                e => format!("the drummer plays {e} now"),
+            };
+            let say = band::edit::apply(&dv.base, e, dv.seed).and_then(|np| edit_words(&dv.base, &np)).map(|w| format!("{what}: {w}")).unwrap_or(what);
+            self.drums_change(json!({"section": section, "edits": edits}), say);
         }
         if let Some(c) = crash {
             self.drums_change(json!({"section": section, "crash": c}), if c { "crash at the start" } else { "no crash at the start" });
@@ -989,5 +996,47 @@ fn lit(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
         ui.add(egui::Button::new(RichText::new(label).color(Color32::from_gray(20)).strong()).fill(crate::widgets::BRAND))
     } else {
         ui.button(label)
+    }
+}
+
+/// What a one-click change did to the notes, counted per drum: "4 fewer hi-hat notes and 2 fewer kicks".
+/// None when the counts did not change (swing, softer, ...).
+fn edit_words(old: &Pattern, new: &Pattern) -> Option<String> {
+    use band::pattern::{Inst, INSTS};
+    let name = |i: Inst, n: i64| {
+        let one = match i {
+            Inst::Kick => "kick",
+            Inst::Snare => "snare note",
+            Inst::Hat => "hi-hat note",
+            Inst::Ride => "ride note",
+            Inst::Tom => "tom note",
+            Inst::Crash => "crash",
+            Inst::Pedal => "foot hi-hat note",
+        };
+        if n.abs() == 1 { one.to_string() } else { format!("{one}s") }
+    };
+    let count = |p: &Pattern, i: Inst| p.hits.iter().filter(|h| Inst::of(h.key) == Some(i)).count() as i64;
+    let mut parts = Vec::new();
+    let (mut fewer, mut more) = (false, false);
+    for i in INSTS {
+        let d = count(new, i) - count(old, i);
+        fewer |= d < 0;
+        more |= d > 0;
+        if d != 0 {
+            parts.push(format!("{} {} {}", d.abs(), if d < 0 { "fewer" } else { "more" }, name(i, d)));
+        }
+    }
+    let undo = match (fewer, more) {
+        (true, false) => "Undo puts them back",
+        (false, true) => "Undo takes them out",
+        _ => "Undo goes back",
+    };
+    match parts.len() {
+        0 => None,
+        1 => Some(format!("{}. {undo}", parts[0])),
+        _ => {
+            let last = parts.pop().unwrap();
+            Some(format!("{} and {last}. {undo}", parts.join(", ")))
+        }
     }
 }
