@@ -193,7 +193,7 @@ impl St {
             ui.label(RichText::new("Tempo").weak());
             let tkey = egui::Id::new(("part-tempo", id.as_str()));
             let mut tempo: f64 = ui.data(|d| d.get_temp(tkey)).unwrap_or(sec.tempo);
-            let r = ui.add(egui::DragValue::new(&mut tempo).range(40.0..=260.0).speed(0.5).fixed_decimals(0).suffix(" bpm")).on_hover_text("This part's own tempo. Drag, or double-click and type.");
+            let r = ui.add(egui::DragValue::new(&mut tempo).range(40.0..=260.0).speed(0.5).fixed_decimals(0).suffix(" bpm")).on_hover_text("This part's own tempo. Drag, or click it and type a number.");
             if r.changed() {
                 ui.data_mut(|d| d.insert_temp(tkey, tempo));
             }

@@ -332,6 +332,12 @@ impl St {
             }
             (None, true, true, _) if !fits => (known_bpm, bar_line, onto, loop_at),
             (None, true, true, _) => (known_bpm, bar_line, None, None),
+            // Guitar played alone while an idea with guitar is selected: a melody goes on top of it
+            // as a lead, at its tempo; chords become a new idea at their own tempo.
+            (None, false, false, Some(sec)) if lane == "guitar" && section_has_take(&view, &sec, "guitar") => {
+                lead_if_line = true;
+                (Some(view.bpm), None, Some(sec), None)
+            }
             // A lead, voice or bass played alone while an idea is selected goes on that idea, at its
             // tempo; `other` makes it an idea of its own.
             (None, false, false, Some(sec)) if lane != "guitar" => (Some(view.bpm), None, Some(sec), None),
@@ -458,7 +464,7 @@ impl St {
                 let flip = self.jam.again_other;
                 let target = if flip { if usual.is_some() { None } else { selected.clone() } } else { usual };
                 // Guitar over a looping part that already has guitar: decided once it is read.
-                let smart = !flip && lane == "guitar" && target.is_none() && self.playing && selected.is_some();
+                let smart = !flip && lane == "guitar" && target.is_none() && selected.as_ref().is_some_and(|id| self.playing || self.view.as_ref().is_some_and(|v| section_has_take(v, id, "guitar")));
                 let label = match (self.jam.keeping, lane, &target) {
                     (true, _, _) => "Keeping…".to_string(),
                     (false, "guitar", None) if smart => "Keep  (K)".to_string(),
@@ -481,7 +487,7 @@ impl St {
                 // Offer the other place.
                 match (&target, &selected) {
                     (Some(id), _) => {
-                        if ui.add_enabled(!self.jam.keeping, egui::Button::new("as a new idea").small()).on_hover_text("Keeps the phrase as an idea of its own instead. Shift+K.").clicked() {
+                        if ui.add_enabled(!self.jam.keeping, egui::Button::new("or: as a new idea").small()).on_hover_text("Keeps the phrase as an idea of its own instead. Shift+K.").clicked() {
                             if flip {
                                 self.jam.again_other = false;
                                 self.keep_as(false);
@@ -496,7 +502,7 @@ impl St {
                         if smart {
                             ui.label(RichText::new(format!("chords: a new idea · a melody: on top of {}", self.keep_name(id))).weak().small());
                         }
-                        let other = if smart { "always on top".to_string() } else { format!("on top of {}", self.keep_name(&id)) };
+                        let other = if smart { "or: always on top".to_string() } else { format!("or: on top of {}", self.keep_name(&id)) };
                         if ui.add_enabled(!self.jam.keeping, egui::Button::new(other).small()).on_hover_text("Adds the phrase to this idea instead, at the idea's tempo, whatever it is. Shift+K.").clicked() {
                             if flip {
                                 self.jam.again_other = false;

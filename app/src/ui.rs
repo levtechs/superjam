@@ -1331,7 +1331,7 @@ impl St {
                 if !v.whole {
                     // Before there is a song, the practice drummer plays at any tempo.
                     let mut t = self.tempo_edit.unwrap_or(v.bpm.round());
-                    let r = ui.add(egui::DragValue::new(&mut t).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm")).on_hover_text("The practice drummer's tempo. Drag it, or double-click and type.");
+                    let r = ui.add(egui::DragValue::new(&mut t).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm")).on_hover_text("The practice drummer's tempo. Drag it, or click it and type a number.");
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, "Tempo"));
                     let now = v.bpm.round();
                     if r.dragged() || r.has_focus() {

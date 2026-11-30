@@ -108,7 +108,7 @@ impl St {
                     ui.label("Starts at");
                     let r = ui
                         .add(egui::DragValue::new(&mut e.at).range(1.0..=(e.bars.max(1) as f64 + 0.75)).speed(0.03).custom_formatter(|v, _| bar_words(v)).custom_parser(bar_parse))
-                        .on_hover_text("Where in the part it comes in. Drag, or double-click and type a bar, or a bar and a beat (\"2 3\").");
+                        .on_hover_text("Where in the part it comes in. Drag, or click it and type a bar, or a bar and a beat (\"2 3\").");
                     if r.drag_stopped() || r.lost_focus() {
                         e.at = (e.at * 4.0).round() / 4.0;
                     }

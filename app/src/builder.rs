@@ -1231,20 +1231,33 @@ impl Builder {
     fn keep(&mut self, job: KeepJob) -> anyhow::Result<(String, String, (f64, f64))> {
         let dir = self.ctx.session.dir.clone();
         let genre = job.genre.clone();
-        let opts = jam::Options { genre: genre.clone(), known_bpm: job.known_bpm, tighten: job.tighten, bar_line: job.bar_line, ..Default::default() };
+        // Played alone (no bar line) with an idea selected: read freely first; only a melody takes the
+        // idea's tempo, chords keep their own.
+        let alone = job.lead_if_line && job.bar_line.is_none();
+        let opts = jam::Options { genre: genre.clone(), known_bpm: if alone { None } else { job.known_bpm }, tighten: job.tighten, bar_line: job.bar_line, ..Default::default() };
         let mut take = jam::keep(&job.audio, render::RATE, job.rough, &opts, &dir)?;
-        let span = (take.from_s, take.to_s);
         let mut job = job;
         let mut as_lead = false;
+        if std::env::var_os("SJ_TRACE").is_some() {
+            eprintln!("keep: lead_if_line {} single_line {} bars {} bpm {} onto {:?} known {:?} bar_line {:?}", job.lead_if_line, take.single_line, take.bars, take.bpm, job.onto, job.known_bpm, job.bar_line);
+        }
         if job.lead_if_line {
             if take.single_line {
                 job.lane = "lead".into();
                 as_lead = true;
+                if alone {
+                    let at_idea = jam::Options { known_bpm: job.known_bpm, ..opts.clone() };
+                    take = jam::keep(&job.audio, render::RATE, job.rough, &at_idea, &dir)?;
+                }
             } else {
                 job.onto = None;
                 job.loop_at = None;
+                if alone {
+                    job.known_bpm = None;
+                }
             }
         }
+        let span = (take.from_s, take.to_s);
         let lane = job.lane.clone();
         // A take played over a loop may have started at any of its bars; turn
         // it so that it sits where it was played.
@@ -1277,8 +1290,33 @@ impl Builder {
                 }
             }
         }
-        if take.tightened && take.moved_ms.0 > 28.0 && job.known_bpm.is_some() && own_tempo.is_none() {
-            more = format!("The timing was loose ({:.0} ms); another go may sound better. {more}", take.moved_ms.0);
+        // A new idea played at its own tempo, not the drummer's: keep it at the tempo it was played
+        // (squeezing it into the drummer's smears the chords over the bar lines), and let the
+        // practice drummer follow it.
+        let mut own_kept: Option<(f64, f64)> = None;
+        if let (Some(_), Some(known), None) = (own_tempo, job.known_bpm, job.onto.as_ref()) {
+            // Read it freely (the full reading, with its bar checks), not just the first tempo guess.
+            let again = jam::Options { genre: genre.clone(), known_bpm: None, tighten: job.tighten, bar_line: None, ..Default::default() };
+            let fits_known = |bpm: f64| [0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
+            if let Some(t) = jam::keep(&job.audio, render::RATE, job.rough, &again, &dir).ok().filter(|t| !fits_known(t.bpm)) {
+                let own = t.bpm.round();
+                take = t;
+                if lane == "bass" {
+                    more = Self::to_bass(&dir, &mut take)?;
+                }
+                own_kept = Some((own, known));
+                own_tempo = None;
+                let practice = song::store::load(&dir).ok().flatten().map(|s| s.sections.is_empty()).unwrap_or(true);
+                if practice {
+                    let _ = self.ctx.session.update(|st| {
+                        st.loop_cfg.bpm = Some(own);
+                        Ok(())
+                    });
+                }
+            }
+        }
+        if take.tightened && take.moved_ms.0 > 28.0 && job.known_bpm.is_some() && own_tempo.is_none() && own_kept.is_none() {
+            more = format!("The timing was loose; another go may sound better. {more}");
         }
         let cur = song::store::load(&dir)?;
         let mut ideas = jam::load_ideas(&dir);
@@ -1402,6 +1440,12 @@ impl Builder {
                 if take.single_line && job.known_bpm.is_none() && take.bpm > 125.0 {
                     if let Some(half) = take.other_tempos.iter().find(|t| (**t * 2.0 - take.bpm).abs() < take.bpm * 0.04) {
                         says.push_str(&format!(" If that is twice as fast as you played, click \"{half:.0} bpm\" on its card."));
+                    }
+                }
+                if let Some((own, known)) = own_kept {
+                    says = format!("{says} You played at about {own:.0} bpm, not the drummer's {known:.0}, so it was kept at your tempo and the drummer follows it.");
+                    if !take.other_tempos.iter().any(|t| (t - known).abs() < 1.5) {
+                        take.other_tempos.push(known);
                     }
                 }
                 if let Some(own) = own_tempo {
