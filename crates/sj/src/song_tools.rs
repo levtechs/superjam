@@ -65,7 +65,7 @@ pub fn defs() -> Vec<ToolDef> {
                     "thin": {"type": "boolean", "description": "With copy_from on a new section: keep only the copy's drums and bass (a quiet intro)."},
                     "takes_bars": {"type": "number", "description": "With copy_from on a new section: recorded takes play only up to this bar (an outro whose last bars change chords)."},
                     "rename": {"type": "string", "description": "A new id for this section (one word, like verse or chorus-2); the order, the ideas and the loop follow."},
-                    "at": {"type": "integer", "description": "For a new section only: its place in the order, 1 for first (default: the end)."}
+                    "at": {"type": "integer", "description": "For a new section only: its place in the order, 1 for first (default: the end, but before an outro or ending part)."}
                 }),
                 &[],
             ),
@@ -814,8 +814,16 @@ fn set_section(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)>
                 did.insert(0, format!("created section '{id}' and put it at place {} of the order{copied}", i + 1));
             }
             None => {
-                song.order.push(id.to_string());
-                did.insert(0, format!("created section '{id}' and added it to the end of the order{copied}"));
+                // A new part goes in before an outro or ending, not after it (pass "at" to put it there anyway).
+                let closing = jam::closing_from(&song.order);
+                let is_closing = jam::closing_from(&[id.to_string()]) == 0;
+                if closing < song.order.len() && !is_closing {
+                    song.order.insert(closing, id.to_string());
+                    did.insert(0, format!("created section '{id}' and put it before '{}', the song's ending part (place {} of the order){copied}", song.order[closing + 1], closing + 1));
+                } else {
+                    song.order.push(id.to_string());
+                    did.insert(0, format!("created section '{id}' and added it to the end of the order{copied}"));
+                }
             }
         }
     } else if let Some(from) = s(a, "copy_from") {
