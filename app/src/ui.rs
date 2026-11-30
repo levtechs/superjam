@@ -1208,6 +1208,12 @@ impl St {
                             _ => first,
                         };
                         let first = if back_to_guitar { format!("{first} \"Keep as\" is back on Guitar.") } else { first };
+                        // The first idea is what Play plays now; say so while nothing sounds.
+                        let first = if name == "keep" && !is_error && !self.playing && first.starts_with("New idea ") && !first.contains("Press Loop") {
+                            format!("{first} Press Space to hear it with the band.")
+                        } else {
+                            first
+                        };
                         // Either way can be swapped straight after: Undo, then K goes the other way.
                         // Only after K's own pick; a choice the person made is not questioned.
                         let auto = name == "keep" && !is_error && !self.jam.keep_explicit;

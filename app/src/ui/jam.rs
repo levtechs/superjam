@@ -568,12 +568,14 @@ impl St {
         let smart = !flip && lane == "guitar" && target.is_none() && selected.as_ref().is_some_and(|id| self.playing || self.view.as_ref().is_some_and(|v| section_has_take(v, id, "guitar")));
         let has_options = (target.is_some() || selected.is_some() || self.jam.select.is_some()) && self.jam.replace_take.is_none();
         let options_top = ui.cursor().min.y;
+        // The other places only mean something when there is new playing to keep.
+        let can_keep = !self.jam.keeping && self.has_new_playing();
         if has_options {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Offer the other place.
                 match (&target, &selected) {
                     (Some(id), _) => {
-                        if ui.add_enabled(!self.jam.keeping, egui::Button::new("or: as a new idea").small()).on_hover_text("Keeps the phrase as an idea of its own instead. Shift+K.").clicked() {
+                        if ui.add_enabled(can_keep, egui::Button::new("or: as a new idea").small()).on_hover_text("Keeps the phrase as an idea of its own instead. Shift+K.").clicked() {
                             if flip {
                                 self.jam.again_other = false;
                                 self.keep_as(false);
@@ -589,14 +591,14 @@ impl St {
                             ui.label(RichText::new(format!("chords: a new idea · a melody: on top of {}", self.keep_name(id))).weak().small());
                         }
                         // One click for "this is a new idea", whatever was played.
-                        if smart && ui.add_enabled(!self.jam.keeping, egui::Button::new("or: as a new idea").small()).on_hover_text("Keeps the phrase as a new idea at the loop's tempo, even a melody.").clicked() {
+                        if smart && ui.add_enabled(can_keep, egui::Button::new("or: as a new idea").small()).on_hover_text("Keeps the phrase as a new idea at the loop's tempo, even a melody.").clicked() {
                             self.jam.again_new = true;
                             self.jam.again_for = None;
                             self.jam.again_other = false;
                             self.keep_as(false);
                         }
                         let other = if smart { format!("or: chords on top of {} too", self.keep_name(&id)) } else { format!("or: on top of {}", self.keep_name(&id)) };
-                        if ui.add_enabled(!self.jam.keeping, egui::Button::new(other).small()).on_hover_text("Adds the phrase to this idea instead, at the idea's tempo, whatever it is. Shift+K.").clicked() {
+                        if ui.add_enabled(can_keep, egui::Button::new(other).small()).on_hover_text("Adds the phrase to this idea instead, at the idea's tempo, whatever it is. Shift+K.").clicked() {
                             if flip {
                                 self.jam.again_other = false;
                                 self.keep_as(false);
@@ -693,6 +695,7 @@ impl St {
         // Seconds back from now.
         let first = ((back / 5.0).floor() as i32 + 1) * 5;
         let restored_end = self.jam.restored_end.filter(|e| *e > 0);
+        let mut ago_labels: Vec<(f32, String)> = Vec::new();
         for s in (first..(back + SHOWN) as i32).step_by(5) {
             let x = rect.right() - rect.width() * ((s as f64 - back) / SHOWN) as f32;
             // Playing brought back from last time has no "seconds ago" on this clock.
@@ -701,7 +704,7 @@ impl St {
             }
             p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0, v.faint_bg_color));
             let label = if s >= 60 { format!("{}:{:02} ago", s / 60, s % 60) } else { format!("{s} s ago") };
-            p.text(egui::pos2(x + 3.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(9.0), v.weak_text_color());
+            ago_labels.push((x, label));
         }
         let last = self.jam.phrases.len().saturating_sub(1);
         for (n, &(a, b)) in self.jam.phrases.iter().enumerate() {
@@ -772,6 +775,15 @@ impl St {
                         self.let_go_of_restored();
                     }
                 }
+            }
+        }
+        // The times go on top of the playing, on a dark backing, so none hides under a phrase.
+        for (x, label) in ago_labels {
+            let g = p.layout_no_wrap(label, egui::FontId::proportional(9.0), v.weak_text_color());
+            let r = egui::Rect::from_min_size(egui::pos2(x + 2.0, rect.bottom() - g.size().y - 3.0), g.size() + vec2(4.0, 1.0));
+            if r.right() < rect.right() - 2.0 {
+                p.rect_filled(r, 2.0, Color32::from_black_alpha(150));
+                p.galley(r.min + vec2(2.0, 0.5), g, v.weak_text_color());
             }
         }
         // Earlier playing is there: say so, and a way back to now.
