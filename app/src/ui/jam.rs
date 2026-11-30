@@ -761,8 +761,15 @@ impl St {
             if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 r.surrender_focus();
             }
-            if r.lost_focus() && *text != iv.chords {
+            // Sent once: the field can report losing focus again before the idea catches up.
+            let sent_key = egui::Id::new(("idea-chords-sent", id.as_str()));
+            let sent: Option<String> = ui.data(|d| d.get_temp(sent_key));
+            if sent.as_deref() == Some(iv.chords.as_str()) {
+                ui.data_mut(|d| d.remove::<String>(sent_key));
+            }
+            if r.lost_focus() && *text != iv.chords && sent.as_deref() != Some(text.as_str()) {
                 let chords = text.clone();
+                ui.data_mut(|d| d.insert_temp(sent_key, chords.clone()));
                 match unreadable_chord(&chords) {
                     Some(word) => bad = Some(word),
                     None => {

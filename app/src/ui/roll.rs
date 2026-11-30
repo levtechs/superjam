@@ -82,7 +82,13 @@ impl St {
         let id = sec.id.clone();
         self.part_basics(ui, sec, idea);
         // The lanes this part has.
-        let takes: Vec<(String, String)> = song.take_ids.iter().filter(|(s, _)| *s == id).cloned().collect();
+        // One entry per take: the song view lists a take each time its part plays.
+        let mut takes: Vec<(String, String)> = Vec::new();
+        for t in song.take_ids.iter().filter(|(s, _)| *s == id) {
+            if !takes.contains(t) {
+                takes.push(t.clone());
+            }
+        }
         let mut lanes: Vec<&str> = vec![];
         if sec.drums {
             lanes.push("drums");
@@ -217,8 +223,15 @@ impl St {
                 let r = ui.add(egui::TextEdit::singleline(text).hint_text("none: type chords, one bar between each |").desired_width(ui.available_width().min(520.0))).on_hover_text("One bar between each |, e.g. \"C | G | Am F | %\" (% repeats the bar before). Two chords in a bar split it. The bass and keys follow them.");
                 let focused = r.has_focus();
                 ui.data_mut(|d| d.insert_temp(focused_key, focused));
-                if r.lost_focus() && text.trim() != sec.chords.trim() {
+                // Sent once: the field can report losing focus again before the song catches up.
+                let sent_key = egui::Id::new(("part-chords-sent", id.as_str()));
+                let sent: Option<String> = ui.data(|d| d.get_temp(sent_key));
+                if sent.as_deref() == Some(sec.chords.as_str()) {
+                    ui.data_mut(|d| d.remove::<String>(sent_key));
+                }
+                if r.lost_focus() && text.trim() != sec.chords.trim() && sent.as_deref() != Some(text.as_str()) {
                     let chords = text.clone();
+                    ui.data_mut(|d| d.insert_temp(sent_key, chords.clone()));
                     match super::jam::unreadable_chord(&chords) {
                         Some(word) => self.say(format!("\"{word}\" is not a chord I can read, so the chords did not change."), true),
                         None => self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: chords changed. The bass and keys follow them."), then_loop.clone()),

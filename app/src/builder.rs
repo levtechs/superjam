@@ -1351,7 +1351,12 @@ impl Builder {
                 let grid = read.grid?;
                 let fits = |bpm: f64| [0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
                 let top: Vec<f64> = grid.candidates.iter().take(3).map(|c| c.bpm).collect();
-                (!top.is_empty() && !top.iter().any(|c| fits(*c))).then(|| top[0].round())
+                if std::env::var_os("SJ_TRACE").is_some() {
+                    eprintln!("keep: tempo check against {known}: top {top:?}");
+                }
+                // Judged by the best reading only: a third guess at 3/4 of the loop's tempo is no proof
+                // that the playing was at the loop's tempo (a strum at 110 over 130 reads 110, 150, 99).
+                top.first().filter(|c| !fits(**c)).map(|c| c.round())
             })
         });
         let mut take = jam::keep(&job.audio, render::RATE, job.rough, &opts, &dir)?;
@@ -1399,11 +1404,16 @@ impl Builder {
         // (squeezing it into the drummer's smears the chords over the bar lines), and let the
         // practice drummer follow it.
         let mut own_kept: Option<(f64, f64)> = None;
+        let mut own_practice = false;
         if let (Some(_), Some(known), None) = (own_tempo, job.known_bpm, job.onto.as_ref()) {
             // Read it freely (the full reading, with its bar checks), not just the first tempo guess.
             let again = jam::Options { genre: genre.clone(), known_bpm: None, tighten: job.tighten, bar_line: None, ..Default::default() };
             let fits_known = |bpm: f64| [0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
-            if let Some(t) = jam::keep(&job.audio, render::RATE, job.rough, &again, &dir).ok().filter(|t| !fits_known(t.bpm)) {
+            let free = jam::keep(&job.audio, render::RATE, job.rough, &again, &dir).ok();
+            if std::env::var_os("SJ_TRACE").is_some() {
+                eprintln!("keep: free reading {:?}", free.as_ref().map(|t| (t.bpm, t.bars)));
+            }
+            if let Some(t) = free.filter(|t| !fits_known(t.bpm)) {
                 let own = t.bpm.round();
                 take = t;
                 if lane == "bass" {
@@ -1412,6 +1422,7 @@ impl Builder {
                 own_kept = Some((own, known));
                 own_tempo = None;
                 let practice = song::store::load(&dir).ok().flatten().map(|s| s.sections.is_empty()).unwrap_or(true);
+                own_practice = practice;
                 if practice {
                     let _ = self.ctx.session.update(|st| {
                         st.loop_cfg.bpm = Some(own);
@@ -1558,7 +1569,11 @@ impl Builder {
                     }
                 }
                 if let Some((own, known)) = own_kept {
-                    says = format!("{says} You played at about {own:.0} bpm, not the drummer's {known:.0}, so it was kept at your tempo and the drummer follows it.");
+                    says = if own_practice {
+                        format!("{says} You played at about {own:.0} bpm, not the drummer's {known:.0}, so it was kept at your tempo and the drummer follows it.")
+                    } else {
+                        format!("{says} You played at about {own:.0} bpm, not the loop's {known:.0}, so it has its own tempo (\"{known:.0} bpm\" on its card puts it at the loop's).")
+                    };
                     // First, so the card offers the drummer's tempo as a one-click fix.
                     take.other_tempos.retain(|t| (t - known).abs() >= 1.5);
                     take.other_tempos.insert(0, known);
