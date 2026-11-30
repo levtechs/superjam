@@ -235,6 +235,7 @@ let current = sec.chords.clone();
         let then_loop = Some(id.clone());
         let lane = p.lane.clone();
         ui.horizontal_wrapped(|ui| {
+            self.everywhere_button(ui, &id, &lane);
             if lane != "bass" {
                 ui.label(RichText::new("Sound").weak());
                 let list = super::song::lane_instruments(&lane, &self.project);
@@ -938,7 +939,32 @@ let current = sec.chords.clone();
     }
 
     /// The drums of this part, edited here.
+    /// "In every part": this lane, its sound and how it plays, in every other part of the song.
+    fn everywhere_button(&mut self, ui: &mut Ui, id: &str, lane: &str) {
+        let others = self.view.as_ref().and_then(|v| v.song.as_ref()).map(|s| s.all.iter().filter(|x| x.as_str() != id).count()).unwrap_or(0);
+        if others == 0 {
+            return;
+        }
+        let what = if lane == "drums" { "these drums".to_string() } else { format!("this {lane}, its sound and how it plays,") };
+        let busy = self.busy();
+        if ui
+            .add_enabled(!busy, egui::Button::new("In every part"))
+            .on_hover_text(format!("Puts {what} in the other {others} part{} of the song. Each part keeps its own chords. One Undo takes it back.", if others == 1 { "" } else { "s" }))
+            .clicked()
+            && self.builder.jobs.send(crate::builder::Job::Everywhere { section: id.to_string(), lane: lane.to_string() }).is_ok()
+        {
+            self.busy += 1;
+            self.say(format!("Putting the {lane} in every part…"), false);
+        }
+    }
+
     fn part_drums(&mut self, ui: &mut Ui, view: &View, id: &str) {
+        if view.drums.as_ref().is_some_and(|d| d.section == id) {
+            ui.horizontal(|ui| {
+                self.everywhere_button(ui, id, "drums");
+                ui.label(RichText::new("Same drummer, groove and changes in every other part.").weak().small());
+            });
+        }
         let here = view.drums.as_ref().is_some_and(|d| d.section == id);
         if !here {
             ui.horizontal(|ui| {

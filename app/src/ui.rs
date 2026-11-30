@@ -1151,7 +1151,7 @@ impl St {
                     if name == "export" {
                         self.saving = false;
                     }
-                    let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part" | "export" | "balance");
+                    let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part" | "export" | "balance" | "everywhere");
                     let pending = if own { Pending::default() } else { self.pending.pop_front().unwrap_or_default() };
                     if !is_error {
                         // What Undo and Redo would do next is told by the background thread

@@ -46,6 +46,8 @@ pub enum Job {
     Balance,
     /// Put back a built-in part the person had put their own take in place of.
     PutPart { section: String, lane: String },
+    /// Puts one part's drums, bass, guitar, keys or lead (its sound and how it plays) in every other part.
+    Everywhere { section: String, lane: String },
 }
 
 /// Where the built-in parts a person replaced with their own take are
@@ -756,6 +758,22 @@ impl Builder {
                     };
                     self.look_then(Event::Called { name: "put_part".into(), text, is_error });
                 }
+                Ok(Job::Everywhere { section, lane }) => {
+                    if !self.redos.is_empty() {
+                        self.redos.clear();
+                        self.send(Event::CanRedo(None));
+                    }
+                    let before = song::store::load(&self.ctx.session.dir).ok().flatten().map(|s| s.rev);
+                    let r = self.everywhere(&section, &lane);
+                    if let (Ok(_), Some(before)) = (&r, before) {
+                        self.record(format!("putting the {lane} of {} in every part", idea_or_part(&section)), None, Step::Song { before, draft: None });
+                    }
+                    let (text, is_error) = match r {
+                        Ok(t) => (t, false),
+                        Err(e) => (format!("Nothing changed: {e:#}."), true),
+                    };
+                    self.look_then(Event::Called { name: "everywhere".into(), text, is_error });
+                }
                 Ok(Job::Undo { then_loop }) => {
                     let r = self.undo(then_loop);
                     let (text, is_error) = match r {
@@ -885,6 +903,85 @@ impl Builder {
         song::draft::after_change(&dir, before, saved.rev, "human")?;
         std::fs::write(replaced_path(&dir), serde_json::to_string_pretty(&all)?)?;
         Ok(())
+    }
+
+    /// One part's drums, bass or a note part in every other part of the song, in one song version.
+    fn everywhere(&mut self, section: &str, lane: &str) -> anyhow::Result<String> {
+        let dir = self.ctx.session.dir.clone();
+        let mut song = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
+        let before = song.rev;
+        let src = song.section(section).ok_or_else(|| anyhow::anyhow!("that part is gone"))?.clone();
+        let mut ids: Vec<String> = vec![];
+        for id in song.order.iter().chain(song.sections.iter().map(|s| &s.id)) {
+            if id != section && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        let mut done: Vec<String> = vec![];
+        let mut skipped: Vec<String> = vec![];
+        let sound_only = lane != "drums" && lane != "bass" && src.parts.get(lane).is_some_and(|p| p.comp.is_none());
+        for id in &ids {
+            let Some(sec) = song.section_mut(id) else { continue };
+            let name = idea_or_part(id);
+            match lane {
+                "drums" => {
+                    let d = src.drums.clone().ok_or_else(|| anyhow::anyhow!("this part has no drums"))?;
+                    if sec.meter != src.meter {
+                        skipped.push(format!("{name} (another meter)"));
+                        continue;
+                    }
+                    if d.tab.is_some() && sec.bars != src.bars {
+                        skipped.push(format!("{name} (another length, and these drums were changed by hand)"));
+                        continue;
+                    }
+                    sec.drums = Some(d);
+                }
+                "bass" => {
+                    let mut b = src.bass.clone().ok_or_else(|| anyhow::anyhow!("this part has no bass"))?;
+                    anyhow::ensure!(b.style.is_some() || b.follow_kick, "its bass notes are written for this part only; pick how it plays (Plays) first");
+                    if sec.chords.trim().is_empty() {
+                        skipped.push(format!("{name} (no chords yet)"));
+                        continue;
+                    }
+                    b.notes.clear();
+                    sec.bass = Some(b);
+                }
+                _ => {
+                    let p = src.parts.get(lane).cloned().ok_or_else(|| anyhow::anyhow!("this part has no {lane}"))?;
+                    if sound_only {
+                        // Written notes belong to this part: only the sound goes to parts that have this lane.
+                        match sec.parts.get_mut(lane) {
+                            Some(q) => q.instrument = p.instrument.clone(),
+                            None => {
+                                skipped.push(format!("{name} (no {lane} part)"));
+                                continue;
+                            }
+                        }
+                    } else {
+                        if sec.chords.trim().is_empty() {
+                            skipped.push(format!("{name} (no chords yet)"));
+                            continue;
+                        }
+                        let mut p = p;
+                        p.notes.clear();
+                        sec.parts.insert(lane.to_string(), p);
+                    }
+                }
+            }
+            done.push(name);
+        }
+        anyhow::ensure!(!done.is_empty(), "no other part could take it{}", if skipped.is_empty() { String::new() } else { format!(" ({})", skipped.join(", ")) });
+        let saved = song::store::save(&dir, song, &format!("the human put the {lane} of {section} in every part"))?;
+        song::draft::after_change(&dir, before, saved.rev, "human")?;
+        let what = match lane {
+            "drums" => "The same drums".to_string(),
+            "bass" => "The same bass".to_string(),
+            _ if sound_only => format!("The same {lane} sound"),
+            _ => format!("The same {lane}"),
+        };
+        let follow = if lane == "drums" || sound_only { String::new() } else { " Each follows its own chords.".into() };
+        let skip = if skipped.is_empty() { String::new() } else { format!(" Left as they were: {}.", skipped.join(", ")) };
+        Ok(format!("{what} now in {} more part{}: {}.{follow}{skip} Undo takes it back.", done.len(), if done.len() == 1 { "" } else { "s" }, done.join(", ")))
     }
 
     /// Remembers which part is looped (instant: the song is already rendered; no tool call).
