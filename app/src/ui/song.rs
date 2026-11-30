@@ -371,7 +371,15 @@ impl St {
         // In a part's own tab the rows are named for the instrument that plays there (a lane can hold a
         // trumpet in one part and keys in another), which needs a little more room.
         let part_inst: Vec<(String, String)> = only.and_then(|id| song.sections.iter().find(|x| x.id == id)).map(|x| x.parts.clone()).unwrap_or_default();
-        let label_w = if part_inst.is_empty() { 92.0 } else { 128.0 };
+        let whole_names: Vec<(&str, Option<String>, String)> = if only.is_none() {
+            ["guitar", "keys", "lead"].iter().map(|l| {
+                let (one, hint) = lane_label(Some(song), l);
+                (*l, one, hint)
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let label_w = if !part_inst.is_empty() || whole_names.iter().any(|(_, one, _)| one.is_some()) { 128.0 } else { 92.0 };
         let name_h = 20.0;
         let has_chords = song.sections.iter().any(|s| !s.chords.trim().is_empty());
         let head = if has_chords { name_h + 15.0 } else { name_h };
@@ -506,8 +514,17 @@ impl St {
             let solo_target = *label;
             let soloed = view.solo.as_deref() == Some(solo_target);
             let quiet = muted || view.solo.as_deref().is_some_and(|s| !s.is_empty() && s != solo_target);
-            let shown = part_inst.iter().find(|(lane, _)| lane == label).map(|(_, inst)| inst_title(inst).to_lowercase()).unwrap_or_else(|| label.to_string());
-            p.text(egui::pos2(rect.left() + 6.0, top + row_h * 0.5), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.0), if quiet { v.weak_text_color() } else { colour });
+            let whole = whole_names.iter().find(|(l, _, _)| l == label);
+            let shown = part_inst
+                .iter()
+                .find(|(lane, _)| lane == label)
+                .map(|(_, inst)| inst_title(inst).to_lowercase())
+                .or_else(|| whole.and_then(|(_, one, _)| one.as_ref().map(|n| n.to_lowercase())))
+                .unwrap_or_else(|| label.to_string());
+            let text_rect = p.text(egui::pos2(rect.left() + 6.0, top + row_h * 0.5), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.0), if quiet { v.weak_text_color() } else { colour });
+            if let Some((_, _, hint)) = whole.filter(|(_, _, h)| !h.is_empty()) {
+                ui.interact(text_rect, ui.id().with(("lane-name", *label)), egui::Sense::hover()).on_hover_text(format!("The {label} row. {hint}"));
+            }
             if row_h >= 16.0 {
                 let sr = egui::Rect::from_center_size(egui::pos2(rect.left() + label_w - 14.0, top + row_h * 0.5), vec2(18.0, 16.0));
                 let mr = sr.translate(vec2(-21.0, 0.0));
@@ -577,6 +594,26 @@ impl St {
                         }
                         let y = top + 2.0 + (row_h - 5.0) * (1.0 - (e[2] - lo) / range);
                         lp.line_segment([egui::pos2(xa, y), egui::pos2(xb.max(xa + 1.5), y)], Stroke::new(1.6, dim(colour, (0.5 + 0.5 * (e[3] / 127.0).clamp(0.0, 1.0)) * alpha)));
+                    }
+                }
+            }
+            // On the whole song, a lane that changes sound from part to part (keys here, a tenor sax there) says
+            // in each part what plays it, so nobody has to open the part to find out.
+            if only.is_none() && matches!(*label, "guitar" | "keys" | "lead") {
+                let sounds = lane_sounds(song, label);
+                if sounds.len() > 1 || sounds.iter().any(|i| i != label) {
+                    for sec in &song.sections {
+                        let Some((_, inst)) = sec.parts.iter().find(|(l, _)| l == label) else { continue };
+                        let (xa, xb) = (x_of(sec.start_s).max(lanes.left()), x_of(sec.start_s + sec.dur_s).min(lanes.right()));
+                        if xb - xa < 46.0 || row_h < 14.0 {
+                            continue;
+                        }
+                        let cell = egui::Rect::from_min_max(egui::pos2(xa, top), egui::pos2(xb - 2.0, top + row_h));
+                        let cp = lp.with_clip_rect(cell);
+                        let g = cp.layout_no_wrap(inst_title(inst).to_lowercase(), egui::FontId::proportional(9.0), dim(colour, 0.9 * alpha));
+                        let at = egui::pos2(xa + 3.0, top + row_h - 1.0 - g.size().y);
+                        cp.rect_filled(egui::Rect::from_min_size(at - vec2(2.0, 0.0), g.size() + vec2(4.0, 0.0)), 2.0, v.extreme_bg_color.gamma_multiply(0.85));
+                        cp.galley(at, g, colour);
                     }
                 }
             }
@@ -908,6 +945,34 @@ pub(super) fn sound_label(name: &str, about: &str) -> String {
     } else {
         inst_title(name)
     }
+}
+
+/// The sounds that play a lane across the whole song, in the order they first come in.
+pub(crate) fn lane_sounds(song: &SongView, lane: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for sec in &song.sections {
+        for (l, i) in &sec.parts {
+            if l == lane && !v.contains(i) {
+                v.push(i.clone());
+            }
+        }
+    }
+    v
+}
+
+/// A lane's name as the person thinks of it: the one sound that plays it everywhere ("tenor sax") when that is
+/// not the lane's usual sound, else the lane's own name. The second value lists every sound, for a hint.
+pub(crate) fn lane_label(song: Option<&SongView>, lane: &str) -> (Option<String>, String) {
+    let Some(song) = song else { return (None, String::new()) };
+    let sounds = lane_sounds(song, lane);
+    let names: Vec<String> = sounds.iter().map(|i| inst_title(i)).collect();
+    let hint = match names.len() {
+        0 => String::new(),
+        1 => format!("Played by: {} in every part.", names[0]),
+        _ => format!("Played by: {} (different parts use different sounds).", names.join(", ")),
+    };
+    let one = (sounds.len() == 1 && sounds[0] != lane).then(|| names[0].clone());
+    (one, hint)
 }
 
 pub(crate) fn inst_title(name: &str) -> String {

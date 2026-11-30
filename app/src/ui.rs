@@ -2135,7 +2135,10 @@ impl St {
                 Some(x) => x != s,
             };
         ui.horizontal(|ui| {
-            ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(target_title(s)).color(if quiet { ui.visuals().weak_text_color() } else { target_colour(s) })).truncate()).on_hover_text(row_hint(s, view.silent[i]));
+            let (one, played) = song::lane_label(view.song.as_deref(), s);
+            let title = one.unwrap_or_else(|| target_title(s).to_string());
+            let hint = if played.is_empty() { row_hint(s, view.silent[i]) } else { format!("{} {played}", row_hint(s, view.silent[i])) };
+            ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(title).color(if quiet { ui.visuals().weak_text_color() } else { target_colour(s) })).truncate()).on_hover_text(hint);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let name = target_title(s).to_lowercase();
                 if ui.selectable_label(solo, "S").on_hover_text("Solo: hear only this. Click again to hear everything.").clicked() {
