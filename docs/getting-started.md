@@ -81,7 +81,9 @@ little, and turns it into **idea A**, looping with a drummer and a bass player.
 
 On the idea's card:
 
-- **Chords**: click and type to correct them (`Em | C | G D | %`).
+- **Chords**: click and type to correct them (`Em | C | G D | %`). Words without bar lines are one bar each;
+  `%` repeats the bar before and `.` lets the chord before ring on. If a chord cannot be read nothing changes,
+  and the text is selected so you can just type it again.
 - **Drummer** and **Bass**: click another one. They change at once.
 - **Tempo wrong?**: if the tempo was read wrongly, the other likely tempos are one click away. This happens
   most with a recording made without the drummer playing, so jam along with the drummer when you can.
@@ -145,7 +147,7 @@ The **Song** tab shows the whole song on a timeline: every part, the drums, bass
     them (Shift: an octave), Alt turns off the snapping;
   - **type a chord name** (G6, Am7, Bb/D ...) and press Enter: its notes come in at the orange line, selected.
     Up and Down try other voicings. "G Em C D" puts in one chord per bar; with bar lines, "C | G Am | F" puts two
-    chords in the second bar. Click an empty spot to move the line;
+    chords in the second bar; `%` repeats a bar and `.` lets a chord ring on. Click an empty spot to move the line;
     typing a letter A to G over the roll starts a chord too. Typed chords also become the part's chords, so the
     bass and the other instruments follow them.
   Changing a note of a pattern writes that instrument out note by note; Undo goes back to the pattern.
