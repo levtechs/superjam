@@ -242,7 +242,11 @@ impl St {
                     ui.data_mut(|d| d.insert_temp(sent_key, chords.clone()));
                     match super::jam::unreadable_chord(&chords) {
                         Some(word) => self.say(format!("\"{word}\" is not a chord I can read, so the chords did not change."), true),
-                        None => self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: the chords are now {chords}. The bass and keys follow them."), then_loop.clone()),
+                        None => {
+                            let takes = self.view.as_ref().and_then(|v| v.song.as_ref()).map(|s| s.take_ids.iter().any(|(sid, _)| *sid == id)).unwrap_or(false);
+                            let say = super::jam::chords_said(&name, &chords, sec.bars, &super::jam::chord_followers(sec), takes);
+                            self.call_undo("set_section", json!({"section": id, "chords": chords}), say, then_loop.clone())
+                        }
                     }
                 }
             }
@@ -418,65 +422,137 @@ impl St {
             }
         })
         .response
-        .on_hover_text("Type a chord name and press Enter: its notes come in at the orange line, selected, so you can drag them or stretch them. Several chords at once (\"G Em C D\") go in one per bar. Click an empty spot in the roll to move the line. Typing a letter A to G over the roll starts a chord too.");
+        .on_hover_text("Type a chord name and press Enter: its notes come in at the orange line, selected, so you can drag them or stretch them. Several chords at once go in one per bar (\"G Em C D\"), or as you mark the bars (\"C | G Am | F\": two chords share a bar). Click an empty spot in the roll to move the line. Typing a letter A to G over the roll starts a chord too.");
         let mut chord_commit = false;
         // Typed chords also become the part's chords (the band follows them).
         let mut new_chords: Option<(String, String)> = None;
         if let Some(text) = typed {
-            let names: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == '|' || c == ',').filter(|w| !w.is_empty()).collect();
-            let mut chords = Vec::new();
-            let mut bad = None;
-            for w in &names {
-                match song::theory::parse_chord(w) {
-                    Ok(c) => chords.push(c),
-                    Err(_) => {
-                        bad = Some(w.to_string());
+            // What was typed, as placements. With bar lines ("C | G Am | F") each piece between them is one
+            // bar (several chords split it evenly, % repeats the bar before); without, one chord per bar.
+            let has_bars = text.contains('|');
+            let mut segs: Vec<(u64, u64, song::theory::Chord)> = Vec::new();
+            let mut whole_bars: Vec<(usize, String)> = Vec::new();
+            let mut mid: Option<(usize, String)> = None;
+            let mut shown: Vec<String> = Vec::new();
+            let mut bad: Option<String> = None;
+            let mut cut = 0usize;
+            if has_bars {
+                let start_bar = place / bar_t;
+                let mut prev_bar: Option<String> = None;
+                for (k, seg) in text.split('|').map(str::trim).filter(|s| !s.is_empty()).enumerate() {
+                    let seg = if seg == "%" {
+                        match &prev_bar {
+                            Some(p) => p.clone(),
+                            None => {
+                                bad = Some("%".into());
+                                break;
+                            }
+                        }
+                    } else {
+                        seg.split_whitespace().collect::<Vec<_>>().join(" ")
+                    };
+                    let b = start_bar + k as u64;
+                    if b * bar_t >= total_t {
+                        cut += 1;
+                        prev_bar = Some(seg);
+                        continue;
+                    }
+                    let words: Vec<&str> = seg.split_whitespace().collect();
+                    let n = words.len().max(1) as u64;
+                    let bar_end = ((b + 1) * bar_t).min(total_t);
+                    let mut open: Option<(u64, song::theory::Chord)> = None;
+                    for (i, w) in words.iter().enumerate() {
+                        let at = b * bar_t + bar_t * i as u64 / n;
+                        if matches!(*w, "." | "-" | "/") {
+                            continue;
+                        }
+                        match song::theory::parse_chord(w) {
+                            Ok(c) => {
+                                if let Some((a, pc)) = open.take() {
+                                    segs.push((a, at, pc));
+                                }
+                                open = Some((at, c));
+                            }
+                            Err(_) => {
+                                bad = Some(w.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    if bad.is_some() {
                         break;
                     }
+                    if let Some((a, pc)) = open.take() {
+                        segs.push((a, bar_end, pc));
+                    }
+                    whole_bars.push((b as usize, seg.clone()));
+                    shown.push(seg.clone());
+                    prev_bar = Some(seg);
+                }
+            } else {
+                let mut at = place;
+                for w in text.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()) {
+                    let c = match song::theory::parse_chord(w) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            bad = Some(w.to_string());
+                            break;
+                        }
+                    };
+                    if at >= total_t {
+                        cut += 1;
+                        continue;
+                    }
+                    let end = (((at / bar_t) + 1) * bar_t).min(total_t);
+                    segs.push((at, end, c));
+                    let bar = (at / bar_t) as usize;
+                    if at % bar_t == 0 {
+                        whole_bars.push((bar, w.to_string()));
+                    } else {
+                        mid = Some((bar, w.to_string()));
+                    }
+                    shown.push(w.to_string());
+                    at = end;
                 }
             }
             if let Some(w) = bad {
                 chord_text = text.clone();
-                self.say(format!("\"{w}\" is not a chord I can read. Names like G, Am7, C6, F#m7b5 or Bb/D work."), true);
-            } else if !chords.is_empty() {
+                if w == "%" {
+                    self.say("% repeats the bar before, so it cannot come first.", true);
+                } else {
+                    self.say(format!("\"{w}\" is not a chord I can read. Names like G, Am7, C6, F#m7b5 or Bb/D work."), true);
+                }
+            } else if !segs.is_empty() {
                 buf.sel.iter_mut().for_each(|x| *x = false);
-                let mut at = place;
                 let mut prev: Option<Vec<u8>> = None;
-                for c in &chords {
-                    if at >= total_t {
-                        break;
-                    }
-                    let end = ((at / bar_t) + 1) * bar_t; // to the next bar line
-                    let len = end.min(total_t) - at;
-                    // A lane still playing its pattern: the typed chord takes the place of what the
-                    // pattern played there, instead of piling on top of it.
-                    if p.written.is_empty() {
-                        let mut i = 0;
-                        while i < buf.notes.len() {
-                            let n = buf.notes[i];
-                            if n.at >= at && n.at < end.min(total_t) && !buf.sel[i] {
-                                buf.notes.remove(i);
-                                buf.sel.remove(i);
-                            } else {
-                                if n.at < at && n.at + n.len > at && !buf.sel[i] {
-                                    buf.notes[i].len = at - n.at; // a note held over from before stops here
-                                }
-                                i += 1;
+                for (at, end, c) in &segs {
+                    // The typed chord takes the place of what was there (the pattern, or older notes),
+                    // instead of piling on top of it.
+                    let mut i = 0;
+                    while i < buf.notes.len() {
+                        let n = buf.notes[i];
+                        if n.at >= *at && n.at < *end && !buf.sel[i] {
+                            buf.notes.remove(i);
+                            buf.sel.remove(i);
+                        } else {
+                            if n.at < *at && n.at + n.len > *at && !buf.sel[i] {
+                                buf.notes[i].len = at - n.at; // a note held over from before stops here
                             }
+                            i += 1;
                         }
                     }
                     let keys = voicing(&lane, c, prev.as_deref());
                     for k in &keys {
-                        buf.notes.push(WNote { at, len, key: *k, vel: 90 });
+                        buf.notes.push(WNote { at: *at, len: end - at, key: *k, vel: 90 });
                         buf.sel.push(true);
                     }
                     prev = Some(keys);
-                    at = end;
                 }
-                buf.place = Some(at.min(total_t.saturating_sub(SNAP)));
-                buf.fresh = chords.len() == 1;
+                let last_end = segs.last().map(|x| x.1).unwrap_or(place);
+                buf.place = Some(last_end.min(total_t.saturating_sub(SNAP)));
+                buf.fresh = segs.len() == 1;
                 chord_commit = true;
-                // The same names, bar by bar, into the part's chords.
+                // The same chords, bar by bar, into the part's chords.
                 let nbars = sec.bars.max(1) as usize;
                 let mut bars = super::song::chord_bars(&sec.chords);
                 bars.truncate(nbars);
@@ -489,23 +565,23 @@ impl St {
                         bars.push(b);
                     }
                 }
-                let mut at = place;
                 let mut ok = true;
-                for w in names.iter().take(chords.len()) {
-                    if at >= total_t {
-                        break;
-                    }
-                    let bar = (at / bar_t) as usize;
-                    while bars.len() <= bar {
+                for (b, t) in &whole_bars {
+                    while bars.len() <= *b {
                         bars.push(String::new());
                     }
-                    if at % bar_t == 0 {
-                        bars[bar] = w.to_string();
-                    } else {
-                        let first = bars[bar].split_whitespace().next().unwrap_or("").to_string();
-                        if first.is_empty() { ok = false; } else { bars[bar] = format!("{first} {w}"); }
+                    bars[*b] = t.clone();
+                }
+                if let Some((b, w)) = &mid {
+                    while bars.len() <= *b {
+                        bars.push(String::new());
                     }
-                    at = ((at / bar_t) + 1) * bar_t;
+                    let first = bars[*b].split_whitespace().next().unwrap_or("").to_string();
+                    if first.is_empty() {
+                        ok = false;
+                    } else {
+                        bars[*b] = format!("{first} {w}");
+                    }
                 }
                 // Bars with nothing yet repeat the bar before; leading empty ones take the first chord.
                 let first_full = bars.iter().find(|b| !b.is_empty()).cloned();
@@ -513,11 +589,19 @@ impl St {
                     if let Some(first) = first_full {
                         let mut last = first;
                         for b in bars.iter_mut() {
-                            if b.is_empty() { *b = last.clone(); } else { last = b.clone(); }
+                            if b.is_empty() {
+                                *b = last.clone();
+                            } else {
+                                last = b.clone();
+                            }
                         }
                         let text = bars.join(" | ");
-                        if text != sec.chords {
-                            new_chords = Some((text, names.join(" ")));
+                        let mut what = if has_bars { shown.join(" | ") } else { shown.join(" ") };
+                        if cut > 0 {
+                            what = format!("{what} (the part ends after bar {nbars}, so the last {cut} did not fit)");
+                        }
+                        if text != sec.chords || cut > 0 {
+                            new_chords = Some((text, what));
                         }
                     }
                 }
@@ -829,7 +913,7 @@ impl St {
             let mut say = if p.written.is_empty() { format!("{name}: the {lane} now {} your notes. Undo goes back to its pattern.", plays(&lane)) } else { format!("{name}: {lane} notes changed.") };
             let (tool, mut args) = if lane == "bass" { ("set_bass", json!({"section": id, "notes": notes})) } else { ("set_part", json!({"section": id, "part": lane, "notes": notes})) };
             if let Some((chords, typed)) = new_chords.take() {
-                let switched = if p.written.is_empty() { format!(" The {lane} now {} written notes instead of its pattern (Undo goes back).", plays(&lane)) } else { String::new() };
+                let switched = if p.written.is_empty() { format!(" The {lane} now {} written notes instead of {} pattern (Undo goes back).", plays(&lane), if lane.ends_with('s') { "their" } else { "its" }) } else { String::new() };
                 say = format!("{name}: {typed} put in on the {lane}. The part's chords are now {chords}, and the band follows them.{switched}");
                 args["chords"] = json!(chords);
             }

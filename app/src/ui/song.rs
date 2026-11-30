@@ -86,6 +86,13 @@ impl St {
 
     /// Mutes or brings back sources (instant; remembered in the project).
     pub(crate) fn set_mute(&mut self, sources: &[&'static str], on: bool) {
+        let name = if sources.len() > 1 { "drums".to_string() } else { sources.first().map(|x| crate::widgets::target_title(x).to_lowercase()).unwrap_or_default() };
+        let label = if on { format!("muting the {name}") } else { format!("bringing back the {name}") };
+        let srcs = sources.to_vec();
+        self.mix_change(label, move |me| me.set_mute_now(&srcs, on));
+    }
+
+    fn set_mute_now(&mut self, sources: &[&'static str], on: bool) {
         // Muting the part that is soloed ends the solo: the two together would mean silence.
         let solo = self.view.as_ref().and_then(|v| v.solo.clone()).filter(|x| !x.is_empty());
         if on {
@@ -111,6 +118,12 @@ impl St {
 
     /// Hears only this, or everything again with "" (instant; remembered in the project).
     pub(crate) fn set_solo(&mut self, target: &str) {
+        let label = if target.is_empty() { "hearing everything again".to_string() } else { format!("the solo on the {}", crate::widgets::target_title(target).to_lowercase()) };
+        let t = target.to_string();
+        self.mix_change(label, move |me| me.set_solo_now(&t));
+    }
+
+    fn set_solo_now(&mut self, target: &str) {
         // Soloing a muted part brings it back: solo means "hear this".
         if !target.is_empty() {
             let srcs: Vec<&'static str> = if target == "drums" { render::sources::DRUM_BUSES.to_vec() } else { render::sources::SOURCES.iter().copied().filter(|s| *s == target).collect() };

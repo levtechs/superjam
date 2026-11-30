@@ -103,6 +103,8 @@ pub struct St {
     pending: VecDeque<Pending>,
     /// What Undo would take back: how to name it, and the section to loop again afterwards.
     pub undo: Option<(String, Option<String>)>,
+    /// Nesting of Mixer changes in progress, so one click is one Undo step.
+    pub(crate) mix_depth: u32,
     /// When Undo last asked before reaching back into an earlier sitting.
     undo_asked: Option<std::time::Instant>,
     /// The last keep put a mark on the tape (a dropped file does not).
@@ -340,6 +342,7 @@ impl App {
                 rewind: false,
                 pending: VecDeque::new(),
                 undo: None,
+                mix_depth: 0,
                 undo_asked: None,
                 kept_mark: false,
                 seq_done: 0,
@@ -719,6 +722,7 @@ impl St {
 
     /// Brings back what Undo just took away.
     pub fn redo_now(&mut self) {
+        self.edits.retain(|k, _| !k.starts_with("g:"));
         let Some(what) = self.redo.clone() else {
             self.say("There is nothing to redo.", false);
             return;
@@ -775,6 +779,7 @@ impl St {
 
     /// Takes back the last thing that can be taken back.
     pub fn undo_now(&mut self) {
+        self.edits.retain(|k, _| !k.starts_with("g:"));
         let Some((what, then_loop)) = self.undo.take() else {
             self.say("Nothing to undo.", false);
             return;
@@ -1115,6 +1120,19 @@ impl St {
         self.push_levels();
     }
 
+    /// Runs a change to levels, mutes or solo so that Undo takes all of it back as one step.
+    pub(crate) fn mix_change(&mut self, label: String, f: impl FnOnce(&mut Self)) {
+        if self.mix_depth == 0 {
+            let _ = self.builder.jobs.send(Job::MixMark);
+        }
+        self.mix_depth += 1;
+        f(self);
+        self.mix_depth -= 1;
+        if self.mix_depth == 0 {
+            let _ = self.builder.jobs.send(Job::MixRecord { label });
+        }
+    }
+
     fn push_levels(&mut self) {
         let Some(mut view) = self.view.clone() else { return };
         for (i, s) in SOURCES.iter().enumerate() {
@@ -1392,6 +1410,13 @@ impl St {
                         self.select(None);
                         self.say("Playing the song on through (the loop is off).", false);
                     }
+                } else {
+                    // The same room before there is a song, so nothing after it moves on the first keep.
+                    let r = ui.add(egui::Label::new(RichText::new("Practice").weak()).truncate());
+                    if r.rect.width() < 150.0 {
+                        ui.add_space(150.0 - r.rect.width());
+                    }
+                    r.on_hover_text("The practice drummer plays. Keep something and it becomes your first idea.");
                 }
             }
             let mut tempo_note: Option<String> = None;
@@ -1399,7 +1424,7 @@ impl St {
                 if !v.whole {
                     // Before there is a song, the practice drummer plays at any tempo.
                     let mut t = self.tempo_edit.unwrap_or(v.bpm.round());
-                    let r = ui.add(egui::DragValue::new(&mut t).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm")).on_hover_text("The practice drummer's tempo. Drag it, or click it and type a number.");
+                    let r = ui.add_sized([74.0, ui.spacing().interact_size.y], egui::DragValue::new(&mut t).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm")).on_hover_text("The practice drummer's tempo. Drag it, or click it and type a number.");
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, "Tempo"));
                     let now = v.bpm.round();
                     if r.dragged() || r.has_focus() {
@@ -1418,7 +1443,7 @@ impl St {
                         Some(id) => format!("{} is at {:.0} bpm. Ask your agent to change it.", Self::section_title(v, id), v.bpm),
                         None => format!("The song starts at {:.0} bpm. Each part has its own tempo.", v.bpm),
                     };
-                    let r = ui.add(egui::Button::new(format!("{:.0} bpm", v.bpm)).frame(false)).on_hover_text(&how);
+                    let r = ui.add_sized([74.0, ui.spacing().interact_size.y], egui::Button::new(format!("{:.0} bpm", v.bpm)).frame(false)).on_hover_text(&how);
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Tempo"));
                     if r.clicked() {
                         tempo_note = Some(how);
@@ -1434,9 +1459,9 @@ impl St {
             if ui.add(egui::Button::new("Listen").selected(live)).on_hover_text("Hears your instrument through the blocks. Everything you play is remembered for three minutes, so a good phrase can be kept with K.\nIt stays on next time you open SuperJam.\nmacOS asks for microphone permission the first time. Use headphones.").clicked() {
                 self.listen_switch(!live);
             }
-            if live {
-                widgets::meter(ui, [self.jam_level(), self.jam_level()], 46.0).on_hover_text("Input level");
-            }
+            // The meter always takes its room, so switching Listen on does not push the buttons after it.
+            let lv = if live { self.jam_level() } else { 0.0 };
+            widgets::meter(ui, [lv, lv], 46.0).on_hover_text(if live { "Input level" } else { "Input level (Listen is off)" });
             let keep_tip = if live { "Keeps the phrase you just played (K). Shift+K keeps it the other way: as a new idea, or on the idea that loops." } else { "Switch on Listen and play: then K keeps the phrase you just played." };
             // The Jam panel has its own Keep button, which says where the phrase goes; this one is
             // only for when Jam is closed.
@@ -2057,7 +2082,13 @@ impl St {
         ui.spacing_mut().slider_width = (ui.available_width() - 84.0).max(40.0);
         let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1)).on_hover_text(hint);
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
-            self.call("set_mix", json!({ "target": name, "level_db": (db * 10.0).round() / 10.0 }));
+            let new = (db * 10.0).round() / 10.0;
+            let old = view.group_db[i];
+            let what = if name == "master" { "everything" } else { name };
+            self.mix_change(format!("the level of {what}"), |me| { me.call("set_mix", json!({ "target": name, "level_db": new })); });
+            if (new - old).abs() >= 0.05 {
+                self.say(format!("{} is now {new:+.1} dB (it was {old:+.1}). Undo puts it back.", song::cap_first(what)), false);
+            }
         }
         if db != before {
             self.edits.insert(key, Edit { value: db, at: Instant::now() });
@@ -2111,7 +2142,12 @@ impl St {
                 ui.spacing_mut().slider_width = (ui.available_width() - 84.0).max(40.0);
                 let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1)).on_hover_text("How loud this is. Higher is louder; 6 more is about twice as loud.");
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    self.call("set_mix", json!({ "target": s, "level_db": (db * 10.0).round() / 10.0 }));
+                    let new = (db * 10.0).round() / 10.0;
+                    let old = view.gains_db[i];
+                    self.mix_change(format!("the {name} level"), |me| { me.call("set_mix", json!({ "target": s, "level_db": new })); });
+                    if (new - old).abs() >= 0.05 {
+                        self.say(format!("{} is now {new:+.1} dB (it was {old:+.1}). Undo puts it back.", target_title(s)), false);
+                    }
                 }
             });
         });

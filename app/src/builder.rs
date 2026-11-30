@@ -35,6 +35,10 @@ pub enum Job {
     /// song change, `then_loop` is the section to loop again.
     Undo { then_loop: Option<String> },
     Redo,
+    /// Before a change in the Mixer: remember the levels, mutes and solo as they are.
+    MixMark,
+    /// After it: if anything changed since the mark, Undo can take it back.
+    MixRecord { label: String },
     /// Saves the song as a sound file, from the sound already prepared for playing.
     /// Save the song to a sound file; `everything` leaves no muted or un-soloed part out.
     Export { path: PathBuf, everything: bool },
@@ -220,6 +224,19 @@ enum Redo {
     Keep { k: KeepUndo, ideas: Vec<jam::Idea>, loop_after: Option<String> },
     Song { before: u64, rev: u64, loop_after: Option<String> },
     Chains(Vec<(String, Vec<Slot>, Vec<(String, u32)>)>),
+    Levels { before: MixSnap, after: MixSnap },
+}
+
+/// The Mixer as it stands: levels, mutes and solo.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct MixSnap {
+    gains_db: std::collections::BTreeMap<String, f32>,
+    mute: std::collections::BTreeSet<String>,
+    solo: Option<String>,
+}
+
+fn mix_snap(st: &State) -> MixSnap {
+    MixSnap { gains_db: st.gains_db.clone(), mute: st.mute.clone(), solo: st.solo.clone() }
 }
 
 /// One thing Undo can take back.
@@ -231,6 +248,8 @@ enum Step {
     Song { before: u64, draft: Option<Option<String>> },
     /// The blocks of each sound the change touched, as they were before it, and their ids after it.
     Chains(Vec<(String, Vec<Slot>, Vec<(String, u32)>)>),
+    /// The Mixer before and after a change.
+    Levels { before: MixSnap, after: MixSnap },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -560,7 +579,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.load_history();
         b.run(job_rx);
     })?;
@@ -626,6 +645,8 @@ struct Builder {
     /// What Undo can take back, newest last, each with its name; and what Redo can bring back.
     undos: Vec<Undoable>,
     redos: Vec<Redoable>,
+    /// The Mixer as it was when a Mixer change began (see Job::MixMark).
+    mix_before: Option<MixSnap>,
     /// The undo history as last written to the project folder.
     history_saved: String,
     /// A keep's undo record, until the keep's answer gives it a name.
@@ -739,6 +760,21 @@ impl Builder {
                     self.tell_undo_redo();
                     self.look_then(Event::Called { name: "undo".into(), text, is_error });
                 }
+                Ok(Job::MixMark) => {
+                    if self.mix_before.is_none() {
+                        self.mix_before = self.ctx.session.load().ok().map(|st| mix_snap(&st));
+                    }
+                }
+                Ok(Job::MixRecord { label }) => {
+                    if let (Some(before), Ok(st)) = (self.mix_before.take(), self.ctx.session.load()) {
+                        let after = mix_snap(&st);
+                        if after != before {
+                            self.redos.clear();
+                            self.record(label, None, Step::Levels { before, after });
+                            self.tell_undo_redo();
+                        }
+                    }
+                }
                 Ok(Job::Redo) => {
                     let r = self.redo();
                     let (text, is_error) = match r {
@@ -849,6 +885,16 @@ impl Builder {
     }
 
     /// Remembers a step Undo can take back, and tells the window its name.
+    /// Puts the Mixer back as it was in a snapshot.
+    fn apply_mix(&mut self, m: &MixSnap) -> anyhow::Result<()> {
+        self.ctx.session.update(|st| {
+            st.gains_db = m.gains_db.clone();
+            st.mute = m.mute.clone();
+            st.solo = m.solo.clone();
+            Ok(())
+        })
+    }
+
     fn record(&mut self, label: String, then_loop: Option<String>, step: Step) {
         self.undos.push(Undoable { label: label.clone(), then_loop, step });
         if self.undos.len() > 60 {
@@ -925,6 +971,10 @@ impl Builder {
     fn undo_step(&mut self, step: Step, then_loop: Option<String>) -> anyhow::Result<Redo> {
         let dir = self.ctx.session.dir.clone();
         match step {
+            Step::Levels { before, after } => {
+                self.apply_mix(&before)?;
+                Ok(Redo::Levels { before, after })
+            }
             Step::Keep(k) => {
                 let human = || Some("human".to_string());
                 let now = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
@@ -1033,6 +1083,10 @@ impl Builder {
     fn redo_step(&mut self, r: Redo) -> anyhow::Result<Step> {
         let dir = self.ctx.session.dir.clone();
         match r {
+            Redo::Levels { before, after } => {
+                self.apply_mix(&after)?;
+                Ok(Step::Levels { before, after })
+            }
             Redo::Keep { k, ideas, loop_after } => {
                 let now = song::store::load(&dir)?.map(|s| s.rev).unwrap_or(0);
                 anyhow::ensure!(now == k.before, "the song has changed since then");
@@ -1418,7 +1472,7 @@ impl Builder {
                 }
                 let read = analyze::analyze(&clip, render::RATE, &analyze::AnalyzeOptions::default());
                 let grid = read.grid?;
-                let fits = |bpm: f64| [0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
+                let fits = |bpm: f64| [0.5, 2.0 / 3.0, 1.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
                 let top: Vec<f64> = grid.candidates.iter().take(3).map(|c| c.bpm).collect();
                 if std::env::var_os("SJ_TRACE").is_some() {
                     eprintln!("keep: tempo check against {known}: top {top:?}");
@@ -1477,7 +1531,7 @@ impl Builder {
         if let (Some(_), Some(known), None) = (own_tempo, job.known_bpm, job.onto.as_ref()) {
             // Read it freely (the full reading, with its bar checks), not just the first tempo guess.
             let again = jam::Options { genre: genre.clone(), known_bpm: None, tighten: job.tighten, bar_line: None, ..Default::default() };
-            let fits_known = |bpm: f64| [0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
+            let fits_known = |bpm: f64| [0.5, 2.0 / 3.0, 1.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
             let free = jam::keep(&job.audio, render::RATE, job.rough, &again, &dir).ok();
             if std::env::var_os("SJ_TRACE").is_some() {
                 eprintln!("keep: free reading {:?}", free.as_ref().map(|t| (t.bpm, t.bars)));

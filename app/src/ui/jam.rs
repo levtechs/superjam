@@ -78,6 +78,10 @@ pub struct JamSt {
     sent_lane: Option<(u8, bool)>,
     /// The idea whose card should be scrolled into view.
     pub reveal: Option<String>,
+    /// With several ideas: the one shown in full beside the list.
+    pub focus: Option<String>,
+    /// The looping part last seen, so the full card follows a newly looped idea.
+    pub loop_seen: Option<String>,
     /// Since when a real input has been open, and the loudest thing heard on it since.
     live_since: Option<Instant>,
     heard: f32,
@@ -90,6 +94,8 @@ pub struct JamSt {
 impl Default for JamSt {
     fn default() -> Self {
         Self {
+            focus: None,
+            loop_seen: None,
             strip_right: None,
             learning: None,
             replace_take: None,
@@ -528,6 +534,7 @@ impl St {
         let target = if flip { if usual.is_some() { None } else { selected.clone() } } else { usual };
         let smart = !flip && lane == "guitar" && target.is_none() && selected.as_ref().is_some_and(|id| self.playing || self.view.as_ref().is_some_and(|v| section_has_take(v, id, "guitar")));
         let has_options = (target.is_some() || selected.is_some() || self.jam.select.is_some()) && self.jam.replace_take.is_none();
+        let options_top = ui.cursor().min.y;
         if has_options {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Offer the other place.
@@ -572,7 +579,11 @@ impl St {
                 }
             });
         }
-        ui.add_space(2.0);
+        // Always the same height, with or without options, so the tape and the ideas do not jump.
+        let used = ui.cursor().min.y - options_top;
+        if used < 26.0 {
+            ui.add_space(26.0 - used);
+        }
         let ideas = view.ideas.len();
         // The same height with and without ideas, so the tape does not jump.
         let strip = (ui.available_height() * 0.3).clamp(40.0, 84.0);
@@ -593,6 +604,10 @@ impl St {
             if self.jam.reveal.is_none() {
                 self.jam.reveal = view.section.clone();
             }
+        }
+        if ideas >= 3 {
+            self.idea_list(ui, &view);
+            return;
         }
         // In the order they were kept, A first; more than fit go onto the next row.
         egui::ScrollArea::vertical().id_salt("ideas").auto_shrink([false, false]).show(ui, |ui| {
@@ -787,7 +802,14 @@ impl St {
                     }
                     None => {
                         bad = None;
-                        self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: the chords are now {chords}. The bass follows them."), then_loop.clone());
+                        let follow = view
+                            .song
+                            .as_ref()
+                            .and_then(|s| s.sections.iter().find(|x| x.id == id))
+                            .map(chord_followers)
+                            .unwrap_or_else(|| if iv.bass.is_some() { vec!["bass".to_string()] } else { Vec::new() });
+                        let say = chords_said(&name, &chords, iv.bars, &follow, !iv.takes.is_empty());
+                        self.call_undo("set_section", json!({"section": id, "chords": chords}), say, then_loop.clone());
                     }
                 }
             } else if !r.has_focus() && !busy && bad.is_none() {
@@ -977,6 +999,94 @@ impl St {
         }
     }
 
+    /// Three ideas or more: one line each, in a list that never moves, and the chosen one in full.
+    /// The chosen one is the newest kept, or the one that starts looping, or the one clicked.
+    fn idea_list(&mut self, ui: &mut Ui, view: &View) {
+        let is_idea = |id: &str| view.ideas.iter().any(|i| i.idea.section == id);
+        if view.section != self.jam.loop_seen {
+            self.jam.loop_seen = view.section.clone();
+            if let Some(s) = view.section.as_deref().filter(|s| is_idea(s)) {
+                self.jam.focus = Some(s.to_string());
+            }
+        }
+        if let Some(r) = self.jam.reveal.as_deref().filter(|r| is_idea(r)) {
+            self.jam.focus = Some(r.to_string());
+        }
+        let focus = self
+            .jam
+            .focus
+            .clone()
+            .filter(|f| is_idea(f))
+            .or_else(|| view.section.clone().filter(|s| is_idea(s)))
+            .or_else(|| view.ideas.last().map(|i| i.idea.section.clone()))
+            .unwrap_or_default();
+        let list_w = 260.0;
+        let wide = ui.available_width() >= list_w + CARD_W + 40.0;
+        let rows = |me: &mut Self, ui: &mut Ui, w: f32| {
+            for iv in &view.ideas {
+                me.idea_row(ui, view, iv, iv.idea.section == focus, w);
+            }
+        };
+        let Some(iv) = view.ideas.iter().find(|i| i.idea.section == focus) else { return };
+        if wide {
+            ui.horizontal_top(|ui| {
+                let h = ui.available_height();
+                ui.allocate_ui_with_layout(vec2(list_w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    egui::ScrollArea::vertical().id_salt("idea-list").auto_shrink([false, false]).show(ui, |ui| rows(self, ui, list_w - 14.0));
+                });
+                egui::ScrollArea::vertical().id_salt("idea-full").auto_shrink([false, false]).show(ui, |ui| self.idea_card(ui, view, iv));
+            });
+        } else {
+            let h = (ui.available_height() * 0.38).max(80.0);
+            egui::ScrollArea::vertical().id_salt("idea-list").max_height(h).auto_shrink([false, true]).show(ui, |ui| rows(self, ui, ui.available_width() - 14.0));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_salt("idea-full").auto_shrink([false, false]).show(ui, |ui| self.idea_card(ui, view, iv));
+        }
+    }
+
+    /// One idea on one line: its name (click to see it in full), Loop, its length and its chords.
+    fn idea_row(&mut self, ui: &mut Ui, view: &View, iv: &IdeaView, focused: bool, width: f32) {
+        let id = iv.idea.section.clone();
+        let looped = view.section.as_deref() == Some(id.as_str());
+        let v = ui.visuals().clone();
+        let fill = if focused { v.selection.bg_fill.gamma_multiply(0.3) } else { v.faint_bg_color };
+        let edge = if looped { Stroke::new(1.5, BRAND) } else { Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color) };
+        egui::Frame::group(ui.style()).fill(fill).stroke(edge).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                let title = ui.add(egui::Label::new(RichText::new(format!("Idea {}", id.to_uppercase())).strong().color(BRAND)).sense(egui::Sense::click()));
+                if title.on_hover_text("Shows this idea in full beside the list.").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.jam.focus = Some(id.clone());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let b = ui.add(egui::Button::new(if looped { "Looping" } else { "Loop" }).selected(looped).small());
+                    if b.on_hover_text(if looped { "Play goes round this idea. Click to play the song on through." } else { "Play goes round this idea." }).clicked() {
+                        self.jam.focus = Some(id.clone());
+                        self.toggle_loop(&id);
+                        if !looped {
+                            let title = self.part_name(&id);
+                            if self.preparing() {
+                                self.play_when_ready = true;
+                                self.say(format!("Looping {title}. It plays as soon as the sounds are ready."), false);
+                            } else {
+                                if !self.playing {
+                                    self.toggle_play();
+                                }
+                                self.say(format!("Looping {title}. Press Looping to play the song on through."), false);
+                            }
+                        }
+                    }
+                    let chords = if iv.chords.trim().is_empty() { "no chords yet".to_string() } else { iv.chords.replace(" . ", " ").replace('.', "") };
+                    let line = format!("{} bars · {:.0} bpm · {}", iv.bars, iv.tempo, chords);
+                    let l = ui.add(egui::Label::new(RichText::new(line).weak().small()).truncate().sense(egui::Sense::click()));
+                    if l.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.jam.focus = Some(id.clone());
+                    }
+                });
+            });
+        });
+    }
+
     fn idea_card(&mut self, ui: &mut Ui, view: &View, iv: &IdeaView) {
         let id = iv.idea.section.clone();
         let take = &iv.idea.take;
@@ -1022,27 +1132,7 @@ impl St {
                         }
                     });
                 });
-                // With several ideas, only the looping one, the newest and any opened by hand show their
-                // details, so the list stays short and every idea's heading stays in sight.
-                let open_key = egui::Id::new(("idea-details-open", id.as_str()));
-                let newest = view.ideas.last().is_some_and(|i| i.idea.section == id);
-                let by_hand: Option<bool> = ui.data(|d| d.get_temp(open_key));
-                let something_loops = view.section.as_ref().is_some_and(|s| view.ideas.iter().any(|i| &i.idea.section == s));
-                let open = view.ideas.len() < 3 || by_hand.unwrap_or(looped || (newest && !something_loops));
-                if open {
-                    self.idea_details(ui, view, iv);
-                    if view.ideas.len() >= 3 && ui.small_button("Fewer details").clicked() {
-                        ui.data_mut(|d| d.insert_temp(open_key, false));
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        let chords = if iv.chords.trim().is_empty() { "no chords yet".to_string() } else { iv.chords.clone() };
-                        if ui.small_button("Details").on_hover_text("Chords, drummer, bass and takes of this idea.").clicked() {
-                            ui.data_mut(|d| d.insert_temp(open_key, true));
-                        }
-                        ui.add(egui::Label::new(RichText::new(chords).weak()).truncate());
-                    });
-                }
+                self.idea_details(ui, view, iv);
             });
         });
         // A freshly kept idea is brought into view.
@@ -1072,6 +1162,52 @@ fn short(label: &str) -> &str {
 /// The first word in a row of chords that is not a chord, if any.
 /// Bars are separated by |; % repeats the bar before.
 /// Whether the project has no ideas kept from the person's playing.
+/// The parts that play a part's chords for it: lanes playing a pattern or a bass style.
+pub(crate) fn chord_followers(sec: &crate::builder::SecView) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in &sec.play {
+        if p.written.is_empty() && (p.pattern.is_some() || p.lane == "bass") {
+            if !out.contains(&p.lane) {
+                out.push(p.lane.clone());
+            }
+        }
+    }
+    out
+}
+
+/// What a chord change means, in one status line: who plays the new chords, that recorded playing
+/// stays as it was, and whether the number of chords fits the part's length.
+pub(crate) fn chords_said(name: &str, chords: &str, bars: u32, follow: &[String], takes: bool) -> String {
+    let list = super::song::chord_bars(chords);
+    let n = list.len() as u32;
+    let mut s = format!("{name}: the chords are now {chords}.");
+    match follow.len() {
+        0 if takes => {}
+        0 => s.push_str(" Nothing plays them yet: add a bass or keys part, or play them yourself."),
+        1 => s.push_str(&format!(" The {} {} them.", follow[0], if follow[0].ends_with('s') { "follow" } else { "follows" })),
+        _ => {
+            let (last, rest) = follow.split_last().unwrap();
+            s.push_str(&format!(" The {} and {} follow them.", rest.join(", "), last));
+        }
+    }
+    if takes {
+        s.push_str(" Your recorded playing stays as you played it.");
+    }
+    if bars > 0 && n > bars {
+        s.push_str(&format!(
+            " {name} is {bars} bars long, so only the first {bars} chords play. To hear all {n}, make it {n} bars (Length, in its part panel)."
+        ));
+    } else if n > 0 && n < bars {
+        if bars % n == 0 {
+            s.push_str(&format!(" They repeat over its {bars} bars."));
+        } else {
+            let last = &list[((bars - 1) % n) as usize];
+            s.push_str(&format!(" They repeat over its {bars} bars, so the last bar plays {last}."));
+        }
+    }
+    s
+}
+
 pub(crate) fn unreadable_chord(chords: &str) -> Option<String> {
     for bar in chords.split('|') {
         for word in bar.split_whitespace() {
