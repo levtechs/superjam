@@ -41,7 +41,8 @@ song = { path = "crates/song" }
 # Incremental build data grew to several GB overnight and filled the disk once.
 incremental = false
 opt-level = 2
-debug = "line-tables-only"
+# No debug info: on macOS it keeps hundreds of object files beside the build (GBs on a nearly full disk).
+debug = false
 
 [profile.dev.package."*"]
 opt-level = 3

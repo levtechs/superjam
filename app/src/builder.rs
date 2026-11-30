@@ -2370,8 +2370,43 @@ impl Builder {
         // Newest first; what an agent did several times in a row is one line.
         let mut lines: Vec<LogLine> = Vec::new();
         let mut counts: Vec<u32> = Vec::new();
-        for raw in text.lines().rev().take(1500) {
+        // Parts renamed since: a line names a part by what it is called now.
+        let mut renamed: Vec<(String, String)> = Vec::new();
+        for raw in text.lines() {
             let Ok(v) = serde_json::from_str::<Value>(raw) else { continue };
+            if let (Some("set_section"), Some(false), Some(old), Some(new)) = (v["call"].as_str(), v["error"].as_bool(), v["section"].as_str(), v["rename"].as_str()) {
+                renamed.push((old.to_string(), new.to_string()));
+            }
+        }
+        let now_called = |id: &str, from: usize| {
+            let mut id = id.to_string();
+            for (o, n) in renamed.iter().skip(from) {
+                if *o == id {
+                    id = n.clone();
+                }
+            }
+            id
+        };
+        let mut seen_renames = renamed.len();
+        for raw in text.lines().rev().take(1500) {
+            let Ok(mut v) = serde_json::from_str::<Value>(raw) else { continue };
+            // Renames at or after this line apply to it (counted from the end).
+            let is_rename = v["call"].as_str() == Some("set_section") && v["error"].as_bool() == Some(false) && v["rename"].as_str().is_some();
+            if is_rename {
+                seen_renames = seen_renames.saturating_sub(1);
+                let by = v["by"].as_str().unwrap_or("agent").to_string();
+                if by != "human" && by != "window" {
+                    let old = v["section"].as_str().unwrap_or_default();
+                    let new = v["rename"].as_str().unwrap_or_default();
+                    let l = LogLine { t_ms: v["t"].as_u64().unwrap_or(0) as u128, by, text: format!("renamed {} to {}", part_title(old), part_title(new)), bad: false };
+                    lines.push(l);
+                    counts.push(1);
+                }
+                continue;
+            }
+            if let Some(sec) = v["section"].as_str().map(|s| now_called(s, seen_renames)) {
+                v["section"] = Value::String(sec);
+            }
             if let Some(l) = log_line(&v, &names) {
                 match lines.last() {
                     Some(prev) if prev.by == l.by && prev.text == l.text => *counts.last_mut().unwrap() += 1,
@@ -2603,7 +2638,27 @@ pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String])
             other => format!("the ending is now '{other}'"),
         });
     }
+    // A part that only got a new name is a rename, not one part taken out and another put in.
+    let body = |x: &song::Section| {
+        let mut j = serde_json::to_value(x).unwrap_or_default();
+        if let Some(m) = j.as_object_mut() {
+            m.remove("id");
+        }
+        j
+    };
+    let mut renames: Vec<(String, String)> = Vec::new();
+    for s in new.sections.iter().filter(|s| !old.sections.iter().any(|o| o.id == s.id)) {
+        if let Some(o) = old.sections.iter().find(|o| !new.sections.iter().any(|n| n.id == o.id) && !renames.iter().any(|(r, _)| *r == o.id) && body(o) == body(s)) {
+            renames.push((o.id.clone(), s.id.clone()));
+        }
+    }
+    for (o, n) in &renames {
+        out.push(format!("{} renamed to {}", name(o), name(n)));
+    }
     for s in &new.sections {
+        if renames.iter().any(|(_, n)| *n == s.id) {
+            continue;
+        }
         let Some(o) = old.sections.iter().find(|o| o.id == s.id) else {
             let mut with: Vec<String> = vec![];
             if s.drums.is_some() {
@@ -2674,11 +2729,12 @@ pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String])
         }
     }
     for o in &old.sections {
-        if !new.sections.iter().any(|s| s.id == o.id) {
+        if !new.sections.iter().any(|s| s.id == o.id) && !renames.iter().any(|(r, _)| *r == o.id) {
             out.push(format!("{} taken out", name(&o.id)));
         }
     }
-    if old.order != new.order {
+    let old_order: Vec<String> = old.order.iter().map(|id| renames.iter().find(|(o, _)| o == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.clone())).collect();
+    if old_order != new.order {
         out.push(format!("the parts now play in this order: {}", new.order.iter().map(|id| name(id).replace('"', "")).collect::<Vec<_>>().join(", ")));
     }
     if old.title != new.title && !new.title.is_empty() {

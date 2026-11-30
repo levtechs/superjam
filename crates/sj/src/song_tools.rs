@@ -875,7 +875,7 @@ fn set_section(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)>
                     *o = r.clone();
                 }
             }
-            did.push(format!("renamed to '{r}'"));
+            did.push(format!("renamed from '{id}' (its old name)"));
         }
     }
     if did.is_empty() {
