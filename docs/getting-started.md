@@ -156,7 +156,8 @@ The **Song** tab shows the whole song on a timeline: every part, the drums, bass
 Every change in this tab can be taken back with **Undo** (top left, or Cmd+Z).
 
 To play a recorded take again, click it on the Song timeline and press **Record it again**: the part loops,
-you play, press K, and the new take replaces the old one (Undo brings the old one back).
+you play, press K, and the new take replaces the old one (Undo brings the old one back). While it waits, an
+orange strip under the top bar says so; **Cancel** (or Escape) stops waiting and keeps the old take.
 
 ### Songs to open first
 
@@ -174,7 +175,8 @@ run the command twice.
 
 ## 8. The mix
 
-The **Mixer** has one level for each instrument, plus **Drums** (the whole kit) and **Everything**. **M** silences
+The **Mixer** has one level for each instrument, plus **Drums** (the whole kit) and **Everything**, in dB: drag a
+level, or click it and type a number. **M** silences
 a row; **S** plays only that row.
 
 ## When something is wrong
