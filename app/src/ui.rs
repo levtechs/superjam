@@ -670,7 +670,32 @@ impl St {
     /// is the section to loop again after undoing.
     pub(crate) fn call_undo(&mut self, name: &str, args: serde_json::Value, say: impl Into<String>, then_loop: Option<String>) {
         let say = say.into();
-        self.call_with(name, args, Pending { say: Some(say.clone()), undo: Some((say, then_loop)) });
+        let label = self.undo_words(name, &args).unwrap_or_else(|| say.clone());
+        self.call_with(name, args, Pending { say: Some(say), undo: Some((label, then_loop)) });
+    }
+
+    /// What Undo calls a change: "the bass change in Idea A", not the sentence that announced it
+    /// ("Undone: Idea A: the bass now plays Half-time" reads as if it plays half-time now).
+    fn undo_words(&self, name: &str, args: &serde_json::Value) -> Option<String> {
+        let sec = args.get("section").and_then(|v| v.as_str())?;
+        let part = self.view.as_ref().map(|v| Self::section_title(v, sec)).unwrap_or_else(|| format!("\"{sec}\""));
+        let has = |k: &str| args.get(k).is_some();
+        Some(match name {
+            "set_bass" if has("notes") && !has("style") && !has("follow_kick") => format!("the bass notes in {part}"),
+            "set_bass" => format!("the bass change in {part}"),
+            "set_drums" => format!("the drum change in {part}"),
+            "set_part" => {
+                let lane = args.get("part").and_then(|v| v.as_str()).unwrap_or("part");
+                if has("instrument") { format!("the {lane} sound in {part}") } else { format!("the {lane} change in {part}") }
+            }
+            "set_section" if has("chords") => format!("the chord change in {part}"),
+            "set_section" if has("bars") => format!("the length change of {part}"),
+            "set_section" if has("tempo") => format!("the tempo change of {part}"),
+            "set_section" if has("rename") => format!("the new name of {part}"),
+            "remove_from_song" if has("take") => format!("taking off that take in {part}"),
+            "remove_from_song" if has("part") => format!("taking that part out of {part}"),
+            _ => return None,
+        })
     }
 
     pub(crate) fn call_with(&mut self, name: &str, args: serde_json::Value, pending: Pending) {
@@ -757,7 +782,7 @@ impl St {
             self.undid = Some(what.trim_end_matches('.').to_string());
             self.say(format!("Taking back: {what}…"), false);
             self.busy += 1;
-            self.rewind = true;
+            // The playhead stays where it is (a loop that changed is caught by `sync_range`).
         }
     }
 

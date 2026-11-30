@@ -185,11 +185,16 @@ impl St {
             ui.label(RichText::new(self.opening()).weak());
             return;
         };
-        let Some(song) = view.song.clone() else { return };
-        let Some(sec) = song.sections.iter().find(|s| s.id == id).cloned() else {
-            ui.label(RichText::new(format!("There is no part \"{id}\" any more. Close this tab.")).weak());
+        let Some(sec) = view.song.as_ref().and_then(|song| song.sections.iter().find(|s| s.id == id).cloned()) else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} is not in this project (any more).", section_label(&view, id))).weak());
+                if ui.button("Close").clicked() {
+                    self.want_close_part = true;
+                }
+            });
             return;
         };
+        let song = view.song.clone().expect("checked above");
         let looped = view.section.as_deref() == Some(id);
         ui.horizontal(|ui| {
             if ui.button("Back to the song").on_hover_text("Closes this part and shows the whole song.").clicked() {

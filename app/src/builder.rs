@@ -106,6 +106,23 @@ fn list_words(w: &[&str]) -> String {
 /// Chords written for `old_bars` bars, laid over `new_bars` bars covering the
 /// same stretch of time (the tempo was read again, so the bar lines moved).
 /// Every chord cut down to its root with a fifth ("Cm7" becomes "C5"), bar lines and repeats kept.
+/// One root per bar for a single-note line: the first note-chord of each bar as a power chord
+/// ("E5 | A5 B5 C5 | D5 . C5" becomes "E5 | A5 | D5"), so the band follows the line's roots without
+/// changing chord on every note.
+pub fn bar_roots(chords: &str) -> String {
+    chords
+        .split('|')
+        .map(|bar| {
+            let first = bar.split_whitespace().find(|w| *w != "." && *w != "-");
+            match first {
+                Some("%") | None => "%".to_string(),
+                Some(w) => roots_only(w),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 pub fn roots_only(chords: &str) -> String {
     chords
         .split_whitespace()
@@ -1354,7 +1371,7 @@ impl Builder {
                     sec.chords = refit_chords(&take.chords, take.bars.max(1), sec.bars.max(1), sec.meter[0].max(1) as u32);
                     let style = ideas.iter().find(|i| i.section == id).and_then(|i| i.band.bass.first()).map(|b| b.name.clone());
                     if let (None, Some(style)) = (&sec.bass, style) {
-                        sec.bass = serde_json::from_value(json!({ "style": style })).ok();
+                        sec.bass = serde_json::from_value(json!({ "style": style, "follow_kick": false })).ok();
                     }
                     more = format!("The chords were read from it ({}), and a bass player joined. {more}", sec.chords);
                     new_key = Some((take.key.clone(), take.key_sure));
@@ -1425,7 +1442,7 @@ impl Builder {
                 }
                 // A single-note riff gives root notes, not major or minor: a guessed third
                 // would put wrong notes in the bass, so only the roots are kept.
-                let roots = (!melody_only && take.single_line && lane != "bass").then(|| roots_only(&sec.chords));
+                let roots = (!melody_only && take.single_line && lane != "bass").then(|| bar_roots(&sec.chords));
                 if let Some(r) = &roots {
                     sec.chords = r.clone();
                 }
@@ -1512,13 +1529,13 @@ impl Builder {
         let mut new = jam::section(section, &take, &idea.lane, band.grooves.first(), bass_style.as_deref(), idea.genre.as_deref())?;
         if idea.lane == "guitar" && take.single_line {
             // As when it was first kept: a single-note line gives the band its root notes.
-            new.chords = roots_only(&new.chords);
+            new.chords = bar_roots(&new.chords);
         }
         let mut song = song::store::load(&dir)?.context("the song is gone")?;
         let sec = song.sections.iter_mut().find(|s| s.id == section).context("that idea is no longer in the song")?;
         // What the person set by hand stays: only the reading of the playing changes.
         let mut stays = Vec::new();
-        let read_chords = |c: &str| c.trim() == idea.take.chords.trim() || c.trim() == roots_only(&idea.take.chords).trim();
+        let read_chords = |c: &str| c.trim() == idea.take.chords.trim() || c.trim() == roots_only(&idea.take.chords).trim() || c.trim() == bar_roots(&idea.take.chords).trim();
         if !read_chords(&sec.chords) && !sec.chords.trim().is_empty() {
             new.chords = refit_chords(&sec.chords, sec.bars.max(1), new.bars.max(1), sec.meter[0].max(1) as u32);
             stays.push("chords");

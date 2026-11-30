@@ -313,7 +313,7 @@ impl St {
                     for (c, about) in song::model::COMPS {
                         let on = !written && p.pattern.as_deref() == Some(c);
                         if ui.selectable_label(on, comp_title(c)).on_hover_text(about).clicked() && !on {
-                            self.call_undo("set_part", json!({"section": id, "part": lane, "comp": c, "notes": []}), format!("{name}: the {lane} now plays {}.", comp_title(c).to_lowercase()), then_loop.clone());
+                            self.call_undo("set_part", json!({"section": id, "part": lane, "comp": c, "notes": []}), format!("{name}: the {lane} now {} {}.", plays(&lane), comp_title(c).to_lowercase()), then_loop.clone());
                         }
                     }
                     if written {
@@ -805,10 +805,10 @@ impl St {
             let notes: Vec<_> = buf.notes.iter().map(|n| json!({"at": n.at, "len": n.len, "key": n.key, "vel": n.vel})).collect();
             let label = super::song::section_label(view, &id);
             let name = if label.starts_with("Idea ") { label } else { format!("\"{id}\"") };
-            let mut say = if p.written.is_empty() { format!("{name}: the {lane} now plays your notes. Undo goes back to its pattern.") } else { format!("{name}: {lane} notes changed.") };
+            let mut say = if p.written.is_empty() { format!("{name}: the {lane} now {} your notes. Undo goes back to its pattern.", plays(&lane)) } else { format!("{name}: {lane} notes changed.") };
             let (tool, mut args) = if lane == "bass" { ("set_bass", json!({"section": id, "notes": notes})) } else { ("set_part", json!({"section": id, "part": lane, "notes": notes})) };
             if let Some((chords, typed)) = new_chords.take() {
-                let switched = if p.written.is_empty() { format!(" The {lane} now plays written notes instead of its pattern (Undo goes back).") } else { String::new() };
+                let switched = if p.written.is_empty() { format!(" The {lane} now {} written notes instead of its pattern (Undo goes back).", plays(&lane)) } else { String::new() };
                 say = format!("{name}: {typed} put in on the {lane}. The part's chords are now {chords}, and the band follows them.{switched}");
                 args["chords"] = json!(chords);
             }
@@ -919,4 +919,9 @@ fn revoice(buf: &mut Buf, up: bool, octave: bool) {
 /// A text field other than the roll has the keyboard (a clicked button or the roll itself does not count).
 fn typing_elsewhere(ui: &Ui, roll: egui::Id) -> bool {
     ui.memory(|m| m.focused()).is_some_and(|f| f != roll && egui::text_edit::TextEditState::load(ui.ctx(), f).is_some())
+}
+
+/// "plays" or "play": the keys play, the guitar plays.
+fn plays(lane: &str) -> &'static str {
+    if lane.ends_with('s') { "play" } else { "plays" }
 }

@@ -288,7 +288,8 @@ fn cleanest_pass(k: &capture::keep::Kept, rate: u32, ko: &KeepOptions) -> Option
         eprintln!("repeats: {found:?} (selection {:.2}..{:.2}, bars {})", k.selection.start, k.selection.end, lp.bars);
     }
     let (bars_per, ranges) = found?;
-    if ranges.len() < 2 || bars_per < 2 {
+    // Two passes are as likely one phrase with a repeated figure as two tries: keep it whole.
+    if ranges.len() < 3 || bars_per < 2 {
         return None;
     }
     if !passes_alike(k, &ranges, bars_per) {
@@ -611,7 +612,8 @@ pub fn section(id: &str, take: &Take, lane: &str, groove: Option<&GrooveChoice>,
         v["drums"] = json!({ "groove": g.id, "words": genre.unwrap_or(""), "fill": "none", "crash": false });
     }
     if let Some(s) = bass_style {
-        v["bass"] = json!({ "style": s });
+        // The style chosen is the one heard (with the kick drum leading, every style sounds alike).
+        v["bass"] = json!({ "style": s, "follow_kick": false });
     }
     serde_json::from_value(v).context("the jam could not be written as a song section")
 }

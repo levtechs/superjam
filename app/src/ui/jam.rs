@@ -271,8 +271,9 @@ impl St {
             return;
         };
         // After an Undo, K keeps that same phrase the other way; a new phrase goes the usual way.
+        // (The undone keep may have used only one pass of the phrase, so compare with the shorter of the two.)
         let same = flip_for.is_none_or(|(ka, kb)| {
-            let len = b.saturating_sub(a).max(1);
+            let len = b.saturating_sub(a).max(1).min(kb.saturating_sub(ka).max(1));
             (b.min(kb)).saturating_sub(a.max(ka)) * 2 > len
         });
         let other = other || (flip && same);
@@ -501,6 +502,13 @@ impl St {
                         // Guitar over a looping idea: say what K does with chords and with a melody.
                         if smart {
                             ui.label(RichText::new(format!("chords: a new idea · a melody: on top of {}", self.keep_name(id))).weak().small());
+                        }
+                        // One click for "this is a new idea", whatever was played.
+                        if smart && ui.add_enabled(!self.jam.keeping, egui::Button::new("or: as a new idea").small()).on_hover_text("Keeps the phrase as a new idea at the loop's tempo, even a melody.").clicked() {
+                            self.jam.again_new = true;
+                            self.jam.again_for = None;
+                            self.jam.again_other = false;
+                            self.keep_as(false);
                         }
                         let other = if smart { format!("or: chords on top of {} too", self.keep_name(&id)) } else { format!("or: on top of {}", self.keep_name(&id)) };
                         if ui.add_enabled(!self.jam.keeping, egui::Button::new(other).small()).on_hover_text("Adds the phrase to this idea instead, at the idea's tempo, whatever it is. Shift+K.").clicked() {
@@ -802,8 +810,21 @@ impl St {
                 // The other likely tempos, in plain sight.
                 // Only the usual misreadings show as buttons (half, double, two thirds, one and a half, or the
                 // drummer's tempo, which comes first in the list); the rest stay in the menu.
-                let musical = |t: f64| [0.5, 2.0 / 3.0, 1.5, 2.0].iter().any(|r| (t / now / r - 1.0).abs() < 0.05);
-                let others: Vec<f64> = take.other_tempos.iter().copied().enumerate().filter(|(i, t)| (t / now - 1.0).abs() > 0.04 && (40.0..=240.0).contains(t) && (*i == 0 && take.other_tempos.len() == 1 || musical(*t))).map(|(_, t)| t).take(2).collect();
+                // Half and double come first (the usual misreading), using the reading itself when one is close;
+                // then the first other reading (the drummer's tempo after a keep at the player's own tempo).
+                let near = |t: f64| take.other_tempos.iter().copied().find(|o| (o / t - 1.0).abs() < 0.05);
+                let mut others: Vec<f64> = Vec::new();
+                for r in [0.5, 2.0] {
+                    let t = near(now * r).unwrap_or((now * r).round());
+                    if (40.0..=240.0).contains(&t) {
+                        others.push(t);
+                    }
+                }
+                if let Some(first) = take.other_tempos.first().copied() {
+                    if (first / now - 1.0).abs() > 0.04 && (40.0..=240.0).contains(&first) && others.iter().all(|o| (o / first - 1.0).abs() > 0.04) {
+                        others.push(first);
+                    }
+                }
                 if !others.is_empty() {
                     ui.label(RichText::new("maybe").weak().small());
                     for t in others {
