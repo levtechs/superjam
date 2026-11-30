@@ -62,6 +62,7 @@ pub fn defs() -> Vec<ToolDef> {
                     "meter": {"type": "string", "description": "e.g. 4/4, 3/4, 6/8, 12/8."},
                     "chords": {"type": "string", "description": "One entry per bar separated by '|', e.g. 'E | C#m | A | B'. Several chords in a bar share it evenly ('A B'); '.' holds the previous chord for a beat share ('C#m . . B' = three beats C#m, one B); '%' repeats the previous bar; 'N.C.' is no chord. The bars repeat when the list is shorter than the section. Names: C, Cm, C7, Cmaj7, Cm7, C9, C6, Csus4, Cdim, C5 (power chord), C/G (bass note)..."},
                     "copy_from": {"type": "string", "description": "An existing section id to copy everything from first."},
+                    "thin": {"type": "boolean", "description": "With copy_from on a new section: keep only the copy's drums and bass (a quiet intro)."},
                     "rename": {"type": "string", "description": "A new id for this section (one word, like verse or chorus-2); the order, the ideas and the loop follow."},
                     "at": {"type": "integer", "description": "For a new section only: its place in the order, 1 for first (default: the end)."}
                 }),
@@ -768,6 +769,12 @@ fn set_section(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)>
             }
         };
         sec.id = id.to_string();
+        // A thinner copy (an intro): only its drums and bass.
+        if a.get("thin").and_then(|v| v.as_bool()).unwrap_or(false) {
+            sec.parts.clear();
+            sec.takes.clear();
+            did.push("kept only its drums and bass".to_string());
+        }
         let copied = if s(a, "copy_from").is_some() { format!("; copied from '{}' ({}; tempo {} bpm kept, set tempo to change it)", s(a, "copy_from").unwrap_or_default(), copied_text(Some(&sec)).trim_start_matches(": "), bpm(sec.tempo)) } else { String::new() };
         song.sections.push(sec);
         let at = a.get("at").and_then(|v| v.as_u64()).map(|n| (n.max(1) as usize - 1).min(song.order.len()));

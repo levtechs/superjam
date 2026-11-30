@@ -181,33 +181,9 @@ impl St {
         // (A tie goes to the part the song starts with.)
         let Some(main) = w.iter().fold(None::<(f64, u32)>, |best, e| if best.is_none_or(|b| e.1 > b.1) { Some(*e) } else { best }).map(|e| e.0) else { return };
         let odd: Vec<(String, f64)> = parts.iter().filter(|(_, t, _)| (t / main - 1.0).abs() > 0.04).map(|(id, t, _)| (id.clone(), *t)).collect();
-        // Keys: of the ideas in the song (written parts follow the song's own key).
-        // In song order, so a tie goes to the key the song starts in. E minor and G major count as one key
-        // (the same notes).
-        let mut keyed: Vec<(String, String, u8, String)> = Vec::new();
-        for id in &song.order {
-            if keyed.iter().any(|k| &k.0 == id) {
-                continue;
-            }
-            if let Some(i) = view.ideas.iter().find(|i| &i.idea.section == id) {
-                if let Some(sig) = crate::builder::key_sig(&i.idea.take.key) {
-                    keyed.push((id.clone(), i.idea.take.key.clone(), sig, i.chords.clone()));
-                }
-            }
-        }
-        let mut kc: Vec<(u8, String, usize)> = Vec::new();
-        for (_, k, sig, _) in &keyed {
-            match kc.iter_mut().find(|e| e.0 == *sig) {
-                Some(e) => e.2 += 1,
-                None => kc.push((*sig, k.clone(), 1)),
-            }
-        }
-        let guessed = kc.iter().fold(None::<&(u8, String, usize)>, |best, e| if best.is_none_or(|b| e.2 > b.2) { Some(e) } else { best }).map(|e| (e.0, e.1.clone()));
-        // A key the person chose is the one every part is judged against, even with a single idea.
-        let chosen = song.key_set.then(|| crate::builder::key_sig(&song.key).map(|s| (s, song.key.clone()))).flatten();
-        let main_key = chosen.clone().or(guessed);
+        let (keyed, main_key, judge) = song_key_parts(view, song);
         let odd_key: Vec<(String, String)> = match &main_key {
-            Some((_, mk)) if kc.len() > 1 || chosen.is_some() => keyed.iter().filter(|k| !crate::builder::sits_with(&k.3, &k.1, mk)).map(|k| (k.0.clone(), k.1.clone())).collect(),
+            Some((_, mk)) if judge => keyed.iter().filter(|k| !crate::builder::sits_with(&k.3, &k.1, mk)).map(|k| (k.0.clone(), k.1.clone())).collect(),
             _ => Vec::new(),
         };
         if odd.is_empty() && odd_key.is_empty() {
@@ -297,20 +273,53 @@ impl St {
             ui.label(RichText::new(format!("{}{}:{:02} · {}{}", if keys > 1 { String::new() } else { format!("in {} · ", song.key) }, total / 60, total % 60, parts_text(&song), "")).weak());
             // How it starts and ends, in two clicks.
             let busy = self.busy();
-            let first = song.order.first().cloned();
-            let last = song.order.last().cloned();
-            let mut add: Option<(String, String, usize, String)> = None;
+            // An intro is made from the first real part, an outro from the last (not from each other).
+            let body = |x: &&String| !matches!(x.as_str(), "intro" | "outro");
+            let first = song.order.iter().find(body).cloned();
+            let last = song.order.iter().rev().find(body).cloned();
+            // (name, source, place, label, thin, chords)
+            let mut add: Option<(String, String, usize, String, bool, Option<String>)> = None;
+            let home = {
+                let (_, main, _) = song_key_parts(&view, &song);
+                main.map(|m| jam::key_chord(&m.1))
+            };
             ui.add_enabled_ui(!busy, |ui| {
                 ui.menu_button("Add an intro or outro  \u{23f7}", |ui| {
-                    for (name, src, at, what) in [("intro", first.clone(), 1usize, "before everything"), ("outro", last.clone(), song.order.len() + 1, "after everything")] {
+                    let mut items: Vec<(&str, Option<String>, usize, String, bool, Option<String>, &str)> = vec![];
+                    if let Some(src) = first.clone() {
+                        let l = section_label(&view, &src);
+                        items.push(("intro", Some(src.clone()), 1, format!("An intro: 4 bars of {l}, drums and bass only"), true, None, "A quiet start: the first 4 bars of that part with only its drums and bass. Open it to change it; Undo takes it away."));
+                        items.push(("intro", Some(src), 1, format!("An intro: 4 bars of {l}, the whole band"), false, None, "A copy of that part's first 4 bars, band and your playing. Open it to change it; Undo takes it away."));
+                    }
+                    if let Some(src) = last.clone() {
+                        let l = section_label(&view, &src);
+                        let bars = song.sections.iter().find(|x| x.id == src).map(|x| x.bars).unwrap_or(4).min(4) as usize;
+                        let chords = song.sections.iter().find(|x| x.id == src).map(|x| x.chords.clone()).unwrap_or_default();
+                        let ending = home.clone().filter(|_| !chords.trim().is_empty()).map(|h| {
+                            let mut b: Vec<String> = chords.split('|').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+                            if b.is_empty() {
+                                b.push(h.clone());
+                            }
+                            let mut out: Vec<String> = (0..bars).map(|i| b[i % b.len()].clone()).collect();
+                            if let Some(l) = out.last_mut() {
+                                *l = h.clone();
+                            }
+                            out.join(" | ")
+                        });
+                        let text = match &home {
+                            Some(h) if ending.is_some() => format!("An outro: 4 bars of {l}, ending on {h}"),
+                            _ => format!("An outro: 4 bars of {l}"),
+                        };
+                        items.push(("outro", Some(src), song.order.len() + 1, text, false, ending, "The last 4 bars of the song, ending on the song's home chord. Open it to change it; Undo takes it away."));
+                    }
+                    for (name, src, at, text, thin, chords, hint) in items {
                         let Some(src) = src else { continue };
                         let taken = song.all.iter().any(|x| x == name);
-                        let srcl = section_label(&view, &src);
-                        let text = format!("An {name}: 4 bars of {srcl}, {what}");
                         let r = ui.add_enabled(!taken, egui::Button::new(text));
-                        let r = if taken { r.on_disabled_hover_text(format!("There is already a part called {name}.")) } else { r.on_hover_text("A copy of that part's first 4 bars, band and your playing. Open it to change it; Undo takes it away.") };
+                        let r = if taken { r.on_disabled_hover_text(format!("There is already a part called {}.", cap_first(name))) } else { r.on_hover_text(hint) };
                         if r.clicked() {
-                            add = Some((name.to_string(), src, at, srcl));
+                            let srcl = section_label(&view, &src);
+                            add = Some((name.to_string(), src, at, srcl, thin, chords));
                             ui.close();
                         }
                     }
@@ -332,10 +341,16 @@ impl St {
                     }
                 });
             });
-            if let Some((name, src, at, srcl)) = add {
+            if let Some((name, src, at, srcl, thin, chords)) = add {
                 let bars = song.sections.iter().find(|x| x.id == src).map(|x| x.bars).unwrap_or(4).min(4);
-                let say = format!("Added an {name}: {bars} bars of {srcl}, {}. Click its name to hear it; open it to change it.", if name == "intro" { "before everything" } else { "after everything" });
-                self.call_with("set_section", json!({ "section": name, "copy_from": src, "bars": bars, "at": at }), super::Pending { say: Some(say), undo: Some((format!("adding the {name}"), None)) });
+                let how = if thin { ", drums and bass only" } else { "" };
+                let ends = chords.as_ref().and_then(|c| c.rsplit('|').next().map(|l| format!(", ending on {}", l.trim()))).unwrap_or_default();
+                let say = format!("Added an {name}: {bars} bars of {srcl}{how}{ends}, {}. Click its name to hear it; open it to change it.", if name == "intro" { "before everything" } else { "after everything" });
+                let mut args = json!({ "section": name, "copy_from": src, "bars": bars, "at": at, "thin": thin });
+                if let Some(c) = chords {
+                    args["chords"] = json!(c);
+                }
+                self.call_with("set_section", args, super::Pending { say: Some(say), undo: Some((format!("adding the {name}"), None)) });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy = self.busy();
@@ -397,12 +412,12 @@ impl St {
                     ui.label(RichText::new("Call it:").weak());
                     for n in ["intro", "verse", "chorus", "bridge", "solo", "outro"] {
                         if id == n {
-                            ui.add_enabled(false, egui::Button::new(format!("{n} (its name now)")));
+                            ui.add_enabled(false, egui::Button::new(format!("{} (its name now)", crate::builder::part_title(n))));
                             continue;
                         }
                         let taken = song.all.iter().any(|x| x == n);
                         let pick = if taken { (2..10).map(|k| format!("{n}-{k}")).find(|c| !song.all.iter().any(|x| x == c)).unwrap_or_else(|| n.to_string()) } else { n.to_string() };
-                        if ui.button(&pick).clicked() {
+                        if ui.button(crate::builder::part_title(&pick)).clicked() {
                             rename = Some(pick);
                             ui.close();
                         }
@@ -422,10 +437,11 @@ impl St {
             });
             if let Some(n) = rename.filter(|n| *n != id) {
                 if song.all.iter().any(|x| *x == n) {
-                    self.say(format!("There is already a part called {n}. Pick another name."), true);
+                    self.say(format!("There is already a part called {}. Pick another name.", crate::builder::part_title(&n)), true);
                 } else {
-                    let say = format!("{} is now called {n}.", cap_first(&name));
-                    self.call_with("set_section", json!({ "section": id, "rename": n }), super::Pending { say: Some(say), undo: Some((format!("naming {name} {n}"), None)) });
+                    let nt = crate::builder::part_title(&n);
+                    let say = format!("{} is now called {nt}.", cap_first(&name));
+                    self.call_with("set_section", json!({ "section": id, "rename": n }), super::Pending { say: Some(say), undo: Some((format!("naming {name} {nt}"), None)) });
                 }
             }
         });
@@ -1355,4 +1371,33 @@ impl St {
         let say = format!("The song is in {key} now. Parts in another key are named under the title, with a button that moves them. Nothing was moved.");
         self.call_with("set_song", json!({ "key": key }), super::Pending { say: Some(say), undo: Some((format!("setting the key to {key}"), None)) });
     }
+}
+
+/// Every part's key in song order, read from its chords ((id, key, signature, chords)), the key the song is judged
+/// against (the one the person chose, else the one most parts are in, a tie going to where the song starts), and
+/// whether to judge at all (a key was chosen, or the parts are in more than one).
+pub(crate) fn song_key_parts(view: &View, song: &SongView) -> (Vec<(String, String, u8, String)>, Option<(u8, String)>, bool) {
+    let mut keyed: Vec<(String, String, u8, String)> = Vec::new();
+    for id in &song.order {
+        if keyed.iter().any(|k| &k.0 == id) {
+            continue;
+        }
+        let heard = view.ideas.iter().find(|i| &i.idea.section == id).map(|i| i.idea.take.key.clone()).unwrap_or_default();
+        let chords = song.sections.iter().find(|x| &x.id == id).map(|x| x.chords.clone()).unwrap_or_default();
+        let key = crate::builder::idea_key(&chords, &heard);
+        if let Some(sig) = crate::builder::key_sig(&key) {
+            keyed.push((id.clone(), key, sig, chords));
+        }
+    }
+    let mut kc: Vec<(u8, String, usize)> = Vec::new();
+    for (_, k, sig, _) in &keyed {
+        match kc.iter_mut().find(|e| e.0 == *sig) {
+            Some(e) => e.2 += 1,
+            None => kc.push((*sig, k.clone(), 1)),
+        }
+    }
+    let guessed = kc.iter().fold(None::<&(u8, String, usize)>, |best, e| if best.is_none_or(|b| e.2 > b.2) { Some(e) } else { best }).map(|e| (e.0, e.1.clone()));
+    let chosen = song.key_set.then(|| crate::builder::key_sig(&song.key).map(|s| (s, song.key.clone()))).flatten();
+    let judge = kc.len() > 1 || chosen.is_some();
+    (keyed, chosen.or(guessed), judge)
 }

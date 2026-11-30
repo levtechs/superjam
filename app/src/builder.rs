@@ -484,6 +484,8 @@ pub struct DraftView {
     pub sections: Vec<String>,
     /// False when there was no song before these changes.
     pub can_go_back: bool,
+    /// The first part whose chords changed under something the person recorded: (part, take id, lane).
+    pub clash: Option<(String, String, String)>,
 }
 
 /// Values a second in `View::take_env`.
@@ -1991,13 +1993,25 @@ impl Builder {
                 }
                 take.with_drummer = (job.known_bpm.is_some() && own_kept.is_none() && own_tempo.is_none()) || (own_kept.is_some() && own_practice);
                 // A different key from the other ideas: said once, when it matters (the card shows it too).
-                if take.key_sure >= 0.4 {
-                    let mine = key_sig(&take.key);
-                    let mut keys: Vec<&str> = ideas.iter().filter(|i| i.section != id).map(|i| i.take.key.as_str()).collect();
-                    keys.sort();
-                    if let Some(k) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]).filter(|k| mine.is_some() && !sits_with(&take.chords, &take.key, k)) {
-                        says.push_str(&format!(" It is in {}; your other ideas are in {k}, so the key changes where they meet.", take.key));
+                {
+                    // Every part is judged by its chords (written parts too), so this agrees with the Song tab.
+                    let mine = idea_key(&take.chords, &take.key);
+                    let mut keys: Vec<String> = song_keys(Some(&*saved_song_or_none(&self.ctx.session.dir)), &id);
+                    if keys.is_empty() {
+                        keys = ideas.iter().filter(|i| i.section != id).map(|i| idea_key(&i.take.chords, &i.take.key)).collect();
                     }
+                    keys.sort();
+                    if let Some(k) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0].clone()).filter(|k| key_sig(&mine).is_some() && !sits_with(&take.chords, &mine, k)) {
+                        says.push_str(&format!(" It is in {mine}; the rest of the song is in {k}, so the key changes where they meet."));
+                    }
+                }
+                // A long recording (a dropped file, a long jam) makes one long part: say so, and how to shorten it.
+                let longest_other = ideas.iter().filter(|i| i.section != id).map(|i| i.take.bars).max().unwrap_or(0);
+                if take.bars > 16 && longest_other > 0 && take.bars > longest_other * 2 {
+                    says.push_str(&format!(
+                        " It is {} bars long, much longer than your other ideas; Length in its own tab (double-click its name on the Song tab) shortens it.",
+                        take.bars
+                    ));
                 }
                 let first = ideas.is_empty();
                 ideas.retain(|i| i.section != id);
@@ -2171,6 +2185,16 @@ impl Builder {
                 changes: draft_words(old.as_ref(), cur, &ideas_of),
                 sections: old.as_ref().map(|o| song::draft::changed_sections(o, cur)).unwrap_or_else(|| cur.sections.iter().map(|s| s.id.clone()).collect()),
                 can_go_back: d["accepted_rev"].as_u64().unwrap_or(0) != 0,
+                clash: old.as_ref().and_then(|o| {
+                    cur.sections.iter().find_map(|s| {
+                        let before = o.sections.iter().find(|x| x.id == s.id)?;
+                        if before.chords == s.chords {
+                            return None;
+                        }
+                        let t = s.takes.iter().find(|t| t.lane != "voice" && t.lane != "lead")?;
+                        Some((s.id.clone(), t.id.clone(), t.lane.clone()))
+                    })
+                }),
             }),
             _ => None,
         };
@@ -2410,6 +2434,22 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
 }
 
 /// What an agent changed in the song, in words a guitarist would use.
+/// ", in Bb major, away from the rest of the song (G major): Move it on the Song tab" when a part's chords sit
+/// in a key far from the other parts'; "" when they fit or cannot be read.
+fn far_key(song: &song::Song, s: &song::Section) -> String {
+    let Some(mine) = song::theory::key_of_chords(&s.chords) else { return String::new() };
+    let mut keys = song_keys(Some(song), &s.id);
+    if keys.is_empty() {
+        return String::new();
+    }
+    keys.sort();
+    let Some(main) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0].clone()) else { return String::new() };
+    if sits_with(&s.chords, &mine, &main) {
+        return String::new();
+    }
+    format!(", and its chords are in {mine}, away from the rest of the song ({main}); \"Move\" on the Song tab puts it in {main}")
+}
+
 pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String]) -> Vec<String> {
     let name = |id: &str| { let _ = ideas; part_title(id) };
     let mut out = vec![];
@@ -2462,7 +2502,7 @@ pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String])
             // Chords that nothing plays are a hole a person can only hear: say so.
             let chordless = !nothing && !s.chords.trim().is_empty() && !["guitar", "keys", "lead"].iter().any(|l| s.parts.contains_key(*l)) && !s.takes.iter().any(|t| t.lane != "voice");
             let lacks = if chordless { format!("{lacks}; nobody plays its chords yet (ask for a guitar or keys part, or play it yourself)") } else { lacks };
-            out.push(format!("new part {}: {} bars at {:.0} bpm{with}{lacks}", name(&s.id), s.bars, s.tempo));
+            out.push(format!("new part {}: {} bars at {:.0} bpm{with}{lacks}{}", name(&s.id), s.bars, s.tempo, far_key(new, s)));
             continue;
         };
         let mut what: Vec<String> = vec![];
@@ -2474,8 +2514,12 @@ pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String])
         }
         if o.chords != s.chords {
             match s.takes.iter().find(|t| t.lane != "voice" && t.lane != "lead") {
-                Some(t) => what.push(format!("new chords, but your recorded {} was played over the old ones (they may clash)", if t.lane == "bass" { "bass" } else { t.lane.as_str() })),
+                Some(t) => what.push(format!("new chords under your recorded {}", if t.lane == "bass" { "bass" } else { t.lane.as_str() })),
                 None => what.push("new chords".into()),
+            }
+            let far = far_key(new, s);
+            if !far.is_empty() {
+                what.push(far.trim_start_matches(", ").to_string());
             }
         }
         if !same(&v(&o.drums), &v(&s.drums)) {
@@ -2635,6 +2679,21 @@ pub fn shift_words(s: i32) -> String {
     let n = s.abs();
     let way = if s > 0 { "up" } else { "down" };
     if n == 1 { format!("moved a semitone {way}") } else { format!("moved {n} semitones {way}") }
+}
+
+/// The keys of a song's parts other than `but`, read from their chords (one entry per part that has chords).
+pub fn song_keys(song: Option<&song::Song>, but: &str) -> Vec<String> {
+    song.map(|s| s.sections.iter().filter(|x| x.id != but && !x.chords.trim().is_empty()).filter_map(|x| song::theory::key_of_chords(&x.chords)).collect()).unwrap_or_default()
+}
+
+/// The song as saved in a project folder, or an empty one.
+fn saved_song_or_none(dir: &std::path::Path) -> Box<song::Song> {
+    Box::new(song::store::load(dir).ok().flatten().unwrap_or_default())
+}
+
+/// An idea's key as its chords read ("E minor"), or the key heard in its playing when no chord can be read.
+pub fn idea_key(chords: &str, heard: &str) -> String {
+    song::theory::key_of_chords(chords).unwrap_or_else(|| heard.to_string())
 }
 
 /// Whether two ideas sound like they are in one key: their keys are close, or the chords of one sit in the other's key.

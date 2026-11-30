@@ -1175,15 +1175,26 @@ impl St {
                         self.toggle_loop(&id);
                     }
                     // A key that differs from the other ideas' is shown in another colour, with a word on hover.
-                    let mut keys: Vec<&str> = view.ideas.iter().filter(|o| o.idea.section != id && o.idea.take.key_sure >= 0.5).map(|o| o.idea.take.key.as_str()).collect();
-                    keys.sort();
-                    let common = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]);
-                    let odd = common.filter(|k| !crate::builder::sits_with(&iv.chords, &take.key, k) && take.key_sure >= 0.5);
+                    // Keys are read from the chords (an E-minor riff that ends on E major is still in E minor).
+                    let my_key = crate::builder::idea_key(&iv.chords, &take.key);
+                    // Judged against the same key as the Song tab, so the two never point opposite ways.
+                    let main: Option<String> = match view.song.as_deref() {
+                        Some(sv) if sv.order.iter().any(|o| o == &id) => {
+                            let (_, main, judge) = super::song::song_key_parts(view, sv);
+                            main.filter(|_| judge).map(|m| m.1)
+                        }
+                        _ => {
+                            let mut keys: Vec<String> = view.ideas.iter().filter(|o| o.idea.section != id).map(|o| crate::builder::idea_key(&o.chords, &o.idea.take.key)).collect();
+                            keys.sort();
+                            keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0].clone())
+                        }
+                    };
+                    let odd = main.as_deref().filter(|k| !crate::builder::sits_with(&iv.chords, &my_key, k));
                     let fit = odd.and_then(|k| crate::builder::key_fit(&iv.chords, k)).filter(|f| f.shift != 0);
                     ui.label(format!("{} bar{} · {:.0} bpm ·", iv.bars, if iv.bars == 1 { "" } else { "s" }, iv.tempo));
                     match odd {
                         Some(k) => {
-                            ui.label(RichText::new(&take.key).color(DRAFT)).on_hover_text(format!(
+                            ui.label(RichText::new(&my_key).color(DRAFT)).on_hover_text(format!(
                                 "Your other ideas are in {k}. They can still go in one song (the band follows each idea's own chords), but going from one to the other will change key."
                             ));
                             if let Some(f) = &fit {
@@ -1206,7 +1217,7 @@ impl St {
                             }
                         }
                         None => {
-                            ui.label(&take.key);
+                            ui.label(&my_key);
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

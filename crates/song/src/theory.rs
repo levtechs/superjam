@@ -468,3 +468,75 @@ mod tests {
         assert_eq!(v.len(), 3);
     }
 }
+
+/// The key a chord list is most likely in, judged by its notes ("E minor", "Bb major"). Of the major scales
+/// holding the most of its notes, and their relative minors, the one whose home chord the list starts on,
+/// ends on and comes back to most wins. Between a major and a minor on the same home note (E5 | Am | B5 | E),
+/// the notes that tell them apart decide, and a tie goes to minor when it starts on a minor or power chord.
+/// None when no chord can be read. `%`, `.`, `-` and `/` are skipped.
+pub fn key_of_chords(chords: &str) -> Option<String> {
+    let list: Vec<Chord> = chords
+        .split(|c: char| c.is_whitespace() || c == '|')
+        .filter(|w| !matches!(*w, "" | "%" | "." | "-" | "/"))
+        .filter_map(|w| parse_chord(w).ok())
+        .collect();
+    let first = list.first()?;
+    let last = list.last()?;
+    let pcs: Vec<u8> = list.iter().flat_map(|c| c.pcs()).map(|p| p % 12).collect();
+    let share = |sig: u8| -> f32 {
+        let inn = pcs.iter().filter(|p| [0u8, 2, 4, 5, 7, 9, 11].contains(&((*p + 12 - sig) % 12))).count();
+        inn as f32 / pcs.len().max(1) as f32
+    };
+    let best = (0..12u8).map(share).fold(0.0f32, f32::max);
+    let has = |pc: u8| pcs.iter().filter(|p| **p == pc % 12).count() as i32;
+    let opens_dark = first.third().is_none_or(|t| t == 3);
+    let mut pick: Option<(f32, u8, bool)> = None;
+    for sig in 0..12u8 {
+        if share(sig) < best - 0.02 {
+            continue;
+        }
+        for minor in [false, true] {
+            let tonic = if minor { (sig + 9) % 12 } else { sig };
+            let mut score = 0.0f32;
+            if first.root % 12 == tonic {
+                score += 3.0;
+            }
+            if last.root % 12 == tonic {
+                score += 2.0;
+            }
+            score += list.iter().filter(|c| c.root % 12 == tonic).count() as f32;
+            // The third, sixth and seventh above the home note tell major from minor.
+            let dark = has(tonic + 3) + has(tonic + 8) + has(tonic + 10);
+            let bright = has(tonic + 4) + has(tonic + 9) + has(tonic + 11);
+            if (dark > bright && minor) || (bright > dark && !minor) {
+                score += 1.0;
+            } else if dark == bright && minor == opens_dark {
+                score += 0.5;
+            }
+            if pick.is_none_or(|p| score > p.0) {
+                pick = Some((score, sig, minor));
+            }
+        }
+    }
+    let (_, sig, minor) = pick?;
+    let tonic = if minor { (sig + 9) % 12 } else { sig };
+    Some(format!("{} {}", note_name(tonic, sig_flats(sig)), if minor { "minor" } else { "major" }))
+}
+
+#[cfg(test)]
+mod key_of_chords_tests {
+    use super::key_of_chords;
+
+    #[test]
+    fn keys_read_from_chords() {
+        assert_eq!(key_of_chords("E5 | Am | B5 | E").as_deref(), Some("E minor"));
+        assert_eq!(key_of_chords("E | A | D | G | E | Am | D5 | G").as_deref(), Some("E minor"));
+        assert_eq!(key_of_chords("C | G | Am | F").as_deref(), Some("C major"));
+        assert_eq!(key_of_chords("Am | F | C | G").as_deref(), Some("A minor"));
+        assert_eq!(key_of_chords("Em | C | G | D").as_deref(), Some("E minor"));
+        assert_eq!(key_of_chords("E5 | D5 | C5 | D5").as_deref(), Some("E minor"));
+        assert_eq!(key_of_chords("G | C | D | G").as_deref(), Some("G major"));
+        assert_eq!(key_of_chords("Bb | Eb | F | Bb").as_deref(), Some("Bb major"));
+        assert_eq!(key_of_chords("% | ."), None);
+    }
+}

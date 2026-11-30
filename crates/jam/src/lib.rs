@@ -515,6 +515,9 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
     let key = k.analysis.key.key.name();
     let mut reading = chords::read(&k.audio, rate, grid, bar_start, lp.bars, &key_chord(&key));
     let (chords, chords_sure) = (reading.text(), reading.sure());
+    // The key the chords sit in is a better reading than the notes' key alone (an E-minor riff that ends on
+    // E major is still in E minor).
+    let key = song::theory::key_of_chords(&chords).unwrap_or(key);
     // Bar times in the audio that was given, not in the stretch looked at.
     for b in &mut reading.bars {
         b.start_s += k.offset;

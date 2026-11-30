@@ -179,18 +179,7 @@ impl St {
                         .on_hover_text("Puts the same recording into another part of the song as well.");
                     }
                     if ui.button("Record it again").on_hover_text("Loops this part so you can play it again. Press K when you have it: the new take replaces this one (Undo brings this one back).").clicked() {
-                        let lane_at = super::jam::LANES.iter().position(|l| l.0 == t.lane).unwrap_or(0);
-                        self.jam.lane = lane_at;
-                        self.jam.replace_take = Some((sec.clone(), take.clone()));
-                        if self.view.as_ref().and_then(|v| v.section.clone()).as_deref() != Some(sec.as_str()) {
-                            self.select(Some(sec.clone()));
-                        }
-                        if !self.listening() {
-                            self.listen_switch(true);
-                        }
-                        if !self.playing {
-                            self.toggle_play();
-                        }
+                        self.record_again(&sec, &take, &t.lane);
                         self.say(format!("Looping {title}. Play your {name} again and press K: it replaces the old take (Undo brings it back)."), false);
                         e.open = false;
                     }
@@ -228,4 +217,23 @@ fn bars_words(v: f64) -> String {
     let q = (v * 4.0).round() / 4.0;
     let n = if (q - q.round()).abs() < 1e-6 { format!("{}", q.round() as i64) } else { format!("{q}") };
     if (q - 1.0).abs() < 1e-6 { format!("{n} bar") } else { format!("{n} bars") }
+}
+
+impl St {
+    /// Loops a part, turns Listen on and plays, so the next K replaces `take` there with what he plays.
+    pub(crate) fn record_again(&mut self, sec: &str, take: &str, lane: &str) {
+        self.jam.lane = super::jam::LANES.iter().position(|l| l.0 == lane).unwrap_or(0);
+        self.jam.replace_take = Some((sec.to_string(), take.to_string()));
+        if self.view.as_ref().and_then(|v| v.section.clone()).as_deref() != Some(sec) {
+            self.select(Some(sec.to_string()));
+        }
+        if !self.listening() {
+            self.listen_switch(true);
+        }
+        if !self.playing {
+            self.toggle_play();
+        }
+        let word = if lane == "voice" { "singing" } else { lane };
+        self.say(format!("Looping {}. Play your {word} again and press K: it replaces the old take (Undo brings it back).", crate::builder::part_title(sec)), false);
+    }
 }

@@ -311,7 +311,7 @@ impl App {
                         std::fs::read_to_string(d.join("log.jsonl")).is_ok_and(|t| t.lines().any(|l| l.contains("\"by\"") && !l.contains("\"by\":\"human\"") && !l.contains("\"by\":\"window\"")))
                     };
                     if !self.st.activity.is_empty() || agent_here(&dir) {
-                        new.st.say(format!("Opened '{name}'. Your agent now works on this project too."), false);
+                        new.st.say(format!("Opened '{name}'. Your agent follows you here: what you ask it next works on this project."), false);
                     } else {
                         new.st.say(format!("Opened '{name}'."), false);
                     }
@@ -1591,6 +1591,22 @@ impl St {
         });
         if let Some(list) = below {
             ui.add(egui::Label::new(RichText::new(list).small().weak()).wrap());
+        }
+        // Chords changed under something he played: say what he can do about it, right here.
+        if let Some((sec, take, lane)) = d.clash.clone() {
+            let title = crate::builder::part_title(&sec);
+            let word = if lane == "voice" { "singing".to_string() } else { lane.clone() };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Your {word} in {title} was played over the old chords.")).color(DRAFT));
+                if ui
+                    .add_enabled(!self.busy(), egui::Button::new(format!("Play your {word} again over the new chords")).small())
+                    .on_hover_text("Loops that part with the new chords so you can play it again. Press K when you have it: the new take replaces the old one (Undo brings the old one back).")
+                    .clicked()
+                {
+                    self.record_again(&sec, &take, &lane);
+                }
+                ui.label(RichText::new("or \"Undo song changes\" to keep the old chords.").weak());
+            });
         }
         ui.add_space(3.0);
     }
