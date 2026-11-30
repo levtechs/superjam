@@ -77,6 +77,9 @@ little, and turns it into **idea A**, looping with a drummer and a bass player.
   new chords become a new idea. Undo, then K, keeps it the other way.
 - Playing you did not keep is not lost when you close SuperJam or switch projects: it is saved with the project
   and back on the tape next time you open it (the status line says so), so K or a drag still keeps it.
+  On the tape it is marked "from last time".
+- A part that plays more than once: click its second (or third) time on the Song timeline to loop that one;
+  Move earlier/later then moves that copy, and the loop follows it. A part name cut short shows in full on hover.
 - You can also drop a sound file (WAV, a voice memo, mp3, AIFF or FLAC) on the window. It becomes a new idea.
 
 On the idea's card:

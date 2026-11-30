@@ -70,6 +70,8 @@ pub struct JamSt {
     found_to: u64,
     /// Look for phrases on the whole tape once (after earlier playing was put back on it).
     pub(crate) scan_all: bool,
+    /// Where playing brought back from last time ends on the tape (its "ago" labels would be wrong).
+    pub(crate) restored_end: Option<u64>,
     /// Stretches that became ideas: start, end, idea.
     pub kept: Vec<(u64, u64, String)>,
     select: Option<(u64, u64)>,
@@ -120,6 +122,7 @@ impl Default for JamSt {
             found_at: Instant::now(),
             found_to: 0,
             scan_all: false,
+            restored_end: None,
             kept: Vec::new(),
             select: None,
             drag_from: None,
@@ -669,8 +672,13 @@ impl St {
         let band = |a: u64, b: u64| egui::Rect::from_min_max(egui::pos2(x_of(a as f64).max(rect.left()), rect.top() + 3.0), egui::pos2(x_of(b as f64).min(rect.right()), rect.bottom() - 3.0));
         // Seconds back from now.
         let first = ((back / 5.0).floor() as i32 + 1) * 5;
+        let restored_end = self.jam.restored_end.filter(|e| *e > 0);
         for s in (first..(back + SHOWN) as i32).step_by(5) {
             let x = rect.right() - rect.width() * ((s as f64 - back) / SHOWN) as f32;
+            // Playing brought back from last time has no "seconds ago" on this clock.
+            if restored_end.is_some_and(|e| (now as f64 - s as f64 * rate) < e as f64) {
+                continue;
+            }
             p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0, v.faint_bg_color));
             let label = if s >= 60 { format!("{}:{:02} ago", s / 60, s % 60) } else { format!("{s} s ago") };
             p.text(egui::pos2(x + 3.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(9.0), v.weak_text_color());
@@ -724,6 +732,20 @@ impl St {
         }
         if !self.listening() && now == 0 {
             p.text(rect.center(), egui::Align2::CENTER_CENTER, "The tape is empty", egui::FontId::proportional(12.0), v.weak_text_color());
+        }
+        // Playing brought back from last time: a line where it ends, and a label over it.
+        if let Some(e) = restored_end {
+            let x = x_of(e as f64);
+            if x > rect.left() && x < rect.right() - 1.0 {
+                p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0, v.text_color()));
+            }
+            let xr = x.min(rect.right()) - 4.0;
+            if xr > rect.left() + 90.0 {
+                let g = p.layout_no_wrap("from last time".into(), egui::FontId::proportional(10.0), v.text_color());
+                let r = egui::Rect::from_min_size(egui::pos2(xr - g.size().x - 6.0, rect.bottom() - g.size().y - 6.0), g.size() + vec2(6.0, 2.0));
+                p.rect_filled(r, 3.0, Color32::from_black_alpha(170));
+                p.galley(r.min + vec2(3.0, 1.0), g, v.text_color());
+            }
         }
         // Earlier playing is there: say so, and a way back to now.
         if back > 0.5 {

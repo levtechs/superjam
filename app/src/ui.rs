@@ -257,6 +257,7 @@ impl App {
         }
         if let Some((secs, ms, file)) = restored {
             app.st.jam.scan_all = true;
+            app.st.jam.restored_end = Some(app.st.remote.tape.available().1);
             app.st.restored = Some(file);
             let was = app.st.status.clone();
             let m = (secs / 60.0).floor() as u64;
