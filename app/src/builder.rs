@@ -1364,7 +1364,22 @@ impl Builder {
         let loops = self.whole_song(&song)?;
         let setup = self.ctx.setup(&st)?;
         let r = render::mix::render(&loops, &setup, None, 1, true)?;
-        let (x, _gain, _before, _after, _limited) = song::balance::to_loudness(&r.audio, render::RATE, -16.0, -1.0);
+        let (mut x, _gain, _before, _after, _limited) = song::balance::to_loudness(&r.audio, render::RATE, -16.0, -1.0);
+        // The last chord rings for at most 3 s, fading out over its last 1.5 s.
+        if let Ok(perf) = song::perform(&song) {
+            let rate = render::RATE as f64;
+            let end = ((perf.end_s + 3.0) * rate) as usize;
+            if x.l.len() > end {
+                x.l.truncate(end);
+                x.r.truncate(end);
+                let fade = (1.5 * rate) as usize;
+                for k in 0..fade.min(end) {
+                    let g = k as f32 / fade as f32;
+                    x.l[end - 1 - k] *= g;
+                    x.r[end - 1 - k] *= g;
+                }
+            }
+        }
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
@@ -1376,7 +1391,7 @@ impl Builder {
         if let Ok(perf) = song::perform(&song) {
             let tail = secs - perf.end_s;
             if tail >= 1.5 {
-                text.push_str(&format!(" (It ends with {tail:.0} s of the last notes ringing out.)"));
+                text.push_str(&format!(" (The last chord rings for {tail:.0} s after the final bar.)"));
             }
         }
         // Say when not everything is in the file.
@@ -1835,13 +1850,14 @@ impl Builder {
                     }
                     says = format!("{says} It sounded like you played at about {own:.0} bpm, not the drummer's {:.0}: it was kept at the drummer's tempo. If it sounds wrong, set it right with \"Tempo wrong?\" on the card.", job.known_bpm.unwrap_or(0.0));
                 }
-                take.with_drummer = job.known_bpm.is_some() && own_kept.is_none() && own_tempo.is_none();
+                take.with_drummer = (job.known_bpm.is_some() && own_kept.is_none() && own_tempo.is_none()) || (own_kept.is_some() && own_practice);
                 // A different key from the other ideas: said once, when it matters (the card shows it too).
-                if take.key_sure >= 0.5 {
-                    let mut keys: Vec<&str> = ideas.iter().filter(|i| i.section != id && i.take.key_sure >= 0.5).map(|i| i.take.key.as_str()).collect();
+                if take.key_sure >= 0.4 {
+                    let mine = key_sig(&take.key);
+                    let mut keys: Vec<&str> = ideas.iter().filter(|i| i.section != id).map(|i| i.take.key.as_str()).collect();
                     keys.sort();
-                    if let Some(k) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]).filter(|k| *k != take.key) {
-                        says.push_str(&format!(" Your other ideas are in {k}: they can still go in one song, but the key changes between them."));
+                    if let Some(k) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]).filter(|k| mine.is_some() && key_sig(k) != mine) {
+                        says.push_str(&format!(" It is in {}; your other ideas are in {k}, so the key changes where they meet.", take.key));
                     }
                 }
                 let first = ideas.is_empty();
@@ -2375,4 +2391,28 @@ mod erased {
 /// "idea A" for an idea kept under a letter; a named one (renamed to verse, say) by its name in quotes.
 pub fn idea_or_part(id: &str) -> String {
     if id.chars().count() == 1 && id.chars().all(|c| c.is_ascii_lowercase()) { format!("idea {}", id.to_uppercase()) } else { format!("\"{id}\"") }
+}
+
+/// A key's signature (0 to 11 sharps around the circle, as a pitch class of its major): E minor and G major are one.
+pub fn key_sig(key: &str) -> Option<u8> {
+    let mut w = key.split_whitespace();
+    let note = w.next()?;
+    let minor = w.next().is_some_and(|m| m.starts_with("min"));
+    let mut ch = note.chars();
+    let base: i32 = match ch.next()?.to_ascii_uppercase() {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let acc: i32 = ch.map(|c| match c {
+        '#' => 1,
+        'b' => -1,
+        _ => 0,
+    }).sum();
+    Some((base + acc + if minor { 3 } else { 0 }).rem_euclid(12) as u8)
 }

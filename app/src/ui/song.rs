@@ -182,7 +182,6 @@ impl St {
         let Some(main) = w.iter().fold(None::<(f64, u32)>, |best, e| if best.is_none_or(|b| e.1 > b.1) { Some(*e) } else { best }).map(|e| e.0) else { return };
         let odd: Vec<(String, f64)> = parts.iter().filter(|(_, t, _)| (t / main - 1.0).abs() > 0.04).map(|(id, t, _)| (id.clone(), *t)).collect();
         // Keys: of the ideas in the song (written parts follow the song's own key).
-        let in_song = |id: &str| song.order.iter().any(|o| o == id);
         // In song order, so a tie goes to the key the song starts in. E minor and G major count as one key
         // (the same notes).
         let mut keyed: Vec<(String, String, u8)> = Vec::new();
@@ -213,7 +212,8 @@ impl St {
         }
         let busy = self.busy();
         ui.horizontal_wrapped(|ui| {
-            if let Some((id, t)) = odd.first() {
+            let Some((id, t)) = odd.first() else { return };
+            {
                 let name = self.part_name(id);
                 let more = if odd.len() > 1 { format!(" ({} more parts too)", odd.len() - 1) } else { String::new() };
                 ui.label(RichText::new(format!("{name} plays at {t:.0} bpm; the rest of the song is at {main:.0}{more}.")).color(DRAFT).small());
@@ -226,12 +226,19 @@ impl St {
                     self.call_undo("set_tempo", json!({ "bpm": to, "section": id }), format!("{name} now plays at {to:.0} bpm, like the rest of the song."), None);
                 }
             }
-            if let (Some((_, m)), Some((id, k))) = (&main_key, odd_key.first()) {
-                let name = self.part_name(id);
-                let more = if odd_key.len() > 1 { format!(" ({} more ideas too)", odd_key.len() - 1) } else { String::new() };
-                ui.label(RichText::new(format!("{name} seems to be in {k}, the rest in {m}{more}: the key changes there. Fine if wanted; otherwise play it again in {m}.")).color(DRAFT).small());
-            }
         });
+        if let (Some((_, m)), Some((id, k))) = (&main_key, odd_key.first()) {
+            let name = self.part_name(id);
+            let more = if odd_key.len() > 1 { format!(" ({} more ideas too)", odd_key.len() - 1) } else { String::new() };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{name} is in {k}, the rest in {m}{more}: the key changes where they meet.")).color(DRAFT).small());
+                let id = id.clone();
+                if ui.small_button("Hear the change").on_hover_text("Plays the song from just before that part.").clicked() {
+                    self.hear_from(&id);
+                }
+                ui.label(RichText::new(format!("Fine if you like it; otherwise play it again in {m} and keep that.")).weak().small());
+            });
+        }
     }
 
     pub(super) fn song_panel(&mut self, ui: &mut Ui) {
@@ -1078,6 +1085,26 @@ pub(crate) fn cap_first(s: &str) -> String {
 /// What a part is called on the timeline.
 pub(crate) fn section_label(view: &View, id: &str) -> String {
     if view.ideas.iter().any(|i| i.idea.section == id) { idea_title(id) } else { id.to_string() }
+}
+
+impl St {
+    /// Plays the song on from two bars before a part (where a key or tempo change can be heard).
+    pub(super) fn hear_from(&mut self, id: &str) {
+        let Some(view) = self.view.clone() else { return };
+        let Some(song) = view.song.clone() else { return };
+        let Some(sec) = song.sections.iter().find(|s| s.id == id) else { return };
+        let before = song.sections.iter().take_while(|s| s.start_s < sec.start_s).last();
+        let back = before.map(|b| (b.dur_s / b.bars.max(1) as f64 * 2.0).min(sec.start_s - b.start_s)).unwrap_or(0.0);
+        let t = (sec.start_s - back).max(0.0);
+        self.select(None);
+        let rate = view.rate as f64;
+        let _ = self.remote.send(crate::engine::Msg::Seek((t * rate) as usize));
+        if !self.playing {
+            self.toggle_play();
+        }
+        let name = self.part_name(id);
+        self.say(format!("Playing from just before {name}."), false);
+    }
 }
 
 /// An idea's title: "Idea A" for a letter, else its own name ("Verse").

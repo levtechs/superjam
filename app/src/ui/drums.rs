@@ -180,6 +180,12 @@ pub struct DrumsSt {
     /// Taps since tapping started, and whether the loop has played while tapping.
     pub tapped: usize,
     tap_heard: bool,
+    /// The steps the grid shows: from, and how many (a page of bars when all would be too small).
+    pub view_from: i64,
+    pub view_len: i64,
+    /// The page the person picked, and when (while playing, the grid follows the playhead otherwise).
+    page: usize,
+    page_set: Option<Instant>,
 }
 
 impl DrumsSt {
@@ -187,7 +193,12 @@ impl DrumsSt {
     pub fn cell_center(&self, v: &DrumsView, row: usize, step: i64) -> Option<Pos2> {
         let r = self.grid_rect?;
         let (cells, rows) = cell_rects(r, self.label_w, v.steps());
-        Some(Pos2::new(cells.left() + (step as f32 + 0.5) * cells.width() / v.steps() as f32, rows.top() + (row as f32 + 0.5) * rows.height() / ROWS.len() as f32))
+        let len = if self.view_len > 0 { self.view_len } else { v.steps() };
+        let local = step - self.view_from;
+        if !(0..len).contains(&local) {
+            return None;
+        }
+        Some(Pos2::new(cells.left() + (local as f32 + 0.5) * cells.width() / len as f32, rows.top() + (row as f32 + 0.5) * rows.height() / ROWS.len() as f32))
     }
 
     /// Clicks and taps on top of what the view shows, until the song has them.
@@ -439,7 +450,7 @@ impl St {
     fn send_hand(&mut self, dv: Arc<DrumsView>, changes: Vec<Change>) {
         self.drums.working = true;
         let out = self.drums.worked.clone();
-        let say = self.drums_say(&dv.section, &say_changes(&changes));
+        let say = self.drums_say(&dv.section, &say_changes(&changes, &dv.cells()));
         std::thread::spawn(move || {
             let p = band::hand::apply(&dv.base, dv.grid, &changes, &dv.style, dv.seed ^ changes.len() as u64);
             let tab = band::tab::to_tab(&p, true);
@@ -522,6 +533,44 @@ impl St {
 
     fn drums_grid(&mut self, ui: &mut Ui, view: &View, dv: &DrumsView) {
         let label_w = 92.0;
+        let all = dv.steps();
+        let spb = dv.steps_per_bar().max(1);
+        let bars = (all / spb).max(1);
+        // How many bars fit with steps big enough to click (13 points), in whole halves of the part.
+        let room = (ui.available_width() - label_w).max(100.0);
+        let mut per_page = bars;
+        while per_page > 1 && room / ((per_page * spb) as f32) < 13.0 {
+            per_page = (per_page + 1) / 2;
+        }
+        let pages = ((bars + per_page - 1) / per_page) as usize;
+        if pages > 1 {
+            // While playing, follow the playhead unless a page was picked in the last 8 seconds.
+            let picked = self.drums.page_set.is_some_and(|t| t.elapsed().as_secs_f32() < 8.0);
+            if self.playing && !picked {
+                if let Some(f) = self.drum_frac(view, dv, 0.0) {
+                    self.drums.page = (((f * all as f64) as i64 / (per_page * spb)) as usize).min(pages - 1);
+                }
+            }
+            self.drums.page = self.drums.page.min(pages - 1);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Showing").weak().small());
+                for p in 0..pages {
+                    let a = p as i64 * per_page + 1;
+                    let b = ((p as i64 + 1) * per_page).min(bars);
+                    let label = if a == b { format!("bar {a}") } else { format!("bars {a}-{b}") };
+                    if ui.selectable_label(self.drums.page == p, label).clicked() {
+                        self.drums.page = p;
+                        self.drums.page_set = Some(Instant::now());
+                    }
+                }
+                ui.label(RichText::new("(a wider panel shows every bar at once; while playing, this follows the playhead)").weak().small());
+            });
+        } else {
+            self.drums.page = 0;
+        }
+        self.drums.view_from = self.drums.page as i64 * per_page * spb;
+        self.drums.view_len = (per_page * spb).min(all - self.drums.view_from).max(1);
+        let s0 = self.drums.view_from;
         let avail = ui.available_size();
         let row_h = ((avail.y - RULER - 24.0) / ROWS.len() as f32).clamp(16.0, 50.0);
         let size = vec2(avail.x.max(200.0), RULER + row_h * ROWS.len() as f32);
@@ -529,9 +578,9 @@ impl St {
         self.drums.grid_rect = Some(rect);
         self.drums.label_w = label_w;
         let total = dv.steps();
-        let spb = dv.steps_per_bar();
+        let vis = self.drums.view_len;
         let (cells, _) = cell_rects(rect, label_w, total);
-        let cw = cells.width() / total.max(1) as f32;
+        let cw = cells.width() / vis.max(1) as f32;
         let painter = ui.painter_at(rect);
         let v = ui.visuals();
         painter.rect_filled(cells, 3.0, v.extreme_bg_color);
@@ -539,8 +588,8 @@ impl St {
         let text_col = v.text_color();
         // Beats and bars.
         let per_beat = (dv.grid as f64 * dv.quarters_per_bar / dv.meter.0 as f64).round().max(1.0) as i64;
-        for s in 0..total {
-            let x = cells.left() + s as f32 * cw;
+        for s in s0..s0 + vis {
+            let x = cells.left() + (s - s0) as f32 * cw;
             if s % spb == 0 {
                 painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, cells.bottom())], Stroke::new(1.5, dim(text_col, 0.5)));
                 painter.text(Pos2::new(x + 3.0, rect.top()), Align2::LEFT_TOP, format!("{}", s / spb + 1), FontId::proportional(11.0), text_col);
@@ -568,9 +617,9 @@ impl St {
                 clear = Some(r);
             }
             painter.line_segment([Pos2::new(cells.left(), y0 + row_h), Pos2::new(cells.right(), y0 + row_h)], Stroke::new(1.0, Color32::from_white_alpha(10)));
-            for s in 0..total {
+            for s in s0..s0 + vis {
                 let Some((level, key)) = self.drums_cell(dv, r, s) else { continue };
-                let c = Pos2::new(cells.left() + (s as f32 + 0.5) * cw, y0 + row_h / 2.0);
+                let c = Pos2::new(cells.left() + ((s - s0) as f32 + 0.5) * cw, y0 + row_h / 2.0);
                 let full = (cw.min(row_h) * 0.5 - 1.0).max(2.0);
                 let rad = match level {
                     Level::Soft => (full * 0.55).max(2.5),
@@ -595,8 +644,11 @@ impl St {
         }
         // The playhead.
         if let Some(f) = self.drum_frac(&view, &dv, 0.0).filter(|_| self.playing || self.playhead() > 0) {
-            let x = cells.left() + f as f32 * cells.width();
-            painter.line_segment([Pos2::new(x, cells.top()), Pos2::new(x, cells.bottom())], Stroke::new(2.0, Color32::WHITE));
+            let at = f * total as f64 - s0 as f64;
+            if (0.0..vis as f64).contains(&at) {
+                let x = cells.left() + at as f32 * cw;
+                painter.line_segment([Pos2::new(x, cells.top()), Pos2::new(x, cells.bottom())], Stroke::new(2.0, Color32::WHITE));
+            }
         }
         if let Some(r) = clear {
             let steps: Vec<i64> = (0..total).filter(|s| self.drums_cell(dv, r, *s).is_some()).collect();
@@ -611,9 +663,9 @@ impl St {
             if !cells.contains(p) {
                 return None;
             }
-            let s = ((p.x - cells.left()) / cw).floor() as i64;
+            let s = s0 + ((p.x - cells.left()) / cw).floor() as i64;
             let r = ((p.y - cells.top()) / row_h).floor() as usize;
-            (r < ROWS.len() && (0..total).contains(&s)).then_some((r, s))
+            (r < ROWS.len() && (s0..s0 + vis).contains(&s)).then_some((r, s))
         };
         if let Some((r, s)) = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.secondary_clicked()).and_then(at) {
             let next = if resp.secondary_clicked() {
@@ -631,7 +683,7 @@ impl St {
             }
         }
         if let Some((r, s)) = resp.hover_pos().and_then(at) {
-            let x = cells.left() + s as f32 * cw;
+            let x = cells.left() + (s - s0) as f32 * cw;
             let y = cells.top() + r as f32 * row_h;
             painter.rect_stroke(Rect::from_min_size(Pos2::new(x, y), vec2(cw, row_h)), 2.0, Stroke::new(1.0, dim(BRAND, 0.8)), egui::StrokeKind::Inside);
         }
@@ -853,27 +905,49 @@ impl St {
 }
 
 /// "added 2 kick hits, took out 1 snare hit" and the like.
-fn say_changes(changes: &[Change]) -> String {
-    // The last change of each cell counts.
+fn say_changes(changes: &[Change], before: &BTreeMap<(usize, i64), DrumHit>) -> String {
+    // The last change of each cell counts, against what the cell had before.
     let mut last: BTreeMap<(usize, i64), Option<Level>> = BTreeMap::new();
     for c in changes {
         last.insert((c.row, c.step), c.level);
     }
+    let rank = |l: Level| match l {
+        Level::Soft => 0,
+        Level::Normal => 1,
+        Level::Loud => 2,
+    };
     let mut parts = vec![];
     for (r, (name, _)) in ROWS.iter().enumerate() {
-        let lv: Vec<&Option<Level>> = last.iter().filter(|((row, _), _)| *row == r).map(|(_, l)| l).collect();
-        let on = lv.iter().filter(|l| l.is_some()).count();
-        let off = lv.len() - on;
+        let (mut on, mut off, mut up, mut down) = (0, 0, 0, 0);
+        for ((row, step), now) in &last {
+            if *row != r {
+                continue;
+            }
+            let was = before.get(&(*row, *step)).map(|h| Level::of(h.vel));
+            match (was, now) {
+                (None, Some(_)) => on += 1,
+                (Some(_), None) => off += 1,
+                (Some(a), Some(b)) if rank(*b) > rank(a) => up += 1,
+                (Some(a), Some(b)) if rank(*b) < rank(a) => down += 1,
+                _ => {}
+            }
+        }
         let name = name.to_lowercase();
-        let n = |k: usize| if k == 1 { format!("1 {name} hit") } else { format!("{k} {name} hits") };
+        let n = |k: usize| if k == 1 { format!("a {name} hit") } else { format!("{k} {name} hits") };
         if on > 0 {
             parts.push(format!("{} put in", n(on)));
         }
         if off > 0 {
             parts.push(format!("{} taken out", n(off)));
         }
+        if up > 0 {
+            parts.push(format!("{} made louder", n(up)));
+        }
+        if down > 0 {
+            parts.push(format!("{} made softer", n(down)));
+        }
     }
-    if parts.is_empty() { "drums changed".into() } else { parts.join(", ") }
+    if parts.is_empty() { "the drums are as they were".into() } else { parts.join(", ") }
 }
 
 /// The grooves whose style names a word the person typed come first; otherwise the search's order.

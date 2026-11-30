@@ -1136,6 +1136,9 @@ impl St {
                     let mut back_to_guitar = false;
                     if name == "keep" {
                         self.jam.keeping = false;
+                        if !is_error {
+                            self.save_tape();
+                        }
                         self.jam.last_lead_auto = !is_error && text.contains("as a lead:");
                         self.jam.last_replaced = !is_error && text.starts_with("Recorded your");
                         // A lead, a voice or a bass is the exception: the next thing kept is guitar
@@ -2457,8 +2460,9 @@ impl St {
                 ui.label(RichText::new("To connect it: in opencode, add the SuperJam plugin (the folder opencode-superjam has the steps). In any other agent app, add this command where it asks for an \"MCP server\":").weak().small());
                 let cmd = connect_command_for(&self.project);
                 ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&cmd).monospace().small());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("sj mcp").monospace().small()).on_hover_text(&cmd);
+                    ui.label(RichText::new("(Copy gives the whole command, with this project in it)").weak().small());
                 });
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(cmd);
