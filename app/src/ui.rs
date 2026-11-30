@@ -121,6 +121,8 @@ pub struct St {
     pub(crate) want_panel: Option<Tab>,
     /// A loop choice the person made that the background thread has not shown back yet.
     pub(crate) sel_want: Option<Option<String>>,
+    /// Which time the selected part plays in the song is the one looping (0 is its first time).
+    pub(crate) sel_copy: usize,
     /// The panels open in the window, for the Panels menu.
     pub(crate) open_tabs: Vec<Tab>,
     /// "Back to the song" was pressed in a part's tab.
@@ -375,6 +377,7 @@ impl App {
                 view_range: (None, false),
                 want_panel: None,
                 sel_want: None,
+                sel_copy: 0,
                 open_tabs: Vec::new(),
                 want_close_part: false,
                 want_layout: None,
@@ -816,7 +819,7 @@ impl St {
             } else if let Some(v) = self.view.as_mut() {
                 let rate = v.rate.max(1) as f64;
                 let found = match (&want, &v.song) {
-                    (Some(id), Some(song)) => song.sections.iter().find(|s| &s.id == id).cloned(),
+                    (Some(id), Some(song)) => song::copy_of(song, id, self.sel_copy).cloned(),
                     _ => None,
                 };
                 if want.is_none() || found.is_some() {
@@ -827,6 +830,21 @@ impl St {
                     }
                 } else {
                     self.sel_want = None;
+                }
+            }
+        }
+        // The background thread loops a part's first time; a later copy chosen here wins.
+        if self.sel_copy > 0 {
+            let nth = self.sel_copy;
+            if let Some(v) = self.view.as_mut() {
+                let rate = v.rate.max(1) as f64;
+                let frames = v.frames;
+                let r = match (&v.section, &v.song) {
+                    (Some(id), Some(song)) => song::copy_of(song, id, nth).map(|s| ((s.start_s * rate) as usize, (((s.start_s + s.dur_s) * rate) as usize).min(frames))),
+                    _ => None,
+                };
+                if r.is_some() {
+                    v.range = r;
                 }
             }
         }
@@ -2237,12 +2255,12 @@ impl St {
         let mut db = self.edits.get(&key).map(|e| e.value).unwrap_or(view.group_db[i]);
         let before = db;
         ui.spacing_mut().slider_width = (ui.available_width() - 84.0).max(40.0);
-        let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1)).on_hover_text(hint);
+        let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1).update_while_editing(false)).on_hover_text(hint);
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
             let new = (db * 10.0).round() / 10.0;
             let old = view.group_db[i];
             let what = if name == "master" { "everything" } else { name };
-            self.mix_change(format!("the level of {what}"), |me| { me.call("set_mix", json!({ "target": name, "level_db": new })); });
+            self.mix_change(format!("making {what} {}", if new > old { "louder" } else { "quieter" }), |me| { me.call("set_mix", json!({ "target": name, "level_db": new })); });
             if (new - old).abs() >= 0.05 {
                 self.say(format!("{} is {} now. Undo puts it back.", song::cap_first(what), if new > old { "louder" } else { "quieter" }), false);
             }
@@ -2288,7 +2306,7 @@ impl St {
             let (one, played) = song::lane_label(view.song.as_deref(), s);
             let title = one.unwrap_or_else(|| target_title(s).to_string());
             let hint = if played.is_empty() { row_hint(s, view.silent[i]) } else { format!("{} {played}", row_hint(s, view.silent[i])) };
-            ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(title).color(if quiet { ui.visuals().weak_text_color() } else { target_colour(s) })).truncate()).on_hover_text(hint);
+            ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(title).color(if quiet { ui.visuals().weak_text_color() } else { target_colour(s) })).truncate()).on_hover_text(hint.clone());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let name = target_title(s).to_lowercase();
                 if ui.selectable_label(solo, "S").on_hover_text("Solo: hear only this. Click again to hear everything.").clicked() {
@@ -2300,17 +2318,27 @@ impl St {
                     self.say(if muted { format!("Back: {name}.") } else { format!("Muted: {name}.") }, false);
                 }
                 ui.spacing_mut().slider_width = (ui.available_width() - 84.0).max(40.0);
-                let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1)).on_hover_text("How loud this is. Higher is louder; 6 more is about twice as loud.");
+                let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1).update_while_editing(false)).on_hover_text("How loud this is. Higher is louder; 6 more is about twice as loud.");
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     let new = (db * 10.0).round() / 10.0;
                     let old = view.gains_db[i];
-                    self.mix_change(format!("the {name} level"), |me| { me.call("set_mix", json!({ "target": s, "level_db": new })); });
+                    self.mix_change(format!("making the {name} {}", if new > old { "louder" } else { "quieter" }), |me| { me.call("set_mix", json!({ "target": s, "level_db": new })); });
                     if (new - old).abs() >= 0.05 {
                         self.say(format!("{} is {} now. Undo puts it back.", target_title(s), if new > old { "louder" } else { "quieter" }), false);
                     }
                 }
             });
         });
+        if let Some(song) = view.song.as_deref() {
+            let sounds = song::lane_sounds(song, s);
+            if sounds.len() > 1 {
+                let names: Vec<String> = sounds.iter().map(|n| song::inst_title(n)).collect();
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(format!("plays: {}", names.join(", "))).small().weak()).truncate());
+                });
+            }
+        }
         if db != before {
             self.edits.insert(key, Edit { value: db, at: Instant::now() });
             self.push_levels();

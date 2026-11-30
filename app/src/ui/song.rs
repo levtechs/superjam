@@ -33,10 +33,16 @@ impl St {
     /// Loops this part (a loop range in the song), or plays the song on through with `None`.
     /// Instant: the song is already rendered; the choice is only remembered for later.
     pub(crate) fn select(&mut self, id: Option<String>) {
+        self.select_copy(id, 0);
+    }
+
+    /// Loops one particular time a part plays in the song (0 is its first).
+    pub(crate) fn select_copy(&mut self, id: Option<String>, nth: usize) {
+        self.sel_copy = nth;
         let Some(v) = self.view.as_mut() else { return };
         let rate = v.rate.max(1) as f64;
         let found = match (&id, &v.song) {
-            (Some(id), Some(song)) => song.sections.iter().find(|s| &s.id == id).cloned(),
+            (Some(id), Some(song)) => copy_of(song, id, nth).cloned(),
             _ => None,
         };
         if id.is_some() && found.is_none() {
@@ -64,13 +70,21 @@ impl St {
 
     /// Click on a part's name: loop it, or stop looping it.
     pub(crate) fn toggle_loop(&mut self, id: &str) {
-        let on = self.view.as_ref().is_some_and(|v| v.section.as_deref() == Some(id));
+        self.toggle_loop_copy(id, 0);
+    }
+
+    pub(crate) fn toggle_loop_copy(&mut self, id: &str, nth: usize) {
+        let on = self.view.as_ref().is_some_and(|v| v.section.as_deref() == Some(id)) && self.sel_copy == nth;
         if on {
             self.select(None);
             self.say("Playing the song on through.", false);
         } else {
-            let title = self.view.as_ref().map(|v| Self::section_title(v, id)).unwrap_or_else(|| id.to_string());
-            self.select(Some(id.to_string()));
+            let mut title = self.view.as_ref().map(|v| Self::section_title(v, id)).unwrap_or_else(|| id.to_string());
+            let copies = self.view.as_ref().and_then(|v| v.song.as_ref()).map(|s| s.sections.iter().filter(|x| x.id == id).count()).unwrap_or(1);
+            if copies > 1 {
+                title = format!("{title} (its {} time)", ordinal(nth + 1));
+            }
+            self.select_copy(Some(id.to_string()), nth);
             let hint = if self.playing { "Click its name again to play on through." } else { "Press Space to hear it." };
             self.say(format!("Looping {title}. {hint}"), false);
         }
@@ -192,7 +206,7 @@ impl St {
         // The looping part's arranging moves in plain sight (they are also on its right-click menu).
         // The row always takes the same room, so the part names never jump down under the pointer.
         let looping = view.section.clone().filter(|id| song.order.contains(id));
-        let mut order: Option<(Vec<String>, String, String)> = None;
+        let mut order: Option<(Vec<String>, String, String, Option<usize>)> = None;
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_height(22.0);
             let Some(id) = looping.clone() else {
@@ -200,8 +214,9 @@ impl St {
                 return;
             };
             let name = section_label(&view, &id);
-            let i = song.order.iter().position(|x| *x == id).unwrap_or(0);
-            let can = |how: Arrange| arrange(&song.order, i, how, &name);
+            let i = song.order.iter().enumerate().filter(|(_, x)| **x == id).map(|(i, _)| i).nth(self.sel_copy).or_else(|| song.order.iter().position(|x| *x == id)).unwrap_or(0);
+            let label = |x: &str| section_label(&view, x);
+            let can = |how: Arrange| arrange(&song.order, i, how, &name, &label);
             ui.label(RichText::new(format!("{}:", cap_first(&name))).color(crate::widgets::BRAND));
             let busy = self.busy();
             if ui.add_enabled(!busy, egui::Button::new("Repeat it").small()).on_hover_text("Plays this part once more, right after itself.").clicked() {
@@ -223,7 +238,12 @@ impl St {
                 self.open_section(&id);
             }
         });
-        if let Some((o, say, label)) = order {
+        if let Some((o, say, label, at)) = order {
+            // The loop stays on the copy that moved.
+            if let (Some(id), Some(at)) = (looping.as_ref(), at) {
+                self.sel_copy = o[..at].iter().filter(|x| *x == id).count();
+                self.sel_want = Some(Some(id.clone()));
+            }
             self.call_with("set_song", json!({ "order": o }), super::Pending { say: Some(say), undo: Some((label, None)) });
         }
         ui.add_space(2.0);
@@ -652,6 +672,13 @@ impl St {
         let at = resp.interact_pointer_pos();
         let in_lanes = at.is_some_and(|p| lanes.contains(p));
         let sec_at = |t: f64| song.sections.iter().find(|s| t >= s.start_s && t < s.start_s + s.dur_s).map(|s| s.id.clone());
+        // Which part, and which time it plays, at a moment of the song.
+        let copy_at = |t: f64| {
+            let k = song.sections.iter().position(|s| t >= s.start_s && t < s.start_s + s.dur_s)?;
+            let id = song.sections[k].id.clone();
+            let nth = song.sections[..k].iter().filter(|s| s.id == id).count();
+            Some((id, nth))
+        };
         // Drag a part's name along the top to move it in the song.
         let drag_key = egui::Id::new("song-drag-part");
         if only.is_none() && song.order.len() == song.sections.len() {
@@ -723,8 +750,8 @@ impl St {
             if let Some((sec, take)) = take_rects.iter().find(|(r, _)| r.contains(at)).and_then(|(_, n)| song.take_ids.get(*n)).cloned() {
                 self.take_open(ui.ctx(), &sec, &take);
             } else if at.y < rect.top() + head {
-                if let Some(id) = sec_at(t) {
-                    self.toggle_loop(&id);
+                if let Some((id, nth)) = copy_at(t) {
+                    self.toggle_loop_copy(&id, nth);
                 }
             } else {
                 // A click outside the looped part ends the loop: the song plays on from there.
@@ -741,16 +768,18 @@ impl St {
         // A part's own menu (right-click its name or anywhere in it).
         let menu_key = egui::Id::new(("song-menu-sec", only.unwrap_or("")));
         if resp.secondary_clicked() {
-            match resp.interact_pointer_pos().and_then(|p| sec_at(t_of(p.x))) {
-                Some(id) => ui.data_mut(|d| {
-                    d.insert_temp(menu_key, id);
+            match resp.interact_pointer_pos().and_then(|p| copy_at(t_of(p.x))) {
+                Some(c) => ui.data_mut(|d| {
+                    d.insert_temp(menu_key, c);
                 }),
                 None => ui.data_mut(|d| {
-                    d.remove::<String>(menu_key);
+                    d.remove::<(String, usize)>(menu_key);
                 }),
             }
         }
-        let ctx_sec = ui.data(|d| d.get_temp::<String>(menu_key));
+        let ctx_copy = ui.data(|d| d.get_temp::<(String, usize)>(menu_key));
+        let ctx_sec = ctx_copy.as_ref().map(|c| c.0.clone());
+        let ctx_nth = ctx_copy.as_ref().map(|c| c.1).unwrap_or(0);
         let mut act: Option<SecAct> = None;
         resp.context_menu(|ui| {
             let Some(id) = ctx_sec.clone() else {
@@ -759,7 +788,7 @@ impl St {
             };
             let name = section_label(view, &id);
             ui.label(RichText::new(&name).strong());
-            let looped = view.section.as_deref() == Some(id.as_str());
+            let looped = view.section.as_deref() == Some(id.as_str()) && self.sel_copy == ctx_nth;
             if ui.button(if looped { "Stop looping" } else { "Loop it" }).clicked() {
                 act = Some(SecAct::Loop(id.clone()));
                 ui.close();
@@ -770,10 +799,11 @@ impl St {
             }
             ui.separator();
             let n = song.order.len();
-            if let Some(i) = song.order.iter().position(|x| *x == id) {
+            if let Some(i) = song.order.iter().enumerate().filter(|(_, x)| **x == id).map(|(i, _)| i).nth(ctx_nth).or_else(|| song.order.iter().position(|x| *x == id)) {
                 let _ = n;
+                let label = |x: &str| section_label(view, x);
                 for (how, text) in [(Arrange::Earlier, "Move earlier"), (Arrange::Later, "Move later"), (Arrange::Repeat, "Repeat it"), (Arrange::Out, "Take out of the song")] {
-                    if let Some(change) = arrange(&song.order, i, how, &name) {
+                    if let Some(change) = arrange(&song.order, i, how, &name, &label) {
                         if ui.button(text).clicked() {
                             act = Some(SecAct::Order(change.0, change.1, change.2));
                             ui.close();
@@ -797,7 +827,7 @@ impl St {
             }
         });
         match act {
-            Some(SecAct::Loop(id)) => self.toggle_loop(&id),
+            Some(SecAct::Loop(id)) => self.toggle_loop_copy(&id, ctx_nth),
             Some(SecAct::Open(id)) => self.open_section(&id),
             Some(SecAct::Order(order, say, label)) => self.call_with("set_song", json!({ "order": order }), super::Pending { say: Some(say), undo: Some((label, None)) }),
             None => {}
@@ -824,11 +854,16 @@ pub(super) enum Arrange {
 /// What an arranging move does to the order for the part at place `i`: the new order, what to say
 /// and what Undo calls it (None when it cannot be done there). A move goes past copies of the same
 /// part right beside it, so something on screen really changes.
-pub(super) fn arrange(order: &[String], i: usize, how: Arrange, name: &str) -> Option<(Vec<String>, String, String)> {
+pub(super) fn arrange(order: &[String], i: usize, how: Arrange, name: &str, label: &dyn Fn(&str) -> String) -> Option<(Vec<String>, String, String, Option<usize>)> {
     let id = order.get(i)?.clone();
     let n = order.len();
-    let cap = cap_first(name);
     let mut o = order.to_vec();
+    // "Idea A" when it plays once; "Idea A's second time" when it plays more often.
+    let copies = order.iter().filter(|x| **x == id).count();
+    let which = |at: &[String], k: usize| -> String {
+        if copies > 1 { format!("{}'s {} time", cap_first(name), ordinal(at[..k].iter().filter(|x| **x == id).count() + 1)) } else { cap_first(name) }
+    };
+    let cap = cap_first(name);
     match how {
         Arrange::Repeat => {
             o.insert(i, id.clone());
@@ -841,7 +876,7 @@ pub(super) fn arrange(order: &[String], i: usize, how: Arrange, name: &str) -> O
             }
             let c = b - a + 1;
             let times = if c == 2 { "twice".to_string() } else { format!("{c} times") };
-            Some((o, format!("{cap} now plays {times} in a row here."), format!("repeating {name}")))
+            Some((o, format!("{cap} now plays {times} in a row here."), format!("repeating {name}"), Some(i)))
         }
         Arrange::Earlier => {
             let mut j = i;
@@ -853,7 +888,8 @@ pub(super) fn arrange(order: &[String], i: usize, how: Arrange, name: &str) -> O
             }
             let x = o.remove(i);
             o.insert(j - 1, x);
-            Some((o, format!("{cap} now comes earlier."), format!("moving {name} earlier")))
+            let after = o.get(j).map(|x| label(x)).unwrap_or_default();
+            Some((o.clone(), format!("{} now comes before {after}.", which(&o, j - 1)), format!("moving {name} earlier"), Some(j - 1)))
         }
         Arrange::Later => {
             let mut j = i;
@@ -865,14 +901,15 @@ pub(super) fn arrange(order: &[String], i: usize, how: Arrange, name: &str) -> O
             }
             let x = o.remove(i);
             o.insert(j + 1, x);
-            Some((o, format!("{cap} now comes later."), format!("moving {name} later")))
+            let before = o.get(j).map(|x| label(x)).unwrap_or_default();
+            Some((o.clone(), format!("{} now comes after {before}.", which(&o, j + 1)), format!("moving {name} later"), Some(j + 1)))
         }
         Arrange::Out => {
             if n < 2 {
                 return None;
             }
             o.remove(i);
-            Some((o, format!("{cap} is taken out of the song here (the part itself stays, in Jam)."), format!("taking {name} out of the song")))
+            Some((o, format!("{cap} is taken out of the song here (the part itself stays, in Jam)."), format!("taking {name} out of the song"), None))
         }
     }
 }
@@ -955,6 +992,33 @@ pub(super) fn sound_label(name: &str, about: &str) -> String {
 }
 
 /// The sounds that play a lane across the whole song, in the order they first come in.
+/// The nth time (0 is the first) a part plays in the song, or its last when it plays fewer times.
+pub(crate) fn copy_of<'a>(song: &'a SongView, id: &str, nth: usize) -> Option<&'a crate::builder::SecView> {
+    let mut it = song.sections.iter().filter(|s| s.id == id);
+    let mut last = None;
+    for (k, s) in it.by_ref().enumerate() {
+        if k == nth {
+            return Some(s);
+        }
+        last = Some(s);
+    }
+    last
+}
+
+pub(crate) fn ordinal(n: usize) -> &'static str {
+    match n {
+        1 => "first",
+        2 => "second",
+        3 => "third",
+        4 => "fourth",
+        5 => "fifth",
+        6 => "sixth",
+        7 => "seventh",
+        8 => "eighth",
+        _ => "later",
+    }
+}
+
 pub(crate) fn lane_sounds(song: &SongView, lane: &str) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for sec in &song.sections {
