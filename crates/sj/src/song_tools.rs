@@ -755,7 +755,7 @@ fn set_drums(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
 fn chords_with(sec: &mut song::Section, a: &Value) -> Result<()> {
     if let Some(c) = s(a, "chords") {
         for w in c.split(|ch: char| ch.is_whitespace() || ch == '|') {
-            if !w.is_empty() && w != "%" && w != "-" && song::theory::parse_chord(w).is_err() {
+            if !w.is_empty() && !matches!(w, "%" | "-" | "." | "/") && song::theory::parse_chord(w).is_err() {
                 bail!("'{w}' in chords is not a chord name");
             }
         }

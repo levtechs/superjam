@@ -1530,7 +1530,7 @@ impl St {
                 if !v.whole {
                     // Before there is a song, the practice drummer plays at any tempo.
                     let mut t = self.tempo_edit.unwrap_or(v.bpm.round());
-                    let r = ui.add_sized([74.0, ui.spacing().interact_size.y], egui::DragValue::new(&mut t).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm")).on_hover_text("The practice drummer's tempo. Drag it, or click it and type a number.");
+                    let r = ui.add_sized([74.0, ui.spacing().interact_size.y], egui::DragValue::new(&mut t).update_while_editing(false).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm")).on_hover_text("The practice drummer's tempo. Drag it, or click it and type a number.");
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, "Tempo"));
                     let now = v.bpm.round();
                     if r.dragged() || r.has_focus() {
@@ -2200,7 +2200,7 @@ impl St {
             let what = if name == "master" { "everything" } else { name };
             self.mix_change(format!("the level of {what}"), |me| { me.call("set_mix", json!({ "target": name, "level_db": new })); });
             if (new - old).abs() >= 0.05 {
-                self.say(format!("{} is now {new:+.1} dB (it was {old:+.1}). Undo puts it back.", song::cap_first(what)), false);
+                self.say(format!("{} is {} now. Undo puts it back.", song::cap_first(what), if new > old { "louder" } else { "quieter" }), false);
             }
         }
         if db != before {
@@ -2262,7 +2262,7 @@ impl St {
                     let old = view.gains_db[i];
                     self.mix_change(format!("the {name} level"), |me| { me.call("set_mix", json!({ "target": s, "level_db": new })); });
                     if (new - old).abs() >= 0.05 {
-                        self.say(format!("{} is now {new:+.1} dB (it was {old:+.1}). Undo puts it back.", target_title(s)), false);
+                        self.say(format!("{} is {} now. Undo puts it back.", target_title(s), if new > old { "louder" } else { "quieter" }), false);
                     }
                 }
             });

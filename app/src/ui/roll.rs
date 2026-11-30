@@ -185,7 +185,7 @@ impl St {
             }
             let key = egui::Id::new(("part-bars", id.as_str()));
             let mut bars: u32 = ui.data(|d| d.get_temp(key)).unwrap_or(sec.bars);
-            let r = ui.add(egui::DragValue::new(&mut bars).range(1..=64).suffix(" bars")).on_hover_text("Any length: drag or type a number of bars.");
+            let r = ui.add(egui::DragValue::new(&mut bars).update_while_editing(false).range(1..=64).suffix(" bars")).on_hover_text("Any length: drag or type a number of bars.");
             if r.changed() {
                 ui.data_mut(|d| d.insert_temp(key, bars));
             }
@@ -199,7 +199,7 @@ impl St {
             ui.label(RichText::new("Tempo").weak());
             let tkey = egui::Id::new(("part-tempo", id.as_str()));
             let mut tempo: f64 = ui.data(|d| d.get_temp(tkey)).unwrap_or(sec.tempo);
-            let r = ui.add(egui::DragValue::new(&mut tempo).range(40.0..=260.0).speed(0.5).fixed_decimals(0).suffix(" bpm")).on_hover_text("This part's own tempo. Drag, or click it and type a number.");
+            let r = ui.add(egui::DragValue::new(&mut tempo).update_while_editing(false).range(40.0..=260.0).speed(0.5).fixed_decimals(0).suffix(" bpm")).on_hover_text("This part's own tempo. Drag, or click it and type a number.");
             if r.changed() {
                 ui.data_mut(|d| d.insert_temp(tkey, tempo));
             }
@@ -427,8 +427,10 @@ impl St {
         // Typed chords also become the part's chords (the band follows them).
         let mut new_chords: Option<(String, String)> = None;
         if let Some(text) = typed {
-            // What was typed, as placements. With bar lines ("C | G Am | F") each piece between them is one
-            // bar (several chords split it evenly, % repeats the bar before); without, one chord per bar.
+            // What was typed, as placements, read the same way as the Chords field: with bar lines
+            // ("C | G Am | F") each piece between them is one bar (several chords split it evenly); without,
+            // each word is a bar. % repeats the bar before; . lets the chord before ring on.
+            let text = crate::widgets::chords_by_bar(&text);
             let has_bars = text.contains('|');
             let mut segs: Vec<(u64, u64, song::theory::Chord)> = Vec::new();
             let mut whole_bars: Vec<(usize, String)> = Vec::new();
@@ -470,6 +472,9 @@ impl St {
                             Ok(c) => {
                                 if let Some((a, pc)) = open.take() {
                                     segs.push((a, at, pc));
+                                } else if let Some(last) = segs.last_mut().filter(|l| l.1 == b * bar_t) {
+                                    // Dots at the start of the bar: the chord before rings on until here.
+                                    last.1 = at;
                                 }
                                 open = Some((at, c));
                             }
@@ -484,8 +489,13 @@ impl St {
                     }
                     if let Some((a, pc)) = open.take() {
                         segs.push((a, bar_end, pc));
+                    } else if let Some(last) = segs.last_mut().filter(|l| l.1 == b * bar_t) {
+                        // A bar of dots: the chord before rings on through it.
+                        last.1 = bar_end;
                     }
-                    whole_bars.push((b as usize, seg.clone()));
+                    // A bar that only rings on reads as a repeat of the bar before.
+                    let as_chords = if seg.split_whitespace().all(|w| matches!(w, "." | "-" | "/")) { "%".to_string() } else { seg.clone() };
+                    whole_bars.push((b as usize, as_chords));
                     shown.push(seg.clone());
                     prev_bar = Some(seg);
                 }
@@ -515,12 +525,22 @@ impl St {
                     at = end;
                 }
             }
+            let fits = segs.len();
+            if bad.is_none() && cut > 0 && fits <= cut {
+                bad = Some(String::new());
+            }
             if let Some(w) = bad {
                 chord_text = text.clone();
-                if w == "%" {
-                    self.say("% repeats the bar before, so it cannot come first.", true);
+                crate::widgets::select_all(ui.ctx(), field_id, &chord_text);
+                if w.is_empty() {
+                    let bars = (total_t / bar_t.max(1)).max(1);
+                    let (bar, beat) = (place / bar_t + 1, (place % bar_t) / beat_t + 1);
+                    let from = if beat > 1 { format!("bar {bar}, beat {beat}") } else { format!("bar {bar}") };
+                    self.say(format!("Nothing changed: only {fits} of those chords fit between {from} and the end of the part ({bars} bars). Click earlier in the roll to start there, or make the part longer with Length."), true);
+                } else if w == "%" {
+                    self.say("Nothing changed: % repeats the bar before, and there is no bar before it here. Type a chord first, like \"C | %\".", true);
                 } else {
-                    self.say(format!("\"{w}\" is not a chord I can read. Names like G, Am7, C6, F#m7b5 or Bb/D work."), true);
+                    self.say(format!("Nothing changed: \"{w}\" is not a chord I can read. Names like G, Am7, C6, F#m7b5 or Bb/D work; . lets a chord ring on, % repeats a bar."), true);
                 }
             } else if !segs.is_empty() {
                 buf.sel.iter_mut().for_each(|x| *x = false);
@@ -549,7 +569,7 @@ impl St {
                     prev = Some(keys);
                 }
                 let last_end = segs.last().map(|x| x.1).unwrap_or(place);
-                buf.place = Some(last_end.min(total_t.saturating_sub(SNAP)));
+                buf.place = Some(if segs.len() > 1 { place } else { last_end.min(total_t.saturating_sub(SNAP)) });
                 buf.fresh = segs.len() == 1;
                 chord_commit = true;
                 // The same chords, bar by bar, into the part's chords.
@@ -1028,5 +1048,5 @@ fn typing_elsewhere(ui: &Ui, roll: egui::Id) -> bool {
 
 /// "plays" or "play": the keys play, the guitar plays.
 fn plays(lane: &str) -> &'static str {
-    if lane.ends_with('s') { "play" } else { "plays" }
+    if lane == "keys" { "play" } else { "plays" }
 }

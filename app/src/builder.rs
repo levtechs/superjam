@@ -346,7 +346,7 @@ pub fn groove_words(grooves: &[jam::GrooveChoice]) -> Vec<(String, String)> {
         if out.iter().any(|(n, _)| n == &name) {
             // Same words as a chip before it: add another of its features, else its recorded tempo.
             let more = feats[i].iter().filter(|w| **w != pick).map(|w| format!("{name}, {w}")).find(|n| !out.iter().any(|(o, _)| o == n));
-            name = more.unwrap_or_else(|| format!("{name}, {:.0} bpm take", g.bpm));
+            name = more.unwrap_or_else(|| format!("{name}, {:.0} bpm", g.bpm));
         }
         let all = feats[i].join(", ");
         out.push((name, format!("A real drummer's take ({}), recorded at {:.0} bpm: {all}. It plays at your idea's tempo.", style(g), g.bpm)));

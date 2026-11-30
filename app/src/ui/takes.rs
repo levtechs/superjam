@@ -107,7 +107,7 @@ impl St {
 
                     ui.label("Starts at");
                     let r = ui
-                        .add(egui::DragValue::new(&mut e.at).range(1.0..=(e.bars.max(1) as f64 + 0.75)).speed(0.03).custom_formatter(|v, _| bar_words(v)).custom_parser(bar_parse))
+                        .add(egui::DragValue::new(&mut e.at).update_while_editing(false).range(1.0..=(e.bars.max(1) as f64 + 0.75)).speed(0.03).custom_formatter(|v, _| bar_words(v)).custom_parser(bar_parse))
                         .on_hover_text("Where in the part it comes in. Drag, or click it and type a bar, or a bar and a beat (\"2 3\").");
                     if r.drag_stopped() || r.lost_focus() {
                         e.at = (e.at * 4.0).round() / 4.0;
@@ -119,7 +119,7 @@ impl St {
 
                     ui.label("Plays for");
                     ui.horizontal(|ui| {
-                        let r = ui.add(egui::DragValue::new(&mut e.len).range(0.25..=256.0).speed(0.03).custom_formatter(|v, _| bars_words(v))).on_hover_text("How much of it is heard before it stops (or, when it repeats, how long the repeating goes on). It changes a beat at a time.");
+                        let r = ui.add(egui::DragValue::new(&mut e.len).update_while_editing(false).range(0.25..=256.0).speed(0.03).custom_formatter(|v, _| bars_words(v))).on_hover_text("How much of it is heard before it stops (or, when it repeats, how long the repeating goes on). It changes a beat at a time.");
                         if r.drag_stopped() || r.lost_focus() {
                             e.len = ((e.len * 4.0).round() / 4.0).max(0.25);
                         }
@@ -140,7 +140,7 @@ impl St {
 
                     ui.label("Leaves out");
                     ui.horizontal(|ui| {
-                        let r = ui.add(egui::DragValue::new(&mut e.skip).range(0.0..=600.0).speed(0.01).fixed_decimals(2).suffix(" seconds")).on_hover_text("Leaves out the start of the recording, for example a count-in or a fumbled first note.");
+                        let r = ui.add(egui::DragValue::new(&mut e.skip).update_while_editing(false).range(0.0..=600.0).speed(0.01).fixed_decimals(2).suffix(" seconds")).on_hover_text("Leaves out the start of the recording, for example a count-in or a fumbled first note.");
                         ui.label(RichText::new("from the start of the recording").weak());
                         if (r.drag_stopped() || r.lost_focus()) && (e.skip - t.src_start_s).abs() > 0.004 {
                             self.call_undo("set_take", json!({"section": sec, "take": take, "src_start_s": e.skip}), if e.skip < 0.005 { format!("Your {name} plays from the very start of the recording again.") } else { format!("Your {name} now leaves out the first {:.2} seconds of the recording.", e.skip) }, None);

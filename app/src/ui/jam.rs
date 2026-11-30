@@ -942,7 +942,7 @@ impl St {
                     let mut typed: f64 = ui.data(|d| d.get_temp(typed_key)).unwrap_or(now);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Or set it:").weak().small());
-                        let r = ui.add(egui::DragValue::new(&mut typed).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm"));
+                        let r = ui.add(egui::DragValue::new(&mut typed).update_while_editing(false).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm"));
                         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, "My tempo"));
                         if ui.button("Keep at this tempo").clicked() && (typed - now).abs() >= 0.5 {
                             pick = Some(typed);
@@ -1192,7 +1192,7 @@ pub(crate) fn chords_said(name: &str, chords: &str, bars: u32, follow: &[String]
     match follow.len() {
         0 if takes => {}
         0 => s.push_str(" Nothing plays them yet: add a bass or keys part, or play them yourself."),
-        1 => s.push_str(&format!(" The {} {} them.", follow[0], if follow[0].ends_with('s') { "follow" } else { "follows" })),
+        1 => s.push_str(&format!(" The {} {} them.", follow[0], if follow[0] == "keys" { "follow" } else { "follows" })),
         _ => {
             let (last, rest) = follow.split_last().unwrap();
             s.push_str(&format!(" The {} and {} follow them.", rest.join(", "), last));
@@ -1203,7 +1203,7 @@ pub(crate) fn chords_said(name: &str, chords: &str, bars: u32, follow: &[String]
     }
     if bars > 0 && n > bars {
         s.push_str(&format!(
-            " {name} is {bars} bars long, so only the first {bars} chords play. To hear all {n}, make it {n} bars (Length, in its part panel)."
+            " Only the first {bars} of the {n} chords play: {name} is {bars} bars (Length makes it longer)."
         ));
     } else if n > 0 && n < bars {
         if bars % n == 0 {
@@ -1219,7 +1219,7 @@ pub(crate) fn chords_said(name: &str, chords: &str, bars: u32, follow: &[String]
 pub(crate) fn unreadable_chord(chords: &str) -> Option<String> {
     for bar in chords.split('|') {
         for word in bar.split_whitespace() {
-            if word == "%" || word == "-" {
+            if matches!(word, "%" | "-" | "." | "/") {
                 continue;
             }
             if song::theory::parse_chord(word).is_err() {
