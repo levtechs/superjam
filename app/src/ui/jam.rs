@@ -302,7 +302,34 @@ impl St {
         let tape = self.remote.tape.clone();
         let (lo, hi) = tape.available();
         let marked = self.jam.select.take().filter(|(a, b)| *b > a + (rate * 0.2) as u64).map(|(a, b)| (a.max(lo), b.min(hi)));
-        let mut pick = marked.or_else(|| self.jam.phrases.last().copied().filter(|p| p.1 > lo));
+        let kept_part = |p: (u64, u64), share: u64| -> Option<String> {
+            let len = p.1.saturating_sub(p.0).max(1);
+            self.jam.kept.iter().find(|(ka, kb, _)| (p.1.min(*kb)).saturating_sub(p.0.max(*ka)) * share > len * (share - 1)).map(|k| k.2.clone())
+        };
+        let mut pick = marked.or_else(|| {
+            let last = self.jam.phrases.last().copied().filter(|p| p.1 > lo);
+            // Playing brought back from last time and nothing new since: its longest phrase not kept yet
+            // (the last one may be a short scrap).
+            match (last, self.jam.restored_end.filter(|e| *e > 0)) {
+                (Some(l), Some(e)) if l.1 <= e + rate as u64 => self
+                    .jam
+                    .phrases
+                    .iter()
+                    .copied()
+                    .filter(|p| p.1 <= e + rate as u64 && p.1 > lo && kept_part(*p, 2).is_none())
+                    .max_by_key(|p| p.1 - p.0)
+                    .or(Some(l)),
+                (l, _) => l,
+            }
+        });
+        // A marked stretch that is already an idea: say which, rather than make a copy.
+        if let Some(m) = marked {
+            if let Some(sec) = kept_part(m, 5) {
+                let name = self.part_name(&sec);
+                self.say(format!("That stretch is already kept: it is {name}. Mark another stretch, or play something new."), false);
+                return;
+            }
+        }
         if pick.is_none() && hi > lo {
             let (from, x) = tape.read_last(60.0);
             pick = find_phrases(from, &x, self.remote.rate).last().copied();

@@ -263,7 +263,7 @@ impl App {
             let m = (secs / 60.0).floor() as u64;
             let len = if m > 0 { format!("{m}:{:02}", (secs as u64) % 60) } else { format!("{} s", secs.round() as u64) };
             let back = format!(
-                "\"{}\" still had playing you did not keep, from {} ({len}). It is back on the tape: K keeps its last phrase, or drag over the tape to pick one.",
+                "\"{}\" still had playing you did not keep, from {} ({len}). It is back on the tape: K keeps it, or drag over the tape to pick a part of it.",
                 sj::session::project_name(&app.st.project),
                 crate::widgets::ago(ms)
             );
@@ -980,8 +980,11 @@ impl St {
         }
         let Some(mut x) = tape.read(from, hi) else { return true };
         // Everything on the tape that was not kept: what he kept is silenced here, the rest stays.
+        // (A little before and the ring after go with it, so no scrap of a kept phrase comes back.)
+        let (before, after) = (rate as u64 / 5, rate as u64 * 4 / 5);
         for (a, b, _) in &self.jam.kept {
-            let (a, b) = ((*a).max(from) - from, (*b).min(hi).max(from) - from);
+            let (a, b) = (a.saturating_sub(before), b + after);
+            let (a, b) = (a.max(from) - from, b.min(hi).max(from) - from);
             let n = x.len();
             for v in &mut x[(a as usize).min(n)..(b as usize).min(n)] {
                 *v = 0.0;
