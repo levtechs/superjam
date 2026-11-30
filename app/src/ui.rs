@@ -882,6 +882,9 @@ impl St {
     /// What Undo calls a change: "the bass change in Idea A", not the sentence that announced it
     /// ("Undone: Idea A: the bass now plays Half-time" reads as if it plays half-time now).
     fn undo_words(&self, name: &str, args: &serde_json::Value) -> Option<String> {
+        if name == "set_key" && args.get("section").is_none() {
+            return Some("moving the whole song to another key".into());
+        }
         let sec = args.get("section").and_then(|v| v.as_str())?;
         let part = self.view.as_ref().map(|v| Self::section_title(v, sec)).unwrap_or_else(|| crate::builder::part_title(sec));
         let has = |k: &str| args.get(k).is_some();
@@ -1316,7 +1319,11 @@ impl St {
                                                 self.jam.again_other = !other;
                                                 // The undone keep went on top when it was not "the new idea".
                                                 if w.starts_with("the new idea ") {
-                                                    more.push_str(" K now keeps that phrase on top of the looping idea.");
+                                                    // Only when an idea was looping can K put it on top; otherwise K makes the new idea again.
+                                                    match self.jam.keep_over.clone() {
+                                                        Some(over) => more.push_str(&format!(" K now keeps that phrase on top of {}.", self.part_name(&over))),
+                                                        None => self.jam.again_other = false,
+                                                    }
                                                 } else {
                                                     more.push_str(" K now keeps that phrase as a new idea.");
                                                 }
@@ -2461,7 +2468,7 @@ impl St {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy = self.busy();
-                if ui.add_enabled(!busy, egui::Button::new("Balance it for me").small()).on_hover_text("Sets each instrument's level the way a band is usually mixed: bass just under the drums, guitar close to them, keys further back, a lead or a voice on top. Undo puts the levels back.").clicked() && self.builder.jobs.send(crate::builder::Job::Balance).is_ok() {
+                if ui.add_enabled(!busy, egui::Button::new("Balance it for me").small()).on_hover_text("Sets each instrument's level the way a band is usually mixed: bass just under the drums, guitar close to them, keys further back, a lead or a voice on top. Your own recorded playing always ends up on top. The numbers are how far each part is turned from how it came in, not how loud it sounds. Undo puts the levels back.").clicked() && self.builder.jobs.send(crate::builder::Job::Balance).is_ok() {
                     self.busy += 1;
                 }
             });

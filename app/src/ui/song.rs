@@ -236,14 +236,29 @@ impl St {
                 && odd_key.iter().all(|o| crate::builder::key_sig(&o.1) == crate::builder::key_sig(k));
             if all_one {
                 let (m, k) = (m.clone(), k.clone());
+                // The parts keep their mood: an E-minor song moved onto D major's notes is in B minor, and says so.
+                let to = match (song::theory::key_tonic(&m), song::theory::key_tonic(&k)) {
+                    (Some((mpc, mmin)), Some((_, kmin))) if mmin != kmin => {
+                        let sig = (mpc + if mmin { 3 } else { 0 }) % 12;
+                        let pc = if kmin { (sig + 9) % 12 } else { sig };
+                        format!("{} {}", song::theory::note_name(pc, song::theory::sig_flats(sig)), if kmin { "minor" } else { "major" })
+                    }
+                    _ => m.clone(),
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("None of the parts is in {m}, the key you chose: they are in {k}.")).color(DRAFT).small());
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(format!("Move the whole song to {m}")).small())
-                        .on_hover_text("Moves every part's chords, written notes and recorded playing by the same step (the timing stays). Undo puts it back.")
-                        .clicked()
-                    {
-                        self.call_undo("set_key", json!({ "key": m }), format!("The whole song moved to {m}, your recorded playing with it; its timing is unchanged."), None);
+                    let (label, hover, said) = if to == m {
+                        (format!("Move the whole song to {m}"), "Moves every part's chords, written notes and recorded playing by the same step (the timing stays). Undo puts it back.".to_string(), format!("The whole song moved to {m}, your recorded playing with it; its timing is unchanged."))
+                    } else {
+                        let mood = if to.ends_with("minor") { "minor" } else { "major" };
+                        (
+                            format!("Move the whole song to {to} (the notes of {m})"),
+                            format!("Your parts are in a {mood} key, so they move to {to}, the {mood} key that uses the notes of {m}; they keep their mood. Every part's chords, written notes and recorded playing move by the same step (the timing stays). Undo puts it back."),
+                            format!("The whole song moved to {to}, which uses the notes of {m}, your recorded playing with it; its timing is unchanged."),
+                        )
+                    };
+                    if ui.add_enabled(!busy, egui::Button::new(label).small()).on_hover_text(hover).clicked() {
+                        self.call_undo("set_key", json!({ "key": to }), said, None);
                     }
                     if ui.add_enabled(!busy, egui::Button::new(format!("Make {k} the song's key")).small()).on_hover_text("Keeps the song as it is and calls its key what it really is.").clicked() {
                         self.choose_key(&k, song);

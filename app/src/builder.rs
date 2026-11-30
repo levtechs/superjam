@@ -1703,17 +1703,24 @@ impl Builder {
                 wants[i] = need.clamp(level[i].3 - 6.0, level[i].3 + 6.0).clamp(-24.0, 6.0);
             }
         }
+        let mut moved = false;
         for (k, (s, _t, _raw, g)) in level.iter().enumerate() {
             let want = wants[k];
             let name = crate::widgets::target_title(s).to_lowercase();
             if (want - g).abs() < 0.75 {
-                right.push(name);
+                if !own.contains(*s) {
+                    right.push(name);
+                }
                 continue;
             }
-            if want > *g { louder.push(name) } else { quieter.push(name) }
+            moved = true;
+            // His own playing is named once, below, by where it ends up (on top), not by which way its fader moved.
+            if !own.contains(*s) {
+                if want > *g { louder.push(name) } else { quieter.push(name) }
+            }
             new_gains.insert(s.to_string(), (want * 10.0).round() / 10.0);
         }
-        if louder.is_empty() && quieter.is_empty() {
+        if !moved {
             return Ok("The parts already sit well against the drums, so nothing changed.".into());
         }
         self.ctx.session.update(|st| {
@@ -1729,20 +1736,17 @@ impl Builder {
         };
         let mut parts = vec![];
         if !louder.is_empty() {
-            parts.push(format!("the {} louder", list(&louder)));
+            parts.push(format!("the {} came up", list(&louder)));
         }
         if !quieter.is_empty() {
-            parts.push(format!("the {} quieter", list(&quieter)));
+            parts.push(format!("the {} went down", list(&quieter)));
         }
-        let mut text = format!("Balanced against the drums: {}.", parts.join(", "));
-        if !right.is_empty() {
-            text.push_str(&format!(" The {} already sat well.", list(&right)));
-        }
-        let heard: Vec<String> = level.iter().enumerate().filter(|(_, l)| own.contains(l.0)).map(|(_, l)| crate::widgets::target_title(l.0).to_lowercase()).collect();
+        let heard: Vec<String> = level.iter().filter(|l| own.contains(l.0)).map(|l| crate::widgets::target_title(l.0).to_lowercase()).collect();
+        let mut text = if parts.is_empty() { "Balanced against the drums.".to_string() } else { format!("Balanced against the drums: {}.", parts.join(" and ")) };
         if !heard.is_empty() {
-            text.push_str(&format!(" Your {} now leads, above the band.", list(&heard)));
+            text.push_str(&format!(" Your {} stays on top.", list(&heard)));
         }
-        text.push_str(" (The numbers are how far each part is turned from how it came in, not how loud it sounds.) Undo puts the levels back.");
+        text.push_str(" Undo puts the levels back.");
         Ok(text)
     }
 
