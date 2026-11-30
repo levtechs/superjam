@@ -502,7 +502,7 @@ impl St {
                         if smart {
                             ui.label(RichText::new(format!("chords: a new idea · a melody: on top of {}", self.keep_name(id))).weak().small());
                         }
-                        let other = if smart { "or: always on top".to_string() } else { format!("or: on top of {}", self.keep_name(&id)) };
+                        let other = if smart { format!("or: chords on top of {} too", self.keep_name(&id)) } else { format!("or: on top of {}", self.keep_name(&id)) };
                         if ui.add_enabled(!self.jam.keeping, egui::Button::new(other).small()).on_hover_text("Adds the phrase to this idea instead, at the idea's tempo, whatever it is. Shift+K.").clicked() {
                             if flip {
                                 self.jam.again_other = false;
@@ -800,7 +800,10 @@ impl St {
                 .response
                 .on_hover_text("Reading a tempo from playing alone often lands on half or double. Playing along with the drummer avoids this.");
                 // The other likely tempos, in plain sight.
-                let others: Vec<f64> = take.other_tempos.iter().copied().filter(|t| (t / now - 1.0).abs() > 0.04 && (40.0..=240.0).contains(t)).take(2).collect();
+                // Only the usual misreadings show as buttons (half, double, two thirds, one and a half, or the
+                // drummer's tempo, which comes first in the list); the rest stay in the menu.
+                let musical = |t: f64| [0.5, 2.0 / 3.0, 1.5, 2.0].iter().any(|r| (t / now / r - 1.0).abs() < 0.05);
+                let others: Vec<f64> = take.other_tempos.iter().copied().enumerate().filter(|(i, t)| (t / now - 1.0).abs() > 0.04 && (40.0..=240.0).contains(t) && (*i == 0 && take.other_tempos.len() == 1 || musical(*t))).map(|(_, t)| t).take(2).collect();
                 if !others.is_empty() {
                     ui.label(RichText::new("maybe").weak().small());
                     for t in others {
