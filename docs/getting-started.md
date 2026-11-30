@@ -187,6 +187,11 @@ They are on the start page under "Songs to open first", and an empty project off
 "Two Bars of Sunday (your takes)" is built around two of your own recordings. Nothing is overwritten if you
 run the command twice.
 
+Give the song a shape in the Song tab's top row: "Add an intro or outro" puts 4 bars of the first part before
+everything (or of the last part after it), and "Ending" picks how it ends (the last chord rings out, it fades
+out, or it stops dead). Click a part's name and use "Name it" to call it intro, verse, chorus, bridge, solo or
+outro (or your own word); an idea keeps its card in Jam under its new name. Undo takes back each of these.
+
 When parts were kept on different days they may not match. The Song tab then says so under its title: a part
 at another tempo gets a button that plays it at the song's tempo (recorded playing is stretched without
 changing its pitch, and Undo puts it back exactly), and a part in another key is named (E minor and G major
