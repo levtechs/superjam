@@ -485,6 +485,12 @@ impl St {
                             continue;
                         }
                         let taken = song.all.iter().any(|x| x == n);
+                        // An intro opens the song and an outro ends it: offer them only there, and only once.
+                        let first = song.order.first() == Some(&id);
+                        let last = song.order.last() == Some(&id);
+                        if (n == "intro" && (taken || !first)) || (n == "outro" && (taken || !last)) {
+                            continue;
+                        }
                         let pick = if taken { (2..10).map(|k| format!("{n}-{k}")).find(|c| !song.all.iter().any(|x| x == c)).unwrap_or_else(|| n.to_string()) } else { n.to_string() };
                         if ui.button(crate::builder::part_title(&pick)).clicked() {
                             rename = Some(pick);

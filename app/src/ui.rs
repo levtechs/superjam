@@ -1822,7 +1822,7 @@ impl St {
                 if v.whole {
                     let looping = v.section.as_ref().map(|id| song::section_label(v, id));
                     let (text, tip) = match &looping {
-                        Some(name) => (RichText::new(format!("Looping {}", name.strip_prefix("Idea ").map(|r| format!("idea {r}")).unwrap_or_else(|| name.clone()))).color(BRAND).strong(), "Play goes round this part. Click to play the song on through instead."),
+                        Some(name) => (RichText::new(format!("Looping {name}")).color(BRAND).strong(), "Play goes round this part. Click to play the song on through instead."),
                         None => (RichText::new("Song").weak(), "Play plays the song through. Click a part's name in Song (or Loop on an idea) to loop it."),
                     };
                     let r = ui.add(egui::Button::new(text).frame(false).truncate());
