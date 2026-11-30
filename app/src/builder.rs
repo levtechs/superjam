@@ -2527,7 +2527,12 @@ fn far_key(song: &song::Song, s: &song::Section) -> String {
     if sits_with(&s.chords, &mine, &main) {
         return String::new();
     }
-    format!(", and its chords are in {mine}, away from the rest of the song ({main}); \"Move\" on the Song tab puts it in {main}")
+    let movable = s.takes.is_empty() && key_fit(&s.chords, &main).is_some_and(|f| f.shift != 0 && f.outside.len() <= 1);
+    if movable {
+        format!(", and its chords are in {mine}, away from the rest of the song ({main}); \"Move\" on the Song tab puts it in {main}")
+    } else {
+        format!(", and its chords are in {mine}, away from the rest of the song ({main})")
+    }
 }
 
 pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String]) -> Vec<String> {

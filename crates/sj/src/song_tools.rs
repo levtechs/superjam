@@ -524,7 +524,11 @@ fn set_key(song: &mut Song, a: &Value, dir: &std::path::Path) -> Result<(String,
             if song.sections.is_empty() {
                 bail!("the song has no sections yet; nothing to move");
             }
-            let k = key_sig(&song.key).map(|s| (s, key_words(&song.key))).or_else(|| song.lead_section().and_then(|x| section_key(x, song, &ideas)));
+            // A key the person chose says where the song should be, not where its parts are: read the parts.
+            let parts = song.lead_section().and_then(|x| section_key(x, song, &ideas));
+            let k = if song.key_set && want.is_some() { parts.clone() } else { None }
+                .or_else(|| key_sig(&song.key).map(|s| (s, key_words(&song.key))))
+                .or(parts);
             (k.as_ref().map(|x| x.0), k.map(|x| x.1).unwrap_or_default(), song.sections.iter().map(|x| x.id.clone()).collect())
         }
     };
@@ -556,7 +560,10 @@ fn set_key(song: &mut Song, a: &Value, dir: &std::path::Path) -> Result<(String,
         takes += sec.takes.len();
     }
     if only.is_none() {
-        song.key = move_key_name(&song.key, semis);
+        song.key = match (&want, song.key_set) {
+            (Some(k), true) => k.clone(),
+            _ => move_key_name(&song.key, semis),
+        };
     }
     let what = match &only {
         Some(id) => format!("Moved \"{id}\""),
@@ -774,7 +781,17 @@ fn set_section(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)>
         if a.get("thin").and_then(|v| v.as_bool()).unwrap_or(false) {
             sec.parts.clear();
             sec.takes.clear();
-            did.push("kept only its drums and bass".to_string());
+            if let Some(d) = sec.drums.as_mut() {
+                d.intensity = 0.3;
+                d.crash = false;
+                d.fill = "none".into();
+            }
+            if let Some(b) = sec.bass.as_mut() {
+                b.simpler = true;
+                b.busier = false;
+                b.octave_jumps = false;
+            }
+            did.push("kept only its drums and bass, played quietly".to_string());
         }
         // An outro whose last bars change: recorded playing stops before them.
         if let Some(n) = a.get("takes_bars").and_then(|v| v.as_f64()).filter(|n| *n > 0.0) {

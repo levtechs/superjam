@@ -880,9 +880,35 @@ impl St {
         let name = super::song::idea_title(&id);
         let then_loop = looped.then(|| id.clone());
         // His playing now under chords in another key: say so here too, with the same two ways out.
-        if let Some(song) = view.song.as_ref() {
-            if let Some(c) = super::song::take_clashes(view, song).into_iter().find(|c| c.id == id) {
-                self.clash_line(ui, &c, 1);
+        let clash = view.song.as_ref().and_then(|song| super::song::take_clashes(view, song).into_iter().find(|c| c.id == id));
+        match clash {
+            Some(c) => self.clash_line(ui, &c, 1),
+            None => {
+                if let Some((k, f)) = idea_move(view, iv) {
+                    let name = super::song::idea_title(&id);
+                    let played = !iv.takes.is_empty();
+                    let out = if f.outside.is_empty() { String::new() } else { crate::builder::outside_words(&f.outside) };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("Your other parts are in {k}.")).color(DRAFT).small());
+                        let hint = format!(
+                            "Moves this idea's chords{} {} (the timing stays), so it sits in {k}.{out} Undo puts it back.",
+                            if played { " and your recorded playing" } else { "" },
+                            crate::builder::shift_words(f.shift).trim_start_matches("moved ")
+                        );
+                        if ui.add_enabled(!self.busy(), egui::Button::new(format!("Move to {k}")).small()).on_hover_text(hint).clicked() {
+                            self.call_undo(
+                                "set_key",
+                                serde_json::json!({ "section": id, "semitones": f.shift }),
+                                format!(
+                                    "{name} {} to sit in {k}{}.{out}",
+                                    crate::builder::shift_words(f.shift),
+                                    if played { ", your recorded playing with it; its timing is unchanged" } else { "" }
+                                ),
+                                None,
+                            );
+                        }
+                    });
+                }
             }
         }
         ui.horizontal(|ui| {
@@ -1196,31 +1222,12 @@ impl St {
                         }
                     };
                     let odd = main.as_deref().filter(|k| !crate::builder::sits_with(&iv.chords, &my_key, k));
-                    let fit = odd.and_then(|k| crate::builder::key_fit(&iv.chords, k)).filter(|f| f.shift != 0);
                     ui.label(format!("{} bar{} · {:.0} bpm ·", iv.bars, if iv.bars == 1 { "" } else { "s" }, iv.tempo));
                     match odd {
                         Some(k) => {
                             ui.label(RichText::new(&my_key).color(DRAFT)).on_hover_text(format!(
                                 "Your other ideas are in {k}. They can still go in one song (the band follows each idea's own chords), but going from one to the other will change key."
                             ));
-                            if let Some(f) = &fit {
-                                let shift = f.shift;
-                                let hint = format!(
-                                    "Moves this idea's chords and your recorded playing {} (the timing stays), so it sits in {k}.{} Undo puts it back.",
-                                    crate::builder::shift_words(shift).trim_start_matches("moved "),
-                                    crate::builder::outside_words(&f.outside)
-                                );
-                                if ui.add_enabled(!self.busy(), egui::Button::new(format!("Move to {k}")).small()).on_hover_text(hint).clicked() {
-                                    let name = super::song::idea_title(&id);
-                                    let out = if f.outside.is_empty() { String::new() } else { crate::builder::outside_words(&f.outside) };
-                                    self.call_undo(
-                                        "set_key",
-                                        serde_json::json!({ "section": id, "semitones": shift }),
-                                        format!("{name} {} to sit in {k}, your recorded playing with it; its timing is unchanged.{out}", crate::builder::shift_words(shift)),
-                                        None,
-                                    );
-                                }
-                            }
                         }
                         None => {
                             ui.label(&my_key);
@@ -1576,4 +1583,27 @@ pub(crate) fn section_has_take(view: &crate::builder::View, sec: &str, lane: &st
         return iv.takes.iter().any(|t| t.0 == lane);
     }
     view.song.as_ref().is_some_and(|sv| sv.takes.iter().zip(sv.take_ids.iter()).any(|(t, (s, _))| s == sec && t.0 == lane))
+}
+
+/// The key the rest of the song is in and the move that puts this idea in it, when the idea is not in it and
+/// a move really lands it there (judged the same way as the Song tab, so the two never disagree).
+fn idea_move(view: &View, iv: &IdeaView) -> Option<(String, crate::builder::KeyFit)> {
+    let id = &iv.idea.section;
+    let my_key = crate::builder::idea_key(&iv.chords, &iv.idea.take.key);
+    let main: String = match view.song.as_deref() {
+        Some(sv) if sv.order.iter().any(|o| o == id) => {
+            let (_, main, judge) = super::song::song_key_parts(view, sv);
+            main.filter(|_| judge).map(|m| m.1)
+        }
+        _ => {
+            let mut keys: Vec<String> = view.ideas.iter().filter(|o| &o.idea.section != id).map(|o| crate::builder::idea_key(&o.chords, &o.idea.take.key)).collect();
+            keys.sort();
+            keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0].clone())
+        }
+    }?;
+    if crate::builder::sits_with(&iv.chords, &my_key, &main) {
+        return None;
+    }
+    let f = crate::builder::key_fit(&iv.chords, &main).filter(|f| f.shift != 0 && f.outside.len() <= 1)?;
+    Some((main, f))
 }

@@ -1314,7 +1314,12 @@ impl St {
                                                 more.push_str(" K now keeps it as a new idea.");
                                             } else {
                                                 self.jam.again_other = !other;
-                                                more.push_str(" K now keeps it the other way.");
+                                                // The undone keep went on top when it was not "the new idea".
+                                                if w.starts_with("the new idea ") {
+                                                    more.push_str(" K now keeps that phrase on top of the looping idea.");
+                                                } else {
+                                                    more.push_str(" K now keeps that phrase as a new idea.");
+                                                }
                                             }
                                         }
                                     }
@@ -1593,7 +1598,10 @@ impl St {
             ui.add(egui::Label::new(RichText::new(list).small().weak()).wrap());
         }
         // Chords changed under something he played: say what he can do about it, right here.
-        if let Some((sec, take, lane)) = d.clash.clone() {
+        let red = |sec: &str| {
+            self.view.as_ref().is_some_and(|v| v.song.as_ref().is_some_and(|s| song::take_clashes(v, s).iter().any(|c| c.id == sec)))
+        };
+        if let Some((sec, take, lane)) = d.clash.clone().filter(|c| !red(&c.0)) {
             let title = crate::builder::part_title(&sec);
             let word = if lane == "voice" { "singing".to_string() } else { lane.clone() };
             ui.horizontal_wrapped(|ui| {

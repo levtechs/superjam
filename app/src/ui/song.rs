@@ -188,8 +188,10 @@ impl St {
         let odd: Vec<(String, f64)> = parts.iter().filter(|(_, t, _)| (t / main - 1.0).abs() > 0.04).map(|(id, t, _)| (id.clone(), *t)).collect();
         let (keyed, main_key, judge) = song_key_parts(view, song);
         // A chosen key judges by the notes (D major is not E minor, though they are close); a guessed one more kindly.
+        // A key he chose: a part is in it when its chords read as that key (D major is not E minor, though
+        // close). A guessed key judges more kindly.
         let sits = |k: &(String, String, u8, String), mk: &str| {
-            if song.key_set { crate::builder::key_fit(&k.3, mk).is_none_or(|f| f.fits) } else { crate::builder::sits_with(&k.3, &k.1, mk) }
+            if song.key_set { crate::builder::key_sig(mk) == Some(k.2) } else { crate::builder::sits_with(&k.3, &k.1, mk) }
         };
         let odd_key: Vec<(String, String)> = match &main_key {
             Some((_, mk)) if judge => keyed.iter().filter(|k| !sits(k, mk) && !clashes.iter().any(|c| c.id == k.0)).map(|k| (k.0.clone(), k.1.clone())).collect(),
@@ -203,7 +205,11 @@ impl St {
             let Some((id, t)) = odd.first() else { return };
             {
                 let name = self.part_name(id);
-                let more = if odd.len() > 1 { format!(" ({} more parts too)", odd.len() - 1) } else { String::new() };
+                let more = match odd.len() {
+                    1 => String::new(),
+                    2 => format!(" ({} too)", self.part_name(&odd[1].0)),
+                    n => format!(" (and {} more parts)", n - 1),
+                };
                 ui.label(RichText::new(format!("{name} plays at {t:.0} bpm; the rest of the song is at {main:.0}{more}.")).color(DRAFT).small());
                 let to = main.round();
                 if ui
@@ -221,8 +227,30 @@ impl St {
             let more = match others.len() {
                 0 => String::new(),
                 1 => format!(" ({} too)", others[0]),
-                n => format!(" ({n} more parts too)"),
+                2 => format!(" ({} and {} too)", others[0], others[1]),
+                n => format!(" ({}, {} and {} more)", others[0], others[1], n - 2),
             };
+            // He chose a key that none of the parts is in, and they all share one: one fix for all of them.
+            let all_one = song.key_set
+                && odd_key.len() == keyed.len()
+                && odd_key.iter().all(|o| crate::builder::key_sig(&o.1) == crate::builder::key_sig(k));
+            if all_one {
+                let (m, k) = (m.clone(), k.clone());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("None of the parts is in {m}, the key you chose: they are in {k}.")).color(DRAFT).small());
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(format!("Move the whole song to {m}")).small())
+                        .on_hover_text("Moves every part's chords, written notes and recorded playing by the same step (the timing stays). Undo puts it back.")
+                        .clicked()
+                    {
+                        self.call_undo("set_key", json!({ "key": m }), format!("The whole song moved to {m}, your recorded playing with it; its timing is unchanged."), None);
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(format!("Make {k} the song's key")).small()).on_hover_text("Keeps the song as it is and calls its key what it really is.").clicked() {
+                        self.choose_key(&k, song);
+                    }
+                });
+                return;
+            }
             let text = if song.key_set {
                 format!("{name} is in {k}, not the song's {m}{more}.")
             } else {
@@ -231,7 +259,7 @@ impl St {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(text).color(DRAFT).small());
                 let id = id.clone();
-                if ui.small_button("Hear the change").on_hover_text("Plays the song from just before that part.").clicked() {
+                if !song.key_set && ui.small_button("Hear the change").on_hover_text("Plays the song from just before that part.").clicked() {
                     self.hear_from(&id);
                 }
                 let chords = song.sections.iter().find(|s| s.id == id).map(|s| s.chords.clone()).unwrap_or_default();
@@ -246,12 +274,19 @@ impl St {
                         self.call_undo(
                             "set_key",
                             json!({ "section": id, "semitones": f.shift }),
-                            format!("{name} {} {} {m}, your recorded playing with it; its timing is unchanged.{out}", crate::builder::shift_words(f.shift), if f.outside.is_empty() { "to sit in" } else { "closer to" }),
+                            format!(
+                                "{name} {} {} {m}{}.{out}",
+                                crate::builder::shift_words(f.shift),
+                                if f.outside.is_empty() { "to sit in" } else { "closer to" },
+                                if song.take_ids.iter().any(|(s, _)| s == &id) { ", your recorded playing with it; its timing is unchanged" } else { "" }
+                            ),
                             None,
                         );
                     }
                 }
-                ui.label(RichText::new("Or leave it, if you like the change.").weak().small());
+                if !song.key_set {
+                    ui.label(RichText::new("Or leave it, if you like the change.").weak().small());
+                }
             });
         }
     }
@@ -261,7 +296,11 @@ impl St {
     pub(super) fn clash_line(&mut self, ui: &mut Ui, c: &Clash, n: usize) {
         let name = self.part_name(&c.id);
         let what = match c.lane.as_str() { "voice" => "Your singing", "lead" => "Your lead", "bass" => "Your bass", _ => "Your guitar" };
-        let more = if n > 1 { format!(" ({} more parts too)", n - 1) } else { String::new() };
+        let more = match n {
+            1 => String::new(),
+            2 => " (and in one more part)".to_string(),
+            n => format!(" (and in {} more parts)", n - 1),
+        };
         let busy = self.busy();
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -407,7 +446,7 @@ impl St {
                 let end_key = song_key_parts(&view, &song).1.map(|m| m.1).unwrap_or_default();
                 let tail: Vec<String> = chords.as_ref().map(|c| c.split('|').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
                 let ends = match tail.as_slice() {
-                    [.., v, h] if bars >= 3 => format!(", then {v} → {h} brings it home to {end_key}"),
+                    [.., v, h] if bars >= 3 => format!(", then {v} and {h} bring it home to {end_key}"),
                     [.., h] => format!(", ending on {h} ({end_key})"),
                     _ => String::new(),
                 };

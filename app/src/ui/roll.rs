@@ -308,6 +308,12 @@ let current = sec.chords.clone();
                 } else {
                     styles.iter().find(|st| Some(&st.name) == p.pattern.as_ref()).map(|st| short(&st.label)).unwrap_or_else(|| "Steady".into())
                 };
+                // Energy plays the same style simpler or busier: say so, so the bass is not named two ways.
+                let now = match (written, sec.energy) {
+                    (false, Some(0)) => format!("{now}, simpler"),
+                    (false, Some(2)) => format!("{now}, busier"),
+                    _ => now,
+                };
                 egui::ComboBox::from_id_salt(("roll-bass", id.as_str())).selected_text(now).height(1000.0).show_ui(ui, |ui| {
                     if ui.selectable_label(!written && p.follow_kick, "With the kick drum").on_hover_text("Plays the chord roots in the kick drum's rhythm, so bass and kick hit together.").clicked() {
                         self.call_undo("set_bass", json!({"section": id, "follow_kick": true, "notes": []}), format!("{name}: the bass now plays with the kick drum."), then_loop.clone());
