@@ -1018,7 +1018,27 @@ impl St {
                         }
                     });
                 });
-                self.idea_details(ui, view, iv);
+                // With several ideas, only the looping one, the newest and any opened by hand show their
+                // details, so the list stays short and every idea's heading stays in sight.
+                let open_key = egui::Id::new(("idea-details-open", id.as_str()));
+                let newest = view.ideas.last().is_some_and(|i| i.idea.section == id);
+                let by_hand: Option<bool> = ui.data(|d| d.get_temp(open_key));
+                let something_loops = view.section.as_ref().is_some_and(|s| view.ideas.iter().any(|i| &i.idea.section == s));
+                let open = view.ideas.len() < 3 || by_hand.unwrap_or(looped || (newest && !something_loops));
+                if open {
+                    self.idea_details(ui, view, iv);
+                    if view.ideas.len() >= 3 && ui.small_button("Fewer details").clicked() {
+                        ui.data_mut(|d| d.insert_temp(open_key, false));
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        let chords = if iv.chords.trim().is_empty() { "no chords yet".to_string() } else { iv.chords.clone() };
+                        if ui.small_button("Details").on_hover_text("Chords, drummer, bass and takes of this idea.").clicked() {
+                            ui.data_mut(|d| d.insert_temp(open_key, true));
+                        }
+                        ui.add(egui::Label::new(RichText::new(chords).weak()).truncate());
+                    });
+                }
             });
         });
         // A freshly kept idea is brought into view.
