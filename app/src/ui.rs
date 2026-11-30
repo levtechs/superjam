@@ -1525,7 +1525,15 @@ impl St {
             }
             ui.add_space(4.0);
             self.file_menu(ui);
-            ui.label(RichText::new(sj::session::project_name(&self.project)).weak());
+            {
+                // A long name is cut so the buttons after it stay where they are; the whole name is on hover.
+                let full = sj::session::project_name(&self.project);
+                let short: String = if full.chars().count() > 24 { format!("{}…", full.chars().take(23).collect::<String>()) } else { full.clone() };
+                let r = ui.label(RichText::new(short).weak());
+                if full.chars().count() > 24 {
+                    r.on_hover_text(full);
+                }
+            }
             ui.separator();
             // Undo and Redo, as in SuperBrick.
             let tip = |what: Option<&String>, verb: &str, key: &str| match what {
