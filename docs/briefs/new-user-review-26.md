@@ -51,3 +51,6 @@ with `--tell` when done (one message: verdict and top three).
 4. **Mixer**: move levels, mute, solo, then Undo and Redo several times. Do the messages and the faders agree?
 5. **One short evening** (15 minutes) from a fresh project (Start jamming) to an exported song, using whatever
    feels natural. Time each click with `measure`. Note anything that makes him wait or guess.
+
+- Opening the single drums in the Mixer leaves the instruments where they are; the drums go at the end of
+  the list and the status line says so. Check that nothing moves under the pointer.
