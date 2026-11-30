@@ -107,6 +107,10 @@ pub struct St {
     pub(crate) mix_depth: u32,
     /// When Undo last asked before reaching back into an earlier sitting.
     undo_asked: Option<std::time::Instant>,
+    /// When the status line last said something was refused (Undo right after it asks first).
+    refused: Option<std::time::Instant>,
+    /// The saved tape file put back on the tape at open; removed at the next save.
+    pub(crate) restored: Option<PathBuf>,
     /// The last keep put a mark on the tape (a dropped file does not).
     kept_mark: bool,
     /// The newest request of an agent's `transport` tool that has been carried out.
@@ -249,13 +253,15 @@ impl App {
                 app.st.say(format!("{was} (Listen was on last time, so it is on again.)"), false);
             }
         }
-        if let Some((secs, ms)) = restored {
+        if let Some((secs, ms, file)) = restored {
             app.st.jam.scan_all = true;
+            app.st.restored = Some(file);
             let was = app.st.status.clone();
             let m = (secs / 60.0).floor() as u64;
             let len = if m > 0 { format!("{m}:{:02}", (secs as u64) % 60) } else { format!("{} s", secs.round() as u64) };
             let back = format!(
-                "Your playing from {} that you did not keep ({len}) is back on the tape: K keeps its last phrase, or drag over the tape to pick one.",
+                "\"{}\" still had playing you did not keep, from {} ({len}). It is back on the tape: K keeps its last phrase, or drag over the tape to pick one.",
+                sj::session::project_name(&app.st.project),
                 crate::widgets::ago(ms)
             );
             app.st.say(if was.is_empty() { back } else { format!("{was} {back}") }, false);
@@ -362,6 +368,8 @@ impl App {
                 undo: None,
                 mix_depth: 0,
                 undo_asked: None,
+                refused: None,
+            restored: None,
                 kept_mark: false,
                 seq_done: 0,
                 view_range: (None, false),
@@ -643,7 +651,7 @@ fn saved_tapes(project: &std::path::Path) -> Vec<(PathBuf, u128)> {
 }
 
 /// Puts the newest saved tape of a project back on the tape: how long it is and when it was saved.
-fn restore_tape(project: &std::path::Path, core: &mut Core, rate: u32) -> Option<(f64, u128)> {
+fn restore_tape(project: &std::path::Path, core: &mut Core, rate: u32) -> Option<(f64, u128, PathBuf)> {
     let (file, ms) = saved_tapes(project).into_iter().next()?;
     let mut r = hound::WavReader::open(&file).ok()?;
     if r.spec().sample_rate != rate || r.spec().channels != 1 {
@@ -659,7 +667,7 @@ fn restore_tape(project: &std::path::Path, core: &mut Core, rate: u32) -> Option
     let keep = (crate::engine::TAPE_SECONDS * rate as f64) as usize;
     let x = if x.len() > keep { &x[x.len() - keep..] } else { &x[..] };
     core.prefill_tape(x);
-    Some((x.len() as f64 / rate as f64, ms))
+    Some((x.len() as f64 / rate as f64, ms, file))
 }
 
 struct Viewer<'a> {
@@ -848,6 +856,12 @@ impl St {
             self.say("Nothing to undo.", false);
             return;
         };
+        // Right after something was refused, Undo would take back an older step the person may not mean.
+        if self.refused.take().is_some_and(|t| t.elapsed().as_secs_f32() < 90.0) {
+            self.undo = Some((what.clone(), then_loop));
+            self.say(format!("Nothing to undo there: that was not put in, so nothing changed. Press Undo again to take back {}.", what.trim_end_matches('.')), false);
+            return;
+        }
         // A change from an earlier sitting: say what it is first, and do it on the second press.
         if what.contains("before you opened it") {
             let asked = self.undo_asked.is_some_and(|t| t.elapsed().as_secs_f32() < 15.0);
@@ -890,6 +904,7 @@ impl St {
     fn say(&mut self, text: impl Into<String>, bad: bool) {
         self.status = text.into();
         self.status_bad = bad;
+        self.refused = bad.then(std::time::Instant::now);
     }
 
     /// Where the loop is, in frames.
@@ -910,6 +925,13 @@ impl St {
     /// Writes the playing on the tape since the last keep to the project's `tape/` folder (newest three kept),
     /// when there is any sound in it.
     pub(crate) fn save_tape(&mut self) {
+        self.save_tape_inner();
+        if let Some(old) = self.restored.take() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+
+    fn save_tape_inner(&mut self) {
         let tape = &self.remote.tape;
         let rate = self.remote.rate;
         let (lo, hi) = tape.available();
@@ -1529,9 +1551,14 @@ impl St {
                     if r.rect.width() < 150.0 {
                         ui.add_space(150.0 - r.rect.width());
                     }
-                    if r.on_hover_text(tip).clicked() && looping.is_some() {
-                        self.select(None);
-                        self.say("Playing the song on through (the loop is off).", false);
+                    if r.on_hover_text(tip).clicked() {
+                        if looping.is_some() {
+                            self.select(None);
+                            self.say("Playing the song on through (the loop is off).", false);
+                        } else {
+                            self.want_panel = Some(Tab::Song);
+                            self.say("Play plays the song through. Click a part's name in Song to loop it.", false);
+                        }
                     }
                 } else {
                     // The same room before there is a song, so nothing after it moves on the first keep.

@@ -776,72 +776,18 @@ impl St {
         let then_loop = looped.then(|| id.clone());
         ui.horizontal(|ui| {
             ui.label(RichText::new("Chords").weak());
-            let busy = self.busy > 0;
-            let text = self.jam.chords.entry(id.clone()).or_insert_with(|| iv.chords.clone());
-            // Wraps onto more lines when there are many bars; Enter still finishes the edit.
-            let r = ui.add(egui::TextEdit::multiline(text).hint_text("none yet: play chords on top, or type them").desired_rows(1).desired_width(310.0).return_key(None)).on_hover_text(if take.chords_sure >= 0.5 { "One bar between each |. Change them if they are wrong; the bass follows.\nE5 means a power chord (no major or minor)." } else { "A guess: the reading was not sure. One bar between each |; the bass follows.\nE5 means a power chord (no major or minor)." });
-            crate::widgets::select_all_on_focus(ui.ctx(), &r, text);
-            let bad_key = egui::Id::new(("chords-unreadable", id.as_str()));
-            let mut bad: Option<String> = ui.data(|d| d.get_temp(bad_key));
-            if r.changed() {
-                bad = None;
-            }
-            if text.contains('\n') {
-                *text = text.replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" ");
-                r.surrender_focus();
-            }
-            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                r.surrender_focus();
-            }
-            // Sent once: the field can report losing focus again before the idea catches up.
-            let sent_key = egui::Id::new(("idea-chords-sent", id.as_str()));
-            let sent: Option<String> = ui.data(|d| d.get_temp(sent_key));
-            if sent.as_deref() == Some(iv.chords.as_str()) {
-                ui.data_mut(|d| d.remove::<String>(sent_key));
-            }
-            if r.lost_focus() {
-                *text = crate::widgets::chords_by_bar(text);
-            }
-            if r.lost_focus() && *text != iv.chords && sent.as_deref() != Some(text.as_str()) {
-                let chords = text.clone();
-                ui.data_mut(|d| d.insert_temp(sent_key, chords.clone()));
-                match unreadable_chord(&chords) {
-                    Some(word) => {
-                        self.say(format!("\"{word}\" is not a chord I can read, so the chords did not change."), true);
-                        bad = Some(word);
-                    }
-                    None => {
-                        bad = None;
-                        let follow = view
-                            .song
-                            .as_ref()
-                            .and_then(|s| s.sections.iter().find(|x| x.id == id))
-                            .map(chord_followers)
-                            .unwrap_or_else(|| if iv.bass.is_some() { vec!["bass".to_string()] } else { Vec::new() });
-                        let say = chords_said(&name, &chords, iv.bars, &follow, !iv.takes.is_empty());
-                        self.call_undo("set_section", json!({"section": id, "chords": chords}), say, then_loop.clone());
-                    }
-                }
-            } else if !r.has_focus() && !busy && bad.is_none() {
-                *text = iv.chords.clone();
-            }
-            match &bad {
-                Some(b) => {
-                    ui.data_mut(|d| d.insert_temp(bad_key, b.clone()));
-                }
-                None => ui.data_mut(|d| d.remove::<String>(bad_key)),
+            if let Some(chords) = self.chords_field(ui, id.clone(), &id, &iv.chords, 310.0, true) {
+                let follow = view
+                    .song
+                    .as_ref()
+                    .and_then(|s| s.sections.iter().find(|x| x.id == id))
+                    .map(chord_followers)
+                    .unwrap_or_else(|| if iv.bass.is_some() { vec!["bass".to_string()] } else { Vec::new() });
+                let say = chords_said(&name, &chords, iv.bars, &follow, !iv.takes.is_empty());
+                self.call_undo("set_section", json!({"section": id, "chords": chords}), say, then_loop.clone());
             }
         });
-        let bad_key = egui::Id::new(("chords-unreadable", id.as_str()));
-        if let Some(word) = ui.data(|d| d.get_temp::<String>(bad_key)) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("\"{word}\" is not a chord I can read, so nothing changed. Write them like Em, A7, C#m or E5, with | between bars.")).small().color(crate::widgets::BAD));
-                if ui.small_button("Put the old chords back").clicked() {
-                    self.jam.chords.insert(id.clone(), iv.chords.clone());
-                    ui.data_mut(|d| d.remove::<String>(bad_key));
-                }
-            });
-        }
+        self.chords_note(ui, &id, &id, &iv.chords);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Drummer").weak());
             for (n, g) in iv.idea.band.grooves.iter().enumerate() {
@@ -1190,7 +1136,7 @@ pub(crate) fn chord_followers(sec: &crate::builder::SecView) -> Vec<String> {
 pub(crate) fn chords_said(name: &str, chords: &str, bars: u32, follow: &[String], takes: bool) -> String {
     let list = super::song::chord_bars(chords);
     let n = list.len() as u32;
-    let mut s = format!("{name}: the chords are now {chords}.");
+    let mut s = format!("{name}: the chords are now \"{chords}\".");
     match follow.len() {
         0 if takes => {}
         0 => s.push_str(" Nothing plays them yet: add a bass or keys part, or play them yourself."),
@@ -1216,6 +1162,115 @@ pub(crate) fn chords_said(name: &str, chords: &str, bars: u32, follow: &[String]
         }
     }
     s
+}
+
+
+/// What an empty Chords field shows.
+pub(crate) const CHORD_HINT: &str = "Em A7 C5 ...  | between bars, . rings on, % repeats";
+/// Shown under a Chords field while it is being typed in.
+pub(crate) const CHORD_HELP: &str = "A word is a bar; put | between bars when a bar has two chords. . lets a chord ring on, % repeats the bar before. Enter puts them in.";
+
+/// Why typed chords were refused, the same words everywhere.
+pub(crate) fn chord_refusal(word: &str) -> String {
+    if word == "%" {
+        "Nothing changed: % repeats the bar before, and there is no bar before it here. Type a chord first, like \"C | %\".".to_string()
+    } else {
+        format!("Nothing changed: \"{word}\" is not a chord I can read. Names like G, Am7, C6, E5 or Bb/D work; | marks bars, . lets a chord ring on, % repeats a bar.")
+    }
+}
+
+impl St {
+    /// One Chords field, read and checked the same way wherever chords are typed (an idea's card, a part's
+    /// panel): words without | are a bar each, . rings on, % repeats. Returns the new chords when the person
+    /// put in readable ones that differ from `current`. A refused entry stays, selected, so typing again
+    /// replaces it; it is not put in, and nothing else changes.
+    pub(crate) fn chords_field(&mut self, ui: &mut Ui, key: String, id: &str, current: &str, width: f32, rows: bool) -> Option<String> {
+        let busy = self.busy > 0;
+        let bad_key = egui::Id::new(("chords-unreadable", id));
+        let refused_key = egui::Id::new(("chords-refused", id));
+        let sent_key = egui::Id::new(("chords-sent", id));
+        let focus_key = egui::Id::new(("chords-focus", id));
+        let mut bad: Option<String> = ui.data(|d| d.get_temp(bad_key));
+        let refused: Option<String> = ui.data(|d| d.get_temp(refused_key));
+        let mut sent: Option<String> = ui.data(|d| d.get_temp(sent_key));
+        if sent.as_deref().is_some_and(|s| s.trim() == current.trim()) {
+            ui.data_mut(|d| d.remove::<String>(sent_key));
+            sent = None;
+        }
+        let mut text = self.jam.chords.get(&key).cloned().unwrap_or_else(|| current.to_string());
+        let edit = if rows { egui::TextEdit::multiline(&mut text).desired_rows(1).return_key(None) } else { egui::TextEdit::singleline(&mut text) };
+        let r = ui.add(edit.hint_text(CHORD_HINT).desired_width(width));
+        crate::widgets::select_all_on_focus(ui.ctx(), &r, &text);
+        if text.contains('\n') {
+            text = text.replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            r.surrender_focus();
+        }
+        if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            r.surrender_focus();
+        }
+        let focused = r.has_focus();
+        ui.data_mut(|d| d.insert_temp(focus_key, focused));
+        let mut out = None;
+        if r.lost_focus() {
+            text = crate::widgets::chords_by_bar(&text);
+            if text.trim() == current.trim() {
+                if bad.take().is_some() {
+                    self.say("The chords stay as they were.", false);
+                }
+            } else if refused.as_deref() == Some(text.as_str()) {
+                // Left with the refused entry still in it: it stays, red, until it is fixed or put back.
+            } else if sent.as_deref() != Some(text.as_str()) {
+                match unreadable_chord(&text) {
+                    Some(word) => {
+                        self.say(chord_refusal(&word), true);
+                        bad = Some(word);
+                        ui.data_mut(|d| d.insert_temp(refused_key, text.clone()));
+                        r.request_focus();
+                        crate::widgets::select_all(ui.ctx(), r.id, &text);
+                    }
+                    None => {
+                        bad = None;
+                        ui.data_mut(|d| d.insert_temp(sent_key, text.clone()));
+                        out = Some(text.clone());
+                    }
+                }
+            }
+        } else if !r.has_focus() && !busy && bad.is_none() && sent.is_none() {
+            text = current.to_string();
+        }
+        match &bad {
+            Some(b) => {
+                ui.data_mut(|d| d.insert_temp(bad_key, b.clone()));
+            }
+            None => ui.data_mut(|d| {
+                d.remove::<String>(bad_key);
+                d.remove::<String>(refused_key);
+            }),
+        }
+        self.jam.chords.insert(key, text);
+        out
+    }
+
+    /// Under a Chords field: the refusal in red with a way back, or how to type them while typing.
+    pub(crate) fn chords_note(&mut self, ui: &mut Ui, key: &str, id: &str, current: &str) {
+        let bad: Option<String> = ui.data(|d| d.get_temp(egui::Id::new(("chords-unreadable", id))));
+        let focused: bool = ui.data(|d| d.get_temp(egui::Id::new(("chords-focus", id)))).unwrap_or(false);
+        if let Some(word) = bad {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("\"{word}\" is not a chord I can read, so nothing changed.")).small().color(crate::widgets::BAD));
+                if ui.small_button("Put the old chords back").clicked() {
+                    self.jam.chords.insert(key.to_string(), current.to_string());
+                    ui.data_mut(|d| {
+                        d.remove::<String>(egui::Id::new(("chords-unreadable", id)));
+                        d.remove::<String>(egui::Id::new(("chords-refused", id)));
+                    });
+                    self.say("The chords stay as they were.", false);
+                }
+            });
+        } else if focused {
+            ui.label(RichText::new(CHORD_HELP).small().weak());
+        }
+    }
 }
 
 pub(crate) fn unreadable_chord(chords: &str) -> Option<String> {
@@ -1285,11 +1340,14 @@ impl St {
             let style = view.practice_style.as_deref().map(crate::ui::style_word).unwrap_or_else(|| "rock".to_string());
             if ui.add(big(drummer, false).selected(self.playing)).on_hover_text(format!("A real drummer's {style} groove at {:.0} bpm. Change the tempo in the top bar and the style with Band plays above. Or play on your own: that works too.", view.bpm)).clicked() {
                 self.toggle_play();
+                if !self.preparing() {
+                    self.say(if self.playing { format!("The drummer plays {style} at {:.0} bpm. Play along, then press K.", view.bpm) } else { "The drummer stopped.".to_string() }, false);
+                }
             }
             ui.label(RichText::new(format!("{style} at {:.0} bpm, or play on your own", view.bpm)).weak().small());
             ui.add_space(6.0);
             // 3. Keep.
-            let can = has_tape && live;
+            let can = has_tape;
             let r = ui.add_enabled(can, big("3.  Keep it  (K)", can));
             let r = if can { r.on_hover_text("Keeps the last phrase you played as idea A, with a drummer and a bass player.") } else { r.on_disabled_hover_text("Play something first; then K keeps the last phrase.") };
             if r.clicked() {

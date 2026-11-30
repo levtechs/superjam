@@ -215,40 +215,14 @@ impl St {
             ui.separator();
             {
                 ui.label(RichText::new("Chords").weak());
-                let focused_key = egui::Id::new(("part-chords-focus", id.as_str()));
-                let editing = ui.data(|d| d.get_temp::<bool>(focused_key)).unwrap_or(false);
-                let text = self.jam.chords.entry(format!("part:{id}")).or_insert_with(|| sec.chords.clone());
-                if !editing && *text != sec.chords && self.busy == 0 {
-                    *text = sec.chords.clone();
+let current = sec.chords.clone();
+                let width = (ui.available_size_before_wrap().x - 8.0).clamp(180.0, 520.0);
+                if let Some(chords) = self.chords_field(ui, format!("part:{id}"), &id, &current, width, false) {
+                    let takes = self.view.as_ref().and_then(|v| v.song.as_ref()).map(|s| s.take_ids.iter().any(|(sid, _)| *sid == id)).unwrap_or(false);
+                    let say = super::jam::chords_said(&name, &chords, sec.bars, &super::jam::chord_followers(sec), takes);
+                    self.call_undo("set_section", json!({"section": id, "chords": chords}), say, then_loop.clone())
                 }
-                let r = ui.add(egui::TextEdit::singleline(text).hint_text("none: type chords, one bar between each |").desired_width((ui.available_size_before_wrap().x - 8.0).clamp(180.0, 520.0))).on_hover_text("One bar between each |, e.g. \"C | G | Am F | %\" (% repeats the bar before). Two chords in a bar split it. The bass and keys follow them.");
-                crate::widgets::select_all_on_focus(ui.ctx(), &r, text);
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    r.surrender_focus();
-                }
-                let focused = r.has_focus();
-                ui.data_mut(|d| d.insert_temp(focused_key, focused));
-                // Sent once: the field can report losing focus again before the song catches up.
-                let sent_key = egui::Id::new(("part-chords-sent", id.as_str()));
-                let sent: Option<String> = ui.data(|d| d.get_temp(sent_key));
-                if sent.as_deref() == Some(sec.chords.as_str()) {
-                    ui.data_mut(|d| d.remove::<String>(sent_key));
-                }
-                if r.lost_focus() {
-                    *text = crate::widgets::chords_by_bar(text);
-                }
-                if r.lost_focus() && text.trim() != sec.chords.trim() && sent.as_deref() != Some(text.as_str()) {
-                    let chords = text.clone();
-                    ui.data_mut(|d| d.insert_temp(sent_key, chords.clone()));
-                    match super::jam::unreadable_chord(&chords) {
-                        Some(word) => self.say(format!("\"{word}\" is not a chord I can read, so the chords did not change."), true),
-                        None => {
-                            let takes = self.view.as_ref().and_then(|v| v.song.as_ref()).map(|s| s.take_ids.iter().any(|(sid, _)| *sid == id)).unwrap_or(false);
-                            let say = super::jam::chords_said(&name, &chords, sec.bars, &super::jam::chord_followers(sec), takes);
-                            self.call_undo("set_section", json!({"section": id, "chords": chords}), say, then_loop.clone())
-                        }
-                    }
-                }
+                self.chords_note(ui, &format!("part:{id}"), &id, &current);
             }
         }
         });
@@ -494,8 +468,7 @@ impl St {
                         last.1 = bar_end;
                     }
                     // A bar that only rings on reads as a repeat of the bar before.
-                    let as_chords = if seg.split_whitespace().all(|w| matches!(w, "." | "-" | "/")) { "%".to_string() } else { seg.clone() };
-                    whole_bars.push((b as usize, as_chords));
+                    whole_bars.push((b as usize, seg.clone()));
                     shown.push(seg.clone());
                     prev_bar = Some(seg);
                 }
@@ -526,7 +499,7 @@ impl St {
                 }
             }
             let fits = segs.len();
-            if bad.is_none() && cut > 0 && fits <= cut {
+            if bad.is_none() && cut > 0 && fits == 0 {
                 bad = Some(String::new());
             }
             if let Some(w) = bad {
@@ -536,11 +509,9 @@ impl St {
                     let bars = (total_t / bar_t.max(1)).max(1);
                     let (bar, beat) = (place / bar_t + 1, (place % bar_t) / beat_t + 1);
                     let from = if beat > 1 { format!("bar {bar}, beat {beat}") } else { format!("bar {bar}") };
-                    self.say(format!("Nothing changed: only {fits} of those chords fit between {from} and the end of the part ({bars} bars). Click earlier in the roll to start there, or make the part longer with Length."), true);
-                } else if w == "%" {
-                    self.say("Nothing changed: % repeats the bar before, and there is no bar before it here. Type a chord first, like \"C | %\".", true);
+                    self.say(format!("Nothing changed: the orange line is at {from}, the end of the part ({bars} bars). Click earlier in the roll to put chords there, or make the part longer with Length."), true);
                 } else {
-                    self.say(format!("Nothing changed: \"{w}\" is not a chord I can read. Names like G, Am7, C6, F#m7b5 or Bb/D work; . lets a chord ring on, % repeats a bar."), true);
+                    self.say(super::jam::chord_refusal(&w), true);
                 }
             } else if !segs.is_empty() {
                 buf.sel.iter_mut().for_each(|x| *x = false);
@@ -618,7 +589,7 @@ impl St {
                         let text = bars.join(" | ");
                         let mut what = if has_bars { shown.join(" | ") } else { shown.join(" ") };
                         if cut > 0 {
-                            what = format!("{what} (the part ends after bar {nbars}, so the last {cut} did not fit)");
+                            what = format!("{what} (only the chords up to bar {nbars} fit, where the part ends; Length makes it longer)");
                         }
                         if text != sec.chords || cut > 0 {
                             new_chords = Some((text, what));

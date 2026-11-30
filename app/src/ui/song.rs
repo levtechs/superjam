@@ -907,7 +907,8 @@ pub(super) fn chord_bars(chords: &str) -> Vec<String> {
         if bar.is_empty() {
             continue;
         }
-        if bar == "%" {
+        // A bar that only repeats or rings on shows the chord that sounds in it.
+        if bar.split_whitespace().all(|w| matches!(w, "%" | "." | "-" | "/")) {
             if let Some(b) = out.last().cloned() {
                 out.push(b);
             }
