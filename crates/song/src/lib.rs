@@ -8,6 +8,7 @@
 //! - `render`: stems per source and the session's mixer.
 //! - `picture`: the song spectrogram with section borders and part lanes.
 //! - `store`: versions kept in the session folder, undo.
+//! - `stretch`: time-stretch with the pitch kept, for takes at a new tempo.
 
 pub mod balance;
 pub mod draft;
@@ -17,6 +18,8 @@ pub mod picture;
 pub mod playtab;
 pub mod render;
 pub mod store;
+pub mod stem_disk;
+pub mod stretch;
 pub mod takes;
 pub mod theory;
 

@@ -75,7 +75,7 @@ pub struct Section {
 }
 
 /// A recorded take: a WAV file played into one lane from a bar of the section.
-/// It is assumed to have been played at the section's tempo.
+/// It plays time-stretched (pitch kept) when the section's tempo is not the one it was played at.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Take {
     pub id: String,
@@ -100,6 +100,11 @@ pub struct Take {
     pub gain_db: f32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// The tempo it was played at. When the section's tempo differs, the take is stretched
+    /// from the original file to fit (pitch kept); at this tempo the file plays as recorded.
+    /// Missing in older songs: it is then the section's tempo (filled in on load).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub played_bpm: Option<f64>,
 }
 
 pub const TAKE_LANES: [&str; 5] = ["guitar", "lead", "bass", "keys", "voice"];
@@ -309,6 +314,9 @@ impl Section {
             if !TAKE_LANES.contains(&t.lane.as_str()) {
                 bail!("section '{}': take '{}' plays into lane '{}'; lanes are guitar, lead, bass, keys, voice", self.id, t.id, t.lane);
             }
+            if t.played_bpm.is_some_and(|b| !(20.0..=400.0).contains(&b)) {
+                bail!("section '{}': take '{}' was played at {:?} bpm; give a tempo from 20 to 400", self.id, t.id, t.played_bpm);
+            }
             if !ids.insert(&t.id) {
                 bail!("section '{}': two takes are called '{}'", self.id, t.id);
             }
@@ -470,10 +478,71 @@ impl Song {
         }
         Ok(())
     }
+    /// Takes without a played tempo were played at their section's tempo (older songs).
+    pub fn fill_played_bpm(&mut self) {
+        for sec in &mut self.sections {
+            for t in &mut sec.takes {
+                t.played_bpm.get_or_insert(sec.tempo);
+            }
+        }
+    }
+    /// The section a whole-song tempo is named by: the first one in the order (or the first made).
+    pub fn lead_section(&self) -> Option<&Section> {
+        self.order.iter().find_map(|o| self.section(o)).or(self.sections.first())
+    }
+    /// Changes the tempo. With `section`, only that one; without, the whole song is scaled so the
+    /// first section in the order gets `bpm` and the others keep their ratio to it. Takes keep
+    /// the tempo they were played at (they are stretched to fit when played). Returns the
+    /// sections changed, as (id, old, new).
+    ///
+    /// Scaling back gives back exactly the tempos there were: a tempo that lands within 1e-9 of a
+    /// millionth of a bpm is put on it, which removes the rounding of the multiply and divide.
+    pub fn set_tempo(&mut self, bpm: f64, section: Option<&str>) -> Result<Vec<(String, f64, f64)>> {
+        if !(40.0..=260.0).contains(&bpm) || !bpm.is_finite() {
+            bail!("tempo must be 40 to 260 quarter notes per minute");
+        }
+        self.fill_played_bpm();
+        let bpm = snap_tempo(bpm);
+        let mut did = vec![];
+        match section {
+            Some(id) => {
+                let Some(sec) = self.section_mut(id) else { bail!("there is no section '{id}'") };
+                if sec.tempo != bpm {
+                    did.push((sec.id.clone(), sec.tempo, bpm));
+                    sec.tempo = bpm;
+                }
+            }
+            None => {
+                let Some(lead) = self.lead_section() else { bail!("the song has no sections yet") };
+                let (lid, from) = (lead.id.clone(), lead.tempo);
+                let mut new: Vec<f64> = vec![];
+                for sec in &self.sections {
+                    let t = if sec.id == lid { bpm } else { snap_tempo(sec.tempo * bpm / from) };
+                    if !(40.0..=260.0).contains(&t) {
+                        bail!("section '{}' would go to {t:.1} bpm, outside 40 to 260; change it on its own first", sec.id);
+                    }
+                    new.push(t);
+                }
+                for (sec, t) in self.sections.iter_mut().zip(new) {
+                    if sec.tempo != t {
+                        did.push((sec.id.clone(), sec.tempo, t));
+                        sec.tempo = t;
+                    }
+                }
+            }
+        }
+        Ok(did)
+    }
     /// Seconds of the whole order (without the ending).
     pub fn seconds(&self) -> f64 {
         self.order.iter().filter_map(|o| self.section(o)).map(|s| s.seconds()).sum()
     }
+}
+
+/// A tempo within 1e-9 of a millionth of a bpm is put on it (see `Song::set_tempo`).
+pub fn snap_tempo(t: f64) -> f64 {
+    let g = (t * 1e6).round() / 1e6;
+    if (t - g).abs() < 1e-9 { g } else { t }
 }
 
 #[cfg(test)]
@@ -495,5 +564,27 @@ mod tests {
         assert_eq!(parse_notes(&back, &s).unwrap(), n);
         s.meter = [6, 8];
         assert_eq!(s.bar_ticks(), 2880);
+    }
+
+    #[test]
+    fn tempo_round_trips() {
+        let mut song = Song::default();
+        for (id, t) in [("intro", 120.0), ("verse", 100.0), ("bridge", 97.3), ("out", 143.0)] {
+            let mut s = Section::new(id);
+            s.tempo = t;
+            song.sections.push(s);
+        }
+        song.order = vec!["intro".into(), "verse".into(), "bridge".into(), "out".into()];
+        let orig: Vec<f64> = song.sections.iter().map(|s| s.tempo).collect();
+        for steps in [vec![125.0, 120.0], vec![115.0, 120.0], vec![125.0, 131.0, 97.0, 120.0], vec![60.5, 120.0]] {
+            for b in steps {
+                song.set_tempo(b, None).unwrap();
+                assert_eq!(song.sections[0].tempo, b);
+            }
+            let now: Vec<f64> = song.sections.iter().map(|s| s.tempo).collect();
+            assert_eq!(now, orig, "bit for bit");
+        }
+        song.set_tempo(125.0, None).unwrap();
+        assert!((song.sections[1].tempo - 100.0 * 125.0 / 120.0).abs() < 1e-9);
     }
 }

@@ -141,46 +141,40 @@ fn span(a: &Value, len_s: f64) -> Result<(f64, f64)> {
     Ok((from, to))
 }
 
-/// The chords of each bar of a stretch, read from its analysis: `(data, text)`. One reading for
-/// both read_recording and keep_phrase. `sure` per bar is how much of the bar the chord covers
-/// times how well it matched; a bar under 50% is marked `?` in the text.
-fn bar_chords(an: &analyze::Analysis, from: f64) -> (Vec<Value>, String) {
-    let Some(g) = &an.grid else { return (vec![], String::new()) };
-    let bpb = g.beats_per_bar.max(1) as usize;
-    let mut data = vec![];
-    let mut text: Vec<String> = vec![];
-    let mut i = g.downbeat;
-    while i + bpb <= g.beats.len() {
-        let (b0, b1) = (g.beats[i], g.beats[(i + bpb).min(g.beats.len() - 1)]);
-        let mut best: Vec<(String, f64, f32)> = vec![];
-        for c in an.chords.iter().filter(|c| c.chord.is_some()) {
-            let over = (c.end.min(b1) - c.start.max(b0)).max(0.0);
-            if over > 0.0 {
-                match best.iter_mut().find(|x| x.0 == c.label) {
-                    Some(x) => {
-                        x.1 += over;
-                        x.2 = x.2.max(c.confidence);
-                    }
-                    None => best.push((c.label.clone(), over, c.confidence)),
-                }
-            }
-        }
-        best.sort_by(|x, y| y.1.total_cmp(&x.1));
-        let n = data.len() + 1;
-        match best.first().filter(|x| x.1 > 0.3 * (b1 - b0)) {
-            Some((label, over, conf)) => {
-                let sure = (over / (b1 - b0)).min(1.0) as f32 * conf;
-                data.push(json!({"bar": n, "start_s": from + b0, "chord": label, "sure": sure}));
-                text.push(if sure < 0.5 { format!("{label}?") } else { label.clone() });
-            }
-            None => {
-                data.push(json!({"bar": n, "start_s": from + b0, "chord": "-", "sure": 0.0}));
-                text.push("-?".into());
-            }
-        }
-        i += bpb;
+/// The chords of each bar, as `jam::chords` reads them (the same reader the window uses when it
+/// keeps a phrase): `(data, text)`. Bar times are moved by `from` seconds. A bar may hold several
+/// chords ("C G" is half and half, "C . . G" a change on beat 4).
+fn bar_chords(r: &jam::chords::Reading, from: f64) -> (Vec<Value>, String) {
+    let data = r
+        .bars
+        .iter()
+        .map(|b| {
+            json!({
+                "bar": b.bar,
+                "start_s": from + b.start_s,
+                "chords": b.chords.iter().map(|(beat, c)| json!({"beat": beat + 1, "chord": c})).collect::<Vec<_>>(),
+                "text": b.text(r.beats_per_bar),
+                "sure": b.sure,
+                "silent": b.silent,
+            })
+        })
+        .collect();
+    (data, r.text())
+}
+
+/// "Not sure of bars 3, 5. Nothing was heard in bar 8 (the chord before is carried on).", or "".
+fn bar_doubts(r: &jam::chords::Reading) -> String {
+    let list = |v: Vec<u32>| v.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+    let unsure = r.unsure_bars();
+    let silent: Vec<u32> = r.bars.iter().filter(|b| b.silent).map(|b| b.bar).collect();
+    let mut t = String::new();
+    if !unsure.is_empty() {
+        t.push_str(&format!("Not sure of bar{} {}. ", if unsure.len() == 1 { "" } else { "s" }, list(unsure)));
     }
-    (data, text.join(" | "))
+    if !silent.is_empty() {
+        t.push_str(&format!("Nothing was heard in bar{} {} (the chord before is carried on). ", if silent.len() == 1 { "" } else { "s" }, list(silent)));
+    }
+    t.trim_end().to_string()
 }
 
 fn read_recording(ctx: &mut Ctx, a: &Value) -> Result<Out> {
@@ -212,11 +206,18 @@ fn read_recording(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             let bpb = g.beats_per_bar.max(1) as usize;
             let first = g.beats.get(g.downbeat).copied().unwrap_or(0.0);
             t.push_str(&format!("Bar 1 starts at {:.2} s.\n", from + first));
-            let _ = bpb;
-            let (data, text) = bar_chords(&an, from);
+            // Whole bars from bar one to the end of the stretch.
+            let bars = ((g.beat_of(cut.len() as f64 / rate as f64) + 1e-6) / bpb as f64).floor().max(0.0) as u32;
+            let r = jam::chords::read(cut, rate, g, 0, bars, &jam::key_chord(&key));
+            let (data, text) = bar_chords(&r, from);
             bars_data = data;
             if !text.is_empty() {
-                t.push_str(&format!("Chords by bar: {text}\n"));
+                t.push_str(&format!("Chords by bar (as the window keeps them; \"C G\" is half a bar each, \"C . . G\" a change on beat 4, % repeats the bar): {text}\n"));
+                let d = bar_doubts(&r);
+                if !d.is_empty() {
+                    t.push_str(&d);
+                    t.push('\n');
+                }
             }
         }
         None => t.push_str("No steady beat was found; give known_bpm if it was played to a tempo.\n"),
@@ -303,19 +304,18 @@ fn keep_phrase(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         o.beats_per_bar = v.clamp(1, 16) as u32;
     }
     let take = jam::keep(&audio, rate, rough, &o, &ctx.session.dir)?;
-    // The chords are read the way read_recording reads them, over the stretch that was kept.
-    let (bars_data, bars_text) = {
-        let a0 = ((take.from_s * rate as f64) as usize).min(audio.len());
-        let a1 = ((take.to_s * rate as f64) as usize).min(audio.len());
-        let mut ao = analyze::AnalyzeOptions::default();
-        ao.known_bpm = o.known_bpm;
-        let an = analyze::analyze(&audio[a0..a1], rate, &ao);
-        bar_chords(&an, take.from_s)
-    };
+    // The chords as the take keeps them: the same reader as read_recording and the window.
+    let reading = jam::chords::Reading { beats_per_bar: take.beats_per_bar, bars: take.chord_bars.clone() };
+    let (bars_data, _) = bar_chords(&reading, 0.0);
     let band = jam::band_for(&take, o.genre.as_deref(), 3).ok();
     let mut t = format!("{}\nFiles: {} (the loop, {} bars, {:.2} s) and {} (as played). Kept from {:.2} s to {:.2} s.\n", take.says(), take.file, take.bars, take.seconds(), take.played_file, take.from_s, take.to_s);
-    if !bars_text.is_empty() {
-        t.push_str(&format!("Chords by bar (as read_recording reads them; ? = not sure): {bars_text}\n"));
+    if !take.chords.is_empty() {
+        t.push_str(&format!("Chords by bar (\"C G\" is half a bar each, \"C . . G\" a change on beat 4, % repeats the bar): {}\n", take.chords));
+        let d = bar_doubts(&reading);
+        if !d.is_empty() {
+            t.push_str(&d);
+            t.push('\n');
+        }
     }
     if take.single_line {
         t.push_str("It is a single line: bass_from_take can make a bass from it.\n");
@@ -343,8 +343,8 @@ fn keep_phrase(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         if let Some(st) = song::store::load(&ctx.session.dir)?.as_ref().and_then(|s| s.section(&sec).map(|x| x.tempo)) {
             if (take.bpm / st as f64 - 1.0).abs() > 0.02 {
                 t.push_str(&format!(
-                    "Careful: the take is at {:.0} bpm but '{sec}' is at {st} bpm, so it will drift against the band. Set the section's tempo to {:.0} with set_section, or keep the phrase again with known_bpm {st} if it was played to that tempo.\n",
-                    take.bpm, take.bpm
+                    "Careful: the take is at {:.0} bpm but '{sec}' is at {st} bpm, so it will drift against the band. Set the section's tempo to {:.0} with set_section, or set_take {{\"section\": \"{sec}\", \"take\": \"{tid}\", \"played_bpm\": {:.1}}} to stretch it to the section's tempo (pitch unchanged), or keep the phrase again with known_bpm {st} if it was played to that tempo.\n",
+                    take.bpm, take.bpm, take.bpm
                 ));
             }
         }
@@ -354,7 +354,7 @@ fn keep_phrase(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             "Next: set_section with tempo {:.0}{} and chords '{}', then set_take with file {} and looped true; or call keep_phrase again with section and lane to do it in one go.",
             take.bpm,
             if take.beats_per_bar == 4 { String::new() } else { format!(" and meter {}/4", take.beats_per_bar) },
-            if bars_text.is_empty() || bars_text.contains("-?") { take.chords.clone() } else { bars_text.replace('?', "") },
+            take.chords,
             take.file
         ));
     }

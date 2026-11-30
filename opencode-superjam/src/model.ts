@@ -452,6 +452,7 @@ function describe(line: LogLine, tries: LogLine[], names: Record<string, { name:
     case "get_song_options": return "looked at which instruments and styles a song can use";
     case "set_song": return "changed the song's order or title";
     case "set_section": return "wrote or changed a section";
+    case "set_tempo": return "changed the tempo";
     case "find_grooves": return line.query ? `looked for a drum groove: “${line.query}”` : "looked for a drum groove";
     case "set_drums": return "changed the drums in a section";
     case "set_bass": return "changed the bass in a section";

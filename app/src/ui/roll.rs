@@ -1,0 +1,805 @@
+//! The part editor: one part of the song, lane by lane. Each lane shows its notes on a piano roll that can
+//! be edited in place (drag to move, drag the right edge to change the length, double-click to add or
+//! delete, Delete removes what is selected, arrows move it). A lane that plays a pattern over the chords
+//! is written out note by note the first time one of its notes is changed, so the change stays.
+
+use super::St;
+use crate::builder::{LanePlay, SecView, SongView, View};
+use crate::widgets::{BRAND, target_colour};
+use egui::{Color32, CursorIcon, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use serde_json::json;
+use song::{TPQ, WNote};
+
+/// A sixteenth note, in ticks: what positions and lengths snap to.
+const SNAP: u64 = TPQ / 4;
+
+/// What is being edited in a lane until the song catches up with it.
+#[derive(Clone, Default)]
+struct Buf {
+    /// The song version the notes were taken from.
+    rev: u64,
+    /// The notes were sent and the song has not caught up yet.
+    sent: bool,
+    notes: Vec<WNote>,
+    sel: Vec<bool>,
+    /// The length a new note gets.
+    new_len: u64,
+    /// Where a typed chord goes in, in ticks (the line in the roll).
+    place: Option<u64>,
+    /// The selection is a chord just typed in: Up and Down try its other voicings.
+    fresh: bool,
+}
+
+/// A drag in progress.
+#[derive(Clone)]
+enum Drag {
+    Move { from: Pos2, orig: Vec<WNote>, changed: bool },
+    Size { from: Pos2, orig: Vec<WNote>, changed: bool },
+    Box { from: Pos2, to: Pos2, add: bool, before: Vec<bool> },
+}
+
+fn lane_name(lane: &str) -> &'static str {
+    match lane {
+        "drums" => "Drums",
+        "bass" => "Bass",
+        "guitar" => "Guitar",
+        "keys" => "Keys",
+        "lead" => "Lead",
+        "takes" => "Your takes",
+        _ => "Other",
+    }
+}
+
+fn note_name(key: u8) -> String {
+    const N: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", N[key as usize % 12], key as i32 / 12 - 1)
+}
+
+/// Where a lane's notes usually sit, when it has none to go by.
+fn default_range(lane: &str) -> (u8, u8) {
+    match lane {
+        "bass" => (28, 55),
+        "guitar" => (40, 76),
+        "keys" => (48, 84),
+        _ => (55, 91),
+    }
+}
+
+impl St {
+    /// The part editor under a part's timeline: its basics, then one lane at a time.
+    pub(super) fn part_editor(&mut self, ui: &mut Ui, view: &View, song: &SongView, sec: &SecView, idea: bool) {
+        let id = sec.id.clone();
+        self.part_basics(ui, sec, idea);
+        // The lanes this part has.
+        let takes: Vec<(String, String)> = song.take_ids.iter().filter(|(s, _)| *s == id).cloned().collect();
+        let mut lanes: Vec<&str> = vec![];
+        if sec.drums {
+            lanes.push("drums");
+        }
+        for p in &sec.play {
+            lanes.push(match p.lane.as_str() {
+                "bass" => "bass",
+                "guitar" => "guitar",
+                "keys" => "keys",
+                _ => "lead",
+            });
+        }
+        if !takes.is_empty() {
+            lanes.push("takes");
+        }
+        let lane_key = egui::Id::new(("part-lane", id.as_str()));
+        let mut pick: String = ui.data(|d| d.get_temp::<String>(lane_key)).unwrap_or_default();
+        if !lanes.contains(&pick.as_str()) {
+            pick = lanes.iter().find(|l| **l != "drums").or(lanes.first()).map(|s| s.to_string()).unwrap_or_default();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Edit").weak());
+            for l in &lanes {
+                let mut text = lane_name(l).to_string();
+                if let Some(p) = sec.play.iter().find(|p| p.lane == *l) {
+                    if !p.instrument.is_empty() && super::song::inst_title(&p.instrument).to_lowercase() != *l {
+                        text = format!("{text} · {}", super::song::inst_title(&p.instrument));
+                    }
+                }
+                if *l == "takes" {
+                    text = format!("Your takes ({})", takes.len());
+                }
+                let c = if *l == "takes" { BRAND } else { target_colour(if *l == "drums" { "snare" } else { l }) };
+                if ui.add(egui::Button::new(RichText::new(text).color(c)).selected(pick == *l)).clicked() {
+                    pick = l.to_string();
+                }
+            }
+            // Parts this one does not have yet.
+            let missing: Vec<&str> = ["bass", "guitar", "keys", "lead"].into_iter().filter(|l| !lanes.contains(l)).collect();
+            if !missing.is_empty() {
+                ui.menu_button("+ Add a part", |ui| {
+                    for l in missing {
+                        if ui.button(lane_name(l)).clicked() {
+                            let name = format!("\"{id}\"");
+                            let (tool, args, say) = match l {
+                                "bass" => ("set_bass", json!({"section": id, "style": "root8"}), format!("{name}: a bass part plays the root of each chord.")),
+                                "guitar" => ("set_part", json!({"section": id, "part": "guitar", "comp": "strum8"}), format!("{name}: a guitar part strums the chords.")),
+                                "keys" => ("set_part", json!({"section": id, "part": "keys", "comp": "held"}), format!("{name}: a keys part holds the chords.")),
+                                _ => ("set_part", json!({"section": id, "part": "lead", "notes": [{"at": 0, "len": TPQ, "key": 64, "vel": 90}]}), format!("{name}: a lead part with one note to start from. Double-click on its roll to add more.")),
+                            };
+                            self.call_undo(tool, args, say, Some(id.clone()));
+                            ui.data_mut(|d| d.insert_temp(lane_key, l.to_string()));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(lane_key, pick.clone()));
+        match pick.as_str() {
+            "" => {
+                ui.label(RichText::new("This part has nothing to edit yet. Add a part above, or play over it and press K.").weak());
+            }
+            "drums" => self.part_drums(ui, view, &id),
+            "takes" => self.part_takes(ui, &id, song, &takes),
+            lane => {
+                if let Some(p) = sec.play.iter().find(|p| p.lane == lane).cloned() {
+                    self.lane_header(ui, sec, &p);
+                    self.roll(ui, view, song, sec, &p);
+                }
+            }
+        }
+    }
+
+    /// Chords, tempo and length.
+    fn part_basics(&mut self, ui: &mut Ui, sec: &SecView, idea: bool) {
+        let id = sec.id.clone();
+        let name = format!("\"{id}\"");
+        let then_loop = Some(id.clone());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Length").weak());
+            for n in [2u32, 4, 8, 16] {
+                if ui.selectable_label(sec.bars == n, format!("{n}")).on_hover_text(format!("{n} bars")).clicked() && sec.bars != n {
+                    self.call_undo("set_section", json!({"section": id, "bars": n}), format!("{name} is now {n} bars long."), then_loop.clone());
+                }
+            }
+            let key = egui::Id::new(("part-bars", id.as_str()));
+            let mut bars: u32 = ui.data(|d| d.get_temp(key)).unwrap_or(sec.bars);
+            let r = ui.add(egui::DragValue::new(&mut bars).range(1..=64).suffix(" bars")).on_hover_text("Any length: drag or type a number of bars.");
+            if r.changed() {
+                ui.data_mut(|d| d.insert_temp(key, bars));
+            }
+            if (r.drag_stopped() || r.lost_focus()) && bars != sec.bars {
+                self.call_undo("set_section", json!({"section": id, "bars": bars}), format!("{name} is now {bars} bars long."), then_loop.clone());
+            }
+            if !r.dragged() && !r.has_focus() {
+                ui.data_mut(|d| d.remove::<u32>(key));
+            }
+            ui.separator();
+            ui.label(RichText::new("Tempo").weak());
+            let tkey = egui::Id::new(("part-tempo", id.as_str()));
+            let mut tempo: f64 = ui.data(|d| d.get_temp(tkey)).unwrap_or(sec.tempo);
+            let r = ui.add(egui::DragValue::new(&mut tempo).range(40.0..=260.0).speed(0.5).fixed_decimals(0).suffix(" bpm")).on_hover_text("This part's own tempo. Drag, or double-click and type.");
+            if r.changed() {
+                ui.data_mut(|d| d.insert_temp(tkey, tempo));
+            }
+            if (r.drag_stopped() || r.lost_focus()) && (tempo - sec.tempo).abs() > 0.4 {
+                let t = tempo.round();
+                self.call_undo("set_section", json!({"section": id, "tempo": t}), format!("{name} now plays at {t:.0} bpm."), then_loop.clone());
+            }
+            if !r.dragged() && !r.has_focus() {
+                ui.data_mut(|d| d.remove::<f64>(tkey));
+            }
+        if !idea {
+            ui.separator();
+            {
+                ui.label(RichText::new("Chords").weak());
+                let focused_key = egui::Id::new(("part-chords-focus", id.as_str()));
+                let editing = ui.data(|d| d.get_temp::<bool>(focused_key)).unwrap_or(false);
+                let text = self.jam.chords.entry(format!("part:{id}")).or_insert_with(|| sec.chords.clone());
+                if !editing && *text != sec.chords && self.busy == 0 {
+                    *text = sec.chords.clone();
+                }
+                let r = ui.add(egui::TextEdit::singleline(text).hint_text("none: type chords, one bar between each |").desired_width(ui.available_width().min(520.0))).on_hover_text("One bar between each |, e.g. \"C | G | Am F | %\" (% repeats the bar before). Two chords in a bar split it. The bass and keys follow them.");
+                let focused = r.has_focus();
+                ui.data_mut(|d| d.insert_temp(focused_key, focused));
+                if r.lost_focus() && text.trim() != sec.chords.trim() {
+                    let chords = text.clone();
+                    match super::jam::unreadable_chord(&chords) {
+                        Some(word) => self.say(format!("\"{word}\" is not a chord I can read, so the chords did not change."), true),
+                        None => self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: chords changed. The bass and keys follow them."), then_loop.clone()),
+                    }
+                }
+            }
+        }
+        });
+    }
+
+    /// The sound and the pattern of a lane, and taking it out.
+    fn lane_header(&mut self, ui: &mut Ui, sec: &SecView, p: &LanePlay) {
+        let id = sec.id.clone();
+        let name = format!("\"{id}\"");
+        let then_loop = Some(id.clone());
+        let lane = p.lane.clone();
+        ui.horizontal_wrapped(|ui| {
+            if lane != "bass" {
+                ui.label(RichText::new("Sound").weak());
+                let list = super::song::lane_instruments(&lane);
+                egui::ComboBox::from_id_salt(("roll-sound", id.as_str(), lane.as_str())).selected_text(super::song::inst_title(&p.instrument)).height(1000.0).show_ui(ui, |ui| {
+                    for (n, about) in list {
+                        if ui.selectable_label(n == p.instrument, super::song::inst_title(&n)).on_hover_text(about).clicked() && n != p.instrument {
+                            let old = super::song::inst_title(&p.instrument);
+                            let new = super::song::inst_title(&n);
+                            self.call_with("set_part", json!({"section": id, "part": lane, "instrument": n}), super::Pending { say: Some(format!("{name}: the {lane} part is now played on {}.", new.to_lowercase())), undo: Some((format!("the sound of the {lane} in {name} (back to {})", old.to_lowercase()), then_loop.clone())) });
+                        }
+                    }
+                });
+            }
+            ui.label(RichText::new("Plays").weak());
+            let written = !p.written.is_empty();
+            if lane == "bass" {
+                let styles: Vec<_> = band::bass::builtin_styles().into_iter().filter(|st| !["3/4", "6/8", "4/4", "5/4", "7/8"].iter().any(|m| st.label.contains(m) && !m.starts_with(&sec.beats.to_string()))).collect();
+                let short = |label: &str| label.split(':').next().unwrap_or(label).trim().to_string();
+                let now = if written {
+                    "Your written notes".to_string()
+                } else if p.follow_kick {
+                    "With the kick drum".to_string()
+                } else {
+                    styles.iter().find(|st| Some(&st.name) == p.pattern.as_ref()).map(|st| short(&st.label)).unwrap_or_else(|| "Steady".into())
+                };
+                egui::ComboBox::from_id_salt(("roll-bass", id.as_str())).selected_text(now).height(1000.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(!written && p.follow_kick, "With the kick drum").on_hover_text("Plays the chord roots in the kick drum's rhythm, so bass and kick hit together.").clicked() {
+                        self.call_undo("set_bass", json!({"section": id, "follow_kick": true, "notes": []}), format!("{name}: the bass now plays with the kick drum."), then_loop.clone());
+                    }
+                    for st in &styles {
+                        let on = !written && !p.follow_kick && p.pattern.as_ref() == Some(&st.name);
+                        if ui.selectable_label(on, short(&st.label)).on_hover_text(&st.label).clicked() && !on {
+                            self.call_undo("set_bass", json!({"section": id, "style": st.name, "follow_kick": false, "notes": []}), format!("{name}: the bass now plays {}.", short(&st.label).to_lowercase()), then_loop.clone());
+                        }
+                    }
+                    if written {
+                        let _ = ui.selectable_label(true, "Your written notes");
+                    }
+                });
+            } else {
+                let now = if written {
+                    "Your written notes".to_string()
+                } else {
+                    p.pattern.as_deref().map(comp_title).unwrap_or_else(|| "Its usual pattern".into())
+                };
+                egui::ComboBox::from_id_salt(("roll-comp", id.as_str(), lane.as_str())).selected_text(now).height(1000.0).show_ui(ui, |ui| {
+                    for (c, about) in song::model::COMPS {
+                        let on = !written && p.pattern.as_deref() == Some(c);
+                        if ui.selectable_label(on, comp_title(c)).on_hover_text(about).clicked() && !on {
+                            self.call_undo("set_part", json!({"section": id, "part": lane, "comp": c, "notes": []}), format!("{name}: the {lane} now plays {}.", comp_title(c).to_lowercase()), then_loop.clone());
+                        }
+                    }
+                    if written {
+                        let _ = ui.selectable_label(true, "Your written notes");
+                    }
+                });
+            }
+            if written {
+                ui.label(RichText::new("written note by note").weak().small()).on_hover_text("Pick a pattern to go back to playing over the chords.");
+            }
+            ui.separator();
+            if ui.button("Take this part out").on_hover_text(format!("Removes the {lane} from this part. Undo brings it back.")).clicked() {
+                self.call_undo("remove_from_song", json!({"section": id, "part": lane}), format!("{name}: the {lane} is out. Undo brings it back."), then_loop.clone());
+            }
+        });
+    }
+
+    /// The notes of one lane, editable.
+    fn roll(&mut self, ui: &mut Ui, view: &View, song: &SongView, sec: &SecView, p: &LanePlay) {
+        let id = sec.id.clone();
+        let lane = p.lane.clone();
+        let bar_t = (sec.bar_q * TPQ as f64).round() as u64;
+        let total_t = bar_t * sec.bars.max(1) as u64;
+        let beat_t = (bar_t / sec.beats.max(1) as u64).max(1);
+        let rate_t = sec.tempo / 60.0 * TPQ as f64; // ticks per second
+        // The notes as the song holds them: written ones exactly, a pattern as it is played.
+        let from_song: Vec<WNote> = if !p.written.is_empty() {
+            p.written.clone()
+        } else {
+            song.lanes
+                .iter()
+                .find(|(l, _)| *l == lane)
+                .map(|(_, ev)| {
+                    ev.iter()
+                        .filter(|e| (e[0] as f64) >= sec.start_s - 0.005 && (e[0] as f64) < sec.start_s + sec.dur_s - 0.005)
+                        .map(|e| WNote { at: (((e[0] as f64 - sec.start_s) * rate_t).round().max(0.0) as u64).min(total_t.saturating_sub(1)), len: ((e[1] as f64 * rate_t).round() as u64).max(30), key: e[2] as u8, vel: (e[3] as u8).clamp(1, 127) })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let bkey = egui::Id::new(("roll-buf", id.as_str(), lane.as_str()));
+        let dkey = egui::Id::new(("roll-drag", id.as_str(), lane.as_str()));
+        let mut buf: Buf = ui.data(|d| d.get_temp::<Buf>(bkey)).unwrap_or_default();
+        if buf.rev != song.rev || (buf.notes.is_empty() && !from_song.is_empty() && !buf.sent) {
+            // The song moved on (or this is the first look): take its notes, keeping the selection where it still fits.
+            let keep = buf.sel.clone();
+            let (place, fresh, same) = (buf.place, buf.fresh, buf.sel.len() == from_song.len());
+            buf = Buf { place, fresh: fresh && same, rev: song.rev, sent: false, sel: (0..from_song.len()).map(|i| keep.get(i).copied().unwrap_or(false) && keep.len() == from_song.len()).collect(), notes: from_song, new_len: if buf.new_len > 0 { buf.new_len } else if lane == "bass" { TPQ } else { TPQ / 2 } };
+        }
+        buf.sel.resize(buf.notes.len(), false);
+
+        let hint = if p.written.is_empty() {
+            "Drag a note to move it, drag its right edge to change its length, double-click to add or remove a note. Changing a note writes this lane out note by note."
+        } else {
+            "Drag a note to move it, drag its right edge to change its length, double-click to add or remove one. Delete removes the selected notes; the arrow keys move them (Shift: an octave). Hold Alt for free timing."
+        };
+        // Typing a chord name puts its notes in, selected.
+        let fkey = egui::Id::new(("roll-chord", id.as_str(), lane.as_str()));
+        let field_id = egui::Id::new(("roll-chord-field", id.as_str(), lane.as_str()));
+        let mut chord_text: String = ui.data(|d| d.get_temp::<String>(fkey)).unwrap_or_default();
+        let place = buf.place.unwrap_or(0).min(total_t.saturating_sub(SNAP));
+        let mut typed: Option<String> = None;
+        let mut field_keys = (false, false, false);
+        ui.horizontal(|ui| {
+            ui.label("Add a chord");
+            let r = ui.add(egui::TextEdit::singleline(&mut chord_text).id(field_id).desired_width(150.0).hint_text("G6, Am7, Cmaj7 ..."));
+            if r.has_focus() {
+                field_keys = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.modifiers.shift));
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !chord_text.trim().is_empty() {
+                typed = Some(std::mem::take(&mut chord_text));
+                r.request_focus(); // ready for the next one
+            }
+            let (bar, beat) = (place / bar_t + 1, (place % bar_t) / beat_t + 1);
+            let at = if beat > 1 { format!("goes in at bar {bar}, beat {beat}") } else { format!("goes in at bar {bar}") };
+            ui.label(RichText::new(at).weak().small());
+            if buf.fresh {
+                ui.label(RichText::new("· Up and Down try other voicings, Shift moves it an octave").weak().small());
+            } else {
+                ui.label(RichText::new("· how to edit notes").weak().small()).on_hover_text(hint);
+            }
+        })
+        .response
+        .on_hover_text("Type a chord name and press Enter: its notes come in at the orange line, selected, so you can drag them or stretch them. Several chords at once (\"G Em C D\") go in one per bar. Click an empty spot in the roll to move the line. Typing a letter A to G over the roll starts a chord too.");
+        let mut chord_commit = false;
+        if let Some(text) = typed {
+            let names: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == '|' || c == ',').filter(|w| !w.is_empty()).collect();
+            let mut chords = Vec::new();
+            let mut bad = None;
+            for w in &names {
+                match song::theory::parse_chord(w) {
+                    Ok(c) => chords.push(c),
+                    Err(_) => {
+                        bad = Some(w.to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(w) = bad {
+                chord_text = text.clone();
+                self.say(format!("\"{w}\" is not a chord I can read. Names like G, Am7, C6, F#m7b5 or Bb/D work."), true);
+            } else if !chords.is_empty() {
+                buf.sel.iter_mut().for_each(|x| *x = false);
+                let mut at = place;
+                let mut prev: Option<Vec<u8>> = None;
+                for c in &chords {
+                    if at >= total_t {
+                        break;
+                    }
+                    let end = ((at / bar_t) + 1) * bar_t; // to the next bar line
+                    let len = end.min(total_t) - at;
+                    let keys = voicing(&lane, c, prev.as_deref());
+                    for k in &keys {
+                        buf.notes.push(WNote { at, len, key: *k, vel: 90 });
+                        buf.sel.push(true);
+                    }
+                    prev = Some(keys);
+                    at = end;
+                }
+                buf.place = Some(at.min(total_t.saturating_sub(SNAP)));
+                buf.fresh = chords.len() == 1;
+                chord_commit = true;
+            }
+        }
+        if buf.fresh && (field_keys.0 || field_keys.1) {
+            revoice(&mut buf, field_keys.0, field_keys.2);
+            chord_commit = true;
+        }
+        ui.data_mut(|d| d.insert_temp(fkey, chord_text.clone()));
+
+        // Fill what is left of the visible panel (it scrolls when that is too little).
+        let h = (ui.clip_rect().bottom() - ui.cursor().top() - 6.0).clamp(150.0, 700.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click_and_drag());
+        let resp = resp.on_hover_cursor(CursorIcon::Default);
+        let keys_w = 38.0;
+        let area = Rect::from_min_max(pos2(rect.left() + keys_w, rect.top()), rect.max);
+        // Pitch range: around the notes, at least two octaves.
+        let (mut lo, mut hi) = if buf.notes.is_empty() { default_range(&lane) } else { (buf.notes.iter().map(|n| n.key).min().unwrap_or(48).saturating_sub(3), buf.notes.iter().map(|n| n.key).max().unwrap_or(72).saturating_add(3).min(127)) };
+        while hi - lo < 24 {
+            lo = lo.saturating_sub(1);
+            hi = (hi + 1).min(127);
+            if lo == 0 && hi == 127 {
+                break;
+            }
+        }
+        let rows = (hi - lo + 1) as f32;
+        let row_h = area.height() / rows;
+        let px_t = area.width() / total_t as f32;
+        let x_of = |t: u64| area.left() + t as f32 * px_t;
+        let y_of = |k: u8| area.bottom() - (k.saturating_sub(lo) as f32 + 1.0) * row_h;
+        let note_rect = |n: &WNote| Rect::from_min_max(pos2(x_of(n.at), y_of(n.key) + 0.5), pos2(x_of(n.at + n.len).max(x_of(n.at) + 3.0).min(area.right()), y_of(n.key) + row_h - 0.5));
+        let free = ui.input(|i| i.modifiers.alt);
+        let snap = |t: f64| -> i64 { if free { t.round() as i64 } else { ((t / SNAP as f64).round() * SNAP as f64) as i64 } };
+
+        // Drawing.
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+        for k in lo..=hi {
+            let y = y_of(k);
+            let black = matches!(k % 12, 1 | 3 | 6 | 8 | 10);
+            if black {
+                painter.rect_filled(Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + row_h)), 0.0, Color32::from_black_alpha(40));
+            }
+            painter.rect_filled(Rect::from_min_max(pos2(rect.left(), y), pos2(rect.left() + keys_w - 2.0, y + row_h)), 0.0, if black { Color32::from_gray(40) } else { Color32::from_gray(150) });
+            if k % 12 == 0 && row_h >= 5.0 {
+                painter.text(pos2(rect.left() + 2.0, y + row_h / 2.0), egui::Align2::LEFT_CENTER, note_name(k), egui::FontId::proportional((row_h * 0.9).clamp(8.0, 11.0)), Color32::from_gray(20));
+            }
+        }
+        let chords = super::song::chord_bars(&sec.chords);
+        let mut t = 0;
+        while t <= total_t {
+            let x = x_of(t);
+            let (w, a) = if t % bar_t == 0 { (1.2, 120) } else if t % beat_t == 0 { (0.7, 55) } else { (0.5, 22) };
+            if t % bar_t == 0 || t % beat_t == 0 || px_t * SNAP as f32 >= 7.0 {
+                painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(w, Color32::from_white_alpha(a)));
+            }
+            if t % bar_t == 0 && t < total_t {
+                let bar = (t / bar_t) as usize;
+                let chord = chords.get(bar % chords.len().max(1)).cloned().unwrap_or_default();
+                let label = if chord.is_empty() { format!("{}", bar + 1) } else { format!("{}  {chord}", bar + 1) };
+                let room = (px_t * bar_t as f32 - 6.0).max(0.0);
+                let galley = painter.layout_no_wrap(label.clone(), egui::FontId::proportional(11.0), Color32::from_white_alpha(150));
+                let label = if galley.size().x > room { format!("{}", bar + 1) } else { label };
+                painter.text(pos2(x + 3.0, area.top() + 2.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(11.0), Color32::from_white_alpha(150));
+            }
+            t += SNAP;
+        }
+        let colour = target_colour(&lane);
+        for (i, n) in buf.notes.iter().enumerate() {
+            let r = note_rect(n);
+            let a = (90.0 + n.vel as f32 * 1.3).min(255.0) as u8;
+            painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), a));
+            if buf.sel[i] {
+                painter.rect_stroke(r, 2.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+            }
+        }
+        // Where a typed chord goes in.
+        {
+            let x = x_of(place);
+            painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 122, 47, 110)));
+            painter.add(egui::Shape::convex_polygon(vec![pos2(x - 4.0, area.top()), pos2(x + 4.0, area.top()), pos2(x, area.top() + 5.0)], Color32::from_rgba_unmultiplied(255, 122, 47, 160), Stroke::NONE));
+        }
+        // The playhead, while this part plays.
+        if let Some(sv) = &view.song {
+            let pos = self.playhead() as f64 / view.rate.max(1) as f64;
+            if let Some(occ) = sv.sections.iter().find(|s| s.id == id && pos >= s.start_s && pos < s.start_s + s.dur_s) {
+                let x = x_of((((pos - occ.start_s) * rate_t) as u64).min(total_t));
+                painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(1.5, BRAND));
+            }
+        }
+
+        // Editing.
+        let hit = |pos: Pos2, notes: &[WNote]| -> Option<(usize, bool)> {
+            notes.iter().enumerate().rev().find(|(_, n)| note_rect(n).expand(1.0).contains(pos)).map(|(i, n)| {
+                let r = note_rect(n);
+                (i, pos.x > r.right() - 6.0_f32.min(r.width() * 0.4))
+            })
+        };
+        let mut commit = chord_commit;
+        if resp.drag_started() || resp.clicked() {
+            buf.fresh = false;
+        }
+        if let Some(pos) = resp.hover_pos() {
+            match hit(pos, &buf.notes) {
+                Some((_, true)) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
+                Some(_) => ui.ctx().set_cursor_icon(CursorIcon::Grab),
+                None => {}
+            }
+            if let Some(i) = hit(pos, &buf.notes).map(|h| h.0) {
+                let n = buf.notes[i];
+                let bar = n.at / bar_t + 1;
+                let beat = (n.at % bar_t) / beat_t + 1;
+                resp.clone().on_hover_text_at_pointer(format!("{} · bar {bar}, beat {beat}", note_name(n.key)));
+            }
+        }
+        let mut drag: Option<Drag> = ui.data(|d| d.get_temp::<Drag>(dkey));
+        if std::env::var_os("SJ_TRACE").is_some() && (resp.drag_started() || resp.double_clicked() || resp.clicked() || resp.is_pointer_button_down_on()) {
+            eprintln!("roll: rect {:?} started {} dbl {} click {} down {} at {:?}", rect, resp.drag_started(), resp.double_clicked(), resp.clicked(), resp.is_pointer_button_down_on(), resp.interact_pointer_pos());
+        }
+        let shift = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+        if resp.drag_started() {
+            // Where the button went down, not where the drag was noticed (a few points later).
+            if let Some(press) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
+                drag = Some(match hit(press, &buf.notes) {
+                    Some((i, edge)) => {
+                        if !buf.sel[i] {
+                            if !shift {
+                                buf.sel.iter_mut().for_each(|s| *s = false);
+                            }
+                            buf.sel[i] = true;
+                        }
+                        buf.new_len = buf.notes[i].len;
+                        if edge { Drag::Size { from: press, orig: buf.notes.clone(), changed: false } } else { Drag::Move { from: press, orig: buf.notes.clone(), changed: false } }
+                    }
+                    None => Drag::Box { from: press, to: press, add: shift, before: buf.sel.clone() },
+                });
+            }
+        }
+        if let (Some(d), Some(now)) = (drag.as_mut(), resp.interact_pointer_pos()) {
+            match d {
+                Drag::Move { from, orig, changed } => {
+                    let dt = snap(((now.x - from.x) / px_t) as f64);
+                    let dk = -((now.y - from.y) / row_h).round() as i32;
+                    for (i, n) in buf.notes.iter_mut().enumerate() {
+                        if buf.sel[i] {
+                            let o = orig[i];
+                            let at = if free { o.at as i64 + dt } else { ((o.at as f64 + dt as f64) / SNAP as f64).round() as i64 * SNAP as i64 };
+                            n.at = at.clamp(0, total_t.saturating_sub(SNAP) as i64) as u64;
+                            n.key = (o.key as i32 + dk).clamp(0, 127) as u8;
+                        }
+                    }
+                    *changed |= buf.notes != *orig;
+                }
+                Drag::Size { from, orig, changed } => {
+                    let dt = snap(((now.x - from.x) / px_t) as f64);
+                    for (i, n) in buf.notes.iter_mut().enumerate() {
+                        if buf.sel[i] {
+                            let o = orig[i];
+                            n.len = ((o.len as i64 + dt).max(if free { 30 } else { SNAP as i64 }) as u64).min(total_t - n.at.min(total_t - 1));
+                            buf.new_len = n.len;
+                        }
+                    }
+                    *changed |= buf.notes != *orig;
+                }
+                Drag::Box { from, to, add, before } => {
+                    *to = now;
+                    let b = Rect::from_two_pos(*from, *to);
+                    for (i, n) in buf.notes.iter().enumerate() {
+                        buf.sel[i] = (*add && before.get(i).copied().unwrap_or(false)) || b.intersects(note_rect(n));
+                    }
+                    painter.rect(b, 0.0, Color32::from_white_alpha(14), Stroke::new(1.0, Color32::from_white_alpha(90)), egui::StrokeKind::Inside);
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(Drag::Move { changed: true, .. } | Drag::Size { changed: true, .. }) = &drag {
+                commit = true;
+            }
+            drag = None;
+        }
+        match &drag {
+            Some(d) => {
+                ui.data_mut(|m| m.insert_temp(dkey, d.clone()));
+            }
+            None => ui.data_mut(|m| m.remove::<Drag>(dkey)),
+        }
+        // A second click soon after the first, in the same place, counts as a double-click too.
+        let ckey = egui::Id::new(("roll-click", id.as_str(), lane.as_str()));
+        let now_t = ui.input(|i| i.time);
+        let mut dbl = resp.double_clicked();
+        if resp.clicked() && !dbl {
+            if let (Some((t, p)), Some(pos)) = (ui.data(|d| d.get_temp::<(f64, Pos2)>(ckey)), resp.interact_pointer_pos()) {
+                dbl = now_t - t < 0.55 && p.distance(pos) < 6.0; // about the Mac's own double-click time
+            }
+        }
+        if resp.clicked() {
+            match (dbl, resp.interact_pointer_pos()) {
+                (false, Some(pos)) => {
+                    ui.data_mut(|d| d.insert_temp(ckey, (now_t, pos)));
+                }
+                _ => {
+                    ui.data_mut(|d| d.remove::<(f64, Pos2)>(ckey));
+                }
+            }
+        }
+        if dbl {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                match hit(pos, &buf.notes) {
+                    Some((i, _)) => {
+                        buf.notes.remove(i);
+                        buf.sel.remove(i);
+                    }
+                    None => {
+                        let at = (((pos.x - area.left()) / px_t) as f64 / SNAP as f64).floor() as u64 * SNAP;
+                        let key = (lo as f32 + ((area.bottom() - pos.y) / row_h).floor()).clamp(0.0, 127.0) as u8;
+                        let len = buf.new_len.max(SNAP).min(total_t.saturating_sub(at).max(SNAP));
+                        buf.sel.iter_mut().for_each(|s| *s = false);
+                        buf.notes.push(WNote { at: at.min(total_t - 1), len, key, vel: 90 });
+                        buf.sel.push(true);
+                    }
+                }
+                commit = true;
+            }
+        } else if resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                match hit(pos, &buf.notes) {
+                    Some((i, _)) if shift => buf.sel[i] = !buf.sel[i],
+                    Some((i, _)) => {
+                        buf.sel.iter_mut().for_each(|s| *s = false);
+                        buf.sel[i] = true;
+                        buf.new_len = buf.notes[i].len;
+                    }
+                    None => {
+                        buf.sel.iter_mut().for_each(|s| *s = false);
+                        let t = (((pos.x - area.left()) / px_t).max(0.0) as u64 / beat_t) * beat_t;
+                        buf.place = Some(t.min(total_t.saturating_sub(SNAP)));
+                    }
+                }
+            }
+        }
+        resp.context_menu(|ui| {
+            let any = buf.sel.iter().any(|s| *s);
+            if ui.add_enabled(any, egui::Button::new("Delete the selected notes")).clicked() {
+                let keep: Vec<(WNote, bool)> = buf.notes.iter().copied().zip(buf.sel.iter().copied()).filter(|(_, s)| !s).collect();
+                buf.notes = keep.iter().map(|x| x.0).collect();
+                buf.sel = vec![false; buf.notes.len()];
+                commit = true;
+                ui.close();
+            }
+            for (label, dv) in [("Louder", 15i32), ("Softer", -15)] {
+                if ui.add_enabled(any, egui::Button::new(label)).clicked() {
+                    for (i, n) in buf.notes.iter_mut().enumerate() {
+                        if buf.sel[i] {
+                            n.vel = (n.vel as i32 + dv).clamp(1, 127) as u8;
+                        }
+                    }
+                    commit = true;
+                    ui.close();
+                }
+            }
+            if ui.button("Select all").clicked() {
+                buf.sel.iter_mut().for_each(|s| *s = true);
+                ui.close();
+            }
+        });
+        // A letter A to G typed over the roll starts a chord name.
+        if std::env::var_os("SJ_TRACE").is_some() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))) { eprintln!("roll: text {:?} in {} hover {:?} latest {:?} rect {:?} elsewhere {}", ui.input(|i| i.events.clone()), ui.rect_contains_pointer(rect), ui.ctx().pointer_hover_pos(), ui.ctx().pointer_latest_pos(), rect, typing_elsewhere(ui, resp.id)); }
+        if ui.rect_contains_pointer(rect) && !typing_elsewhere(ui, resp.id) {
+            let letter = ui.input(|i| i.events.iter().find_map(|e| match e { egui::Event::Text(t) if t.len() == 1 && "ABCDEFGabcdefg".contains(t.as_str()) && !i.modifiers.command => Some(t.to_uppercase()), _ => None }));
+            if let Some(l) = letter {
+                ui.data_mut(|d| d.insert_temp(fkey, l));
+                ui.memory_mut(|m| m.request_focus(field_id));
+            }
+        }
+        // Keys, while the pointer is over the roll and no text is being typed.
+        if ui.rect_contains_pointer(rect) && !typing_elsewhere(ui, resp.id) && buf.sel.iter().any(|s| *s) {
+            let (del, up, down, left, right, oct) = ui.input(|i| (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.modifiers.shift));
+            if del {
+                let keep: Vec<(WNote, bool)> = buf.notes.iter().copied().zip(buf.sel.iter().copied()).filter(|(_, s)| !s).collect();
+                buf.notes = keep.iter().map(|x| x.0).collect();
+                buf.sel = vec![false; buf.notes.len()];
+                commit = true;
+            } else if buf.fresh && (up || down) {
+                revoice(&mut buf, up, oct);
+                commit = true;
+            } else if up || down || left || right {
+                buf.fresh = false;
+                let dk: i32 = if up { if oct { 12 } else { 1 } } else if down { if oct { -12 } else { -1 } } else { 0 };
+                let dt: i64 = if right { SNAP as i64 } else if left { -(SNAP as i64) } else { 0 };
+                for (i, n) in buf.notes.iter_mut().enumerate() {
+                    if buf.sel[i] {
+                        n.key = (n.key as i32 + dk).clamp(0, 127) as u8;
+                        n.at = (n.at as i64 + dt).clamp(0, total_t.saturating_sub(SNAP) as i64) as u64;
+                    }
+                }
+                commit = true;
+            }
+        }
+        if commit {
+            let mut order: Vec<(WNote, bool)> = buf.notes.iter().copied().zip(buf.sel.iter().copied()).collect();
+            order.sort_by_key(|(n, _)| (n.at, n.key));
+            buf.notes = order.iter().map(|x| x.0).collect();
+            buf.sel = order.iter().map(|x| x.1).collect();
+            buf.sent = true;
+            let notes: Vec<_> = buf.notes.iter().map(|n| json!({"at": n.at, "len": n.len, "key": n.key, "vel": n.vel})).collect();
+            let name = format!("\"{id}\"");
+            let say = if p.written.is_empty() { format!("{name}: the {lane} is now written out note by note, with your change. Undo goes back to the pattern.") } else { format!("{name}: {lane} notes changed.") };
+            let (tool, args) = if lane == "bass" { ("set_bass", json!({"section": id, "notes": notes})) } else { ("set_part", json!({"section": id, "part": lane, "notes": notes})) };
+            self.call_with(tool, args, super::Pending { say: Some(say), undo: Some((format!("the {lane} notes in {name}"), Some(id.clone()))) });
+        }
+        ui.data_mut(|d| d.insert_temp(bkey, buf));
+    }
+
+    /// The drums of this part, edited here.
+    fn part_drums(&mut self, ui: &mut Ui, view: &View, id: &str) {
+        let here = view.drums.as_ref().is_some_and(|d| d.section == id);
+        if !here {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("The drum grid shows the part that loops.").weak());
+                if ui.button("Loop this part").clicked() {
+                    self.select(Some(id.to_string()));
+                }
+            });
+            return;
+        }
+        if self.open_tabs.contains(&super::Tab::Drums) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("This part's drums are open in the Drums panel.").weak());
+                if ui.button("Show it").clicked() {
+                    self.want_panel = Some(super::Tab::Drums);
+                }
+            });
+            return;
+        }
+        ui.push_id(("part-drums", id), |ui| self.drums_panel(ui));
+    }
+
+    /// The recorded takes in this part.
+    fn part_takes(&mut self, ui: &mut Ui, id: &str, song: &SongView, takes: &[(String, String)]) {
+        ui.label(RichText::new("Your recordings in this part. To record another: turn on Listen, play over the loop, and press K.").weak());
+        for (_, take) in takes {
+            let i = song.take_ids.iter().position(|(s, t)| s == id && t == take);
+            let (lane, len) = i.and_then(|i| song.takes.get(i)).map(|t| (t.0.clone(), t.2)).unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} · {:.1} s", lane_name(&lane), len)).color(target_colour(&lane)));
+                if ui.button("Edit…").on_hover_text("Where it starts, how long it plays, repeats, loudness.").clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.take_open(&ctx, id, take);
+                }
+                if ui.button("Take off").clicked() {
+                    self.call_undo("remove_from_song", json!({"section": id, "take": take}), format!("Took your {lane} take off \"{id}\". Undo brings it back."), Some(id.to_string()));
+                }
+            });
+        }
+        ui.add_space(6.0);
+        self.playit_button_for(ui, id);
+    }
+}
+
+/// A comping pattern's name as a person says it.
+fn comp_title(c: &str) -> String {
+    match c {
+        "strum8" => "Strummed eighths".into(),
+        "ballad" => "Light strumming".into(),
+        "power8" => "Power chords".into(),
+        "held" => "Held chords".into(),
+        "halves" => "Two chords a bar".into(),
+        "stabs" => "Stabs on 2 and 4".into(),
+        "offbeat" => "Off-beat chords".into(),
+        other => {
+            let mut s = other.replace(['-', '_'], " ");
+            if let Some(f) = s.get_mut(0..1) {
+                f.make_ascii_uppercase();
+            }
+            s
+        }
+    }
+}
+
+/// The notes of a typed chord on this lane: one root note for the bass, a guitar shape for the guitar, close
+/// keyboard voicings (near the last one) for keys and lead.
+fn voicing(lane: &str, c: &song::theory::Chord, prev: Option<&[u8]>) -> Vec<u8> {
+    match lane {
+        "bass" => vec![(33 + (c.bass as i32 - 9).rem_euclid(12)) as u8],
+        "guitar" => song::theory::guitar_voicing(c),
+        "lead" => song::theory::keys_voicing(c, prev, 72),
+        _ => song::theory::keys_voicing(c, prev, 60),
+    }
+}
+
+/// The next voicing of the selected chord: Up lifts its lowest note an octave, Down drops its highest one;
+/// with Shift the whole chord moves an octave.
+fn revoice(buf: &mut Buf, up: bool, octave: bool) {
+    let mut idx: Vec<usize> = (0..buf.notes.len()).filter(|i| buf.sel[*i]).collect();
+    if idx.is_empty() {
+        return;
+    }
+    idx.sort_by_key(|i| buf.notes[*i].key);
+    if octave || idx.len() == 1 {
+        for i in &idx {
+            let k = buf.notes[*i].key as i32 + if up { 12 } else { -12 };
+            buf.notes[*i].key = k.clamp(0, 127) as u8;
+        }
+    } else if up {
+        let i = idx[0];
+        buf.notes[i].key = (buf.notes[i].key as i32 + 12).min(127) as u8;
+    } else {
+        let i = *idx.last().unwrap();
+        buf.notes[i].key = (buf.notes[i].key as i32 - 12).max(0) as u8;
+    }
+}
+
+/// A text field other than the roll has the keyboard (a clicked button or the roll itself does not count).
+fn typing_elsewhere(ui: &Ui, roll: egui::Id) -> bool {
+    ui.memory(|m| m.focused()).is_some_and(|f| f != roll && egui::text_edit::TextEditState::load(ui.ctx(), f).is_some())
+}

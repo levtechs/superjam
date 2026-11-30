@@ -13,8 +13,8 @@ use song::model::{self, COMPS, NOTE_PARTS, TPQ};
 use std::collections::BTreeMap;
 use song::{BassPart, DrumPart, NotePart, Section, Song, Take, store};
 
-const NAMES: [&str; 18] =
-    ["part_for_playing", "accept_song", "reject_song", "set_take", "get_song_events", "export_song_wav", "get_song", "set_song", "set_section", "find_grooves", "set_drums", "set_bass", "set_part", "remove_from_song", "undo_song", "render_song", "set_song_loop", "get_song_options"];
+const NAMES: [&str; 19] =
+    ["set_tempo", "part_for_playing", "accept_song", "reject_song", "set_take", "get_song_events", "export_song_wav", "get_song", "set_song", "set_section", "find_grooves", "set_drums", "set_bass", "set_part", "remove_from_song", "undo_song", "render_song", "set_song_loop", "get_song_options"];
 
 pub fn has(name: &str) -> bool {
     NAMES.contains(&name)
@@ -132,7 +132,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "set_take",
-            description: "Places a recorded take (a WAV file: a guitar part, a sung or played line) into a section, playing into one lane (guitar, lead, bass, keys or voice) from a bar of the section. It plays as recorded, so it should have been played at the section's tempo. Give `take` (an id) to change one already placed; only what you give changes. A take sits beside the section's written parts; remove the part with remove_from_song if the take replaces it.",
+            description: "Places a recorded take (a WAV file: a guitar part, a sung or played line) into a section, playing into one lane (guitar, lead, bass, keys or voice) from a bar of the section. It was played at `played_bpm` (default: the section's tempo, or the tempo of another take from the same file); when the section's tempo differs it is stretched to fit, pitch unchanged. Give `take` (an id) to change one already placed; only what you give changes. A take sits beside the section's written parts; remove the part with remove_from_song if the take replaces it.",
             schema: schema(
                 json!({
                     "section": sec,
@@ -144,10 +144,16 @@ pub fn defs() -> Vec<ToolDef> {
                     "len_bars": {"type": "number", "description": "How many bars it plays; default the whole file, or to the section's end when looped."},
                     "looped": {"type": "boolean", "description": "Repeat it as a loop of whole bars (the file's length rounded to bars), with crossfaded joins."},
                     "gain_db": {"type": "number"},
-                    "name": {"type": "string", "description": "What it is, e.g. 'rhythm guitar take 2'."}
+                    "name": {"type": "string", "description": "What it is, e.g. 'rhythm guitar take 2'."},
+                    "played_bpm": {"type": "number", "description": "The tempo the take was played at. Default: the section's tempo when the take is placed."}
                 }),
                 &["section"],
             ),
+        },
+        ToolDef {
+            name: "set_tempo",
+            description: "Changes the song's tempo. With `bpm` alone the first section of the order goes to that tempo and every other section keeps its tempo relative to it (a slower bridge stays slower). Give `section` too to change only that section. Written parts follow at once; recorded takes are stretched to the new tempo with their pitch unchanged, always from the original recording, so changing back gives back exactly what was there. undo_song goes back.",
+            schema: schema(json!({"bpm": {"type": "number", "description": "Quarter notes per minute, 40 to 260."}, "section": {"type": "string", "description": "Only this section (optional)."}}), &["bpm"]),
         },
         ToolDef {
             name: "remove_from_song",
@@ -379,13 +385,14 @@ fn change(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
         None => return Err(need(ctx).unwrap_err()),
     };
     let id = s(a, "section").unwrap_or_default();
-    if name != "set_song" && id.is_empty() {
+    if !matches!(name, "set_song" | "set_tempo") && id.is_empty() {
         bail!("give `section`, the name of the section to make or change (for example \"verse\")");
     }
     check_level(a)?;
     let (note, next) = match name {
         "set_song" => set_song(&mut song, a)?,
         "set_section" => set_section(&mut song, &id, a)?,
+        "set_tempo" => set_tempo(&mut song, a)?,
         "set_drums" => set_drums(&mut song, &id, a)?,
         "set_bass" => set_bass(&mut song, &id, a)?,
         "set_part" => set_part(&mut song, &id, a)?,
@@ -397,17 +404,30 @@ fn change(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
     // Only what changed: the section that was touched, or the song line.
     let shown = s(a, "rename").filter(|r| !r.is_empty() && name == "set_section").unwrap_or(id.clone());
     let body = match song.section(&shown) {
-        Some(sec) if name != "set_song" => section_text(sec, song.dir.as_deref()),
+        Some(sec) if !matches!(name, "set_song" | "set_tempo") => section_text(sec, song.dir.as_deref()),
         _ => song_line(&song),
     };
     let mut text = format!("{note} (song version {}).\n{body}", song.rev);
-    if matches!(name, "set_section" | "set_song") {
+    if matches!(name, "set_section" | "set_song" | "set_tempo") {
         text.push_str(&check_text(&song));
     }
     if !next.is_empty() {
         text.push_str(&format!("\nNext: {next}"));
     }
     Ok(ok(text))
+}
+
+fn set_tempo(song: &mut Song, a: &Value) -> Result<(String, String)> {
+    let t = a.get("bpm").and_then(|v| v.as_f64()).ok_or_else(|| anyhow!("give `bpm`, the new tempo (40 to 260)"))?;
+    let only = s(a, "section").filter(|x| !x.is_empty());
+    let did = song.set_tempo(t, only.as_deref())?;
+    if did.is_empty() {
+        bail!("the tempo is already {} bpm; nothing changed", bpm(t));
+    }
+    let takes: usize = did.iter().filter_map(|(id, _, _)| song.section(id)).map(|x| x.takes.len()).sum();
+    let list: Vec<String> = did.iter().map(|(id, a, b)| format!("'{id}' {} to {} bpm", bpm(*a), bpm(*b))).collect();
+    let stretched = if takes > 0 { format!("; {takes} recorded take{} stretched to fit, pitch unchanged", if takes == 1 { "" } else { "s" }) } else { String::new() };
+    Ok((format!("Tempo changed: {}{stretched}", list.join(", ")), "render_song to hear it; undo_song or set_tempo back gives back exactly what was there".into()))
 }
 
 fn set_song(song: &mut Song, a: &Value) -> Result<(String, String)> {
@@ -920,6 +940,9 @@ fn set_part(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
 
 fn set_take(song: &mut Song, id: &str, a: &Value, dir: &std::path::Path) -> Result<(String, String)> {
     let tid = s(a, "take").filter(|t| !t.is_empty()).ok_or_else(|| anyhow!("give `take`, an id for the take (e.g. gtr1)"))?;
+    // A copy of a recording keeps the tempo the recording was played at.
+    let file = s(a, "file");
+    let same_file = song.sections.iter().flat_map(|x| &x.takes).find(|t| Some(&t.file) == file.as_ref()).and_then(|t| t.played_bpm);
     let sec = sec_mut(song, id)?;
     let old = sec.takes.iter().find(|t| t.id == tid).cloned();
     if old.is_none() && (s(a, "file").is_none() || s(a, "lane").is_none()) {
@@ -927,19 +950,24 @@ fn set_take(song: &mut Song, id: &str, a: &Value, dir: &std::path::Path) -> Resu
     }
     let mut a = a.clone();
     a["id"] = json!(tid);
-    let t: Take = overlay(old.as_ref(), &a, &["id", "lane", "file", "at_bar", "src_start_s", "len_bars", "looped", "gain_db", "name"], "take")?;
+    let t: Take = overlay(old.as_ref(), &a, &["id", "lane", "file", "at_bar", "src_start_s", "len_bars", "looped", "gain_db", "name", "played_bpm"], "take")?;
+    let mut t = t;
+    if t.played_bpm.is_none() {
+        t.played_bpm = Some(old.as_ref().and_then(|o| o.played_bpm).or(same_file).unwrap_or(sec.tempo));
+    }
+    let k = song::takes::stretch_of(&t, sec);
     let file_len = song::takes::check(&t, Some(dir)).map_err(|e| anyhow!("{e:#}. Files are found relative to the session folder {}", dir.display()))?;
     let bar_s = sec.bar_ticks() as f64 * sec.tick_s();
     let mut warn = String::new();
     if t.at_bar >= sec.bars as f64 {
         bail!("take '{tid}': at_bar {} is past the section's {} bars", t.at_bar, sec.bars);
     }
-    let bars_in_file = (file_len - t.src_start_s) / bar_s;
+    let bars_in_file = (file_len - t.src_start_s) * k / bar_s;
     if t.looped && (bars_in_file - bars_in_file.round()).abs() > 0.15 {
         warn = format!(" The file is {bars_in_file:.2} bars at {} bpm, so the loop is taken as {} bars; if it drifts, check the tempo it was played at.", bpm(sec.tempo), bars_in_file.round().max(1.0));
     }
     let cover = take_cover(sec, &t, Some(dir)).map(|c| format!(": {c}")).unwrap_or_default();
-    let what = format!("take '{tid}' ({}) in the {} lane from bar {:.2}, {:.1} s of audio{}{}{}", t.file, t.lane, t.at_bar + 1.0, file_len - t.src_start_s, if t.looped { ", looped" } else { "" }, cover, warn);
+    let what = format!("take '{tid}' ({}) in the {} lane from bar {:.2}, {:.1} s of audio{}{}{}{}", t.file, t.lane, t.at_bar + 1.0, file_len - t.src_start_s, if t.looped { ", looped" } else { "" }, if k != 1.0 { format!(", played at {} bpm and stretched to the section's {} bpm (pitch unchanged)", bpm(t.played_bpm.unwrap_or(sec.tempo)), bpm(sec.tempo)) } else { String::new() }, cover, warn);
     match sec.takes.iter_mut().find(|x| x.id == tid) {
         Some(x) => *x = t,
         None => sec.takes.push(t),
@@ -1022,7 +1050,8 @@ fn db_text(db: f32) -> String {
 pub fn take_cover(sec: &Section, k: &model::Take, dir: Option<&std::path::Path>) -> Option<String> {
     let file_len = song::takes::check(k, dir).ok()?;
     let bar_s = sec.bar_ticks() as f64 * sec.tick_s();
-    let avail = (file_len - k.src_start_s).max(0.0);
+    // At the section's tempo: a take played at another tempo is stretched to fit.
+    let avail = (file_len - k.src_start_s).max(0.0) * song::takes::stretch_of(k, sec);
     let file_bars = avail / bar_s;
     let from = k.at_bar;
     let to = match k.len_bars {

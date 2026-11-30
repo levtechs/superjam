@@ -124,10 +124,22 @@ The **Song** tab shows the whole song on a timeline: every part, the drums, bass
   play on through. Click below the names to move the playhead.
 - **Pinch** to zoom in on the timeline, **swipe with two fingers** to move along it; **Fit** shows it all again.
 - **M** and **S** on each row silence that instrument, or play only it.
-- **Double-click a part's name** (or right-click it, **Open it**) to work on that part in its own tab: its own
-  timeline, Loop, its Drums and **Play a part myself**, as a subbuild works in SuperBrick. There you can also
-  change its chords, tempo, length and bass style, and pick the **instrument** for each written part (guitar,
-  nylon guitar, electric piano, organ, synth lead, trumpet, flugelhorn, tenor or alto sax, ...).
+- **Double-click a part's name** (or right-click it, **Open it**) to work on that part in its own panel under the
+  song, as a subbuild works in SuperBrick. At the top: its length (2, 4, 8, 16 or any number of bars), its tempo
+  and its chords. Below, one button per instrument in the part (Drums, Bass, Guitar, Keys, Lead, Your takes);
+  **+ Add a part** adds one.
+- Each instrument has a **Sound** (guitar, nylon guitar, electric piano, organ, synth lead, trumpet, flugelhorn,
+  tenor or alto sax, ...), what it **Plays** (a pattern over the chords, or your own written notes; for the bass,
+  "With the kick drum" or a style such as walking or bossa nova), and a **piano roll** of its notes:
+  - drag a note to move it, drag its right edge to make it longer, double-click to add or remove one;
+  - drag on an empty spot to select several, then drag them together; Delete removes them, the arrow keys move
+    them (Shift: an octave), Alt turns off the snapping;
+  - **type a chord name** (G6, Am7, Bb/D ...) and press Enter: its notes come in at the orange line, selected.
+    Up and Down try other voicings. "G Em C D" puts in one chord per bar. Click an empty spot to move the line;
+    typing a letter A to G over the roll starts a chord too.
+  Changing a note of a pattern writes that instrument out note by note; Undo goes back to the pattern.
+- **Tempo**: change a part's tempo at the top of its panel. Your recorded takes are stretched to fit without
+  changing their pitch, from the untouched original, so going back to the old tempo gives exactly the old sound.
 - **Right-click a part** to move it earlier or later, play it twice, take it out of the song, or add a part.
 - **Export** writes a WAV into the project's `exports` folder.
 - **Click one of your takes** on the timeline to change it: which bar it starts at, how long it plays, whether

@@ -29,6 +29,47 @@ struct Sample {
     rate: u32,
     l: Vec<f32>,
     r: Vec<f32>,
+    /// Copies read at other speeds (playback ratio bits -> the copy), each made once on first use.
+    at_ratio: std::sync::Mutex<Vec<(u64, Arc<std::sync::OnceLock<Arc<Resampled>>>)>>,
+}
+
+/// A sample read at a fixed speed: frame `i` is the sample at position `i * ratio`.
+struct Resampled {
+    l: Vec<f32>,
+    r: Vec<f32>,
+}
+
+impl Sample {
+    fn new(rate: u32, l: Vec<f32>, r: Vec<f32>) -> Sample {
+        Sample { rate, l, r, at_ratio: Default::default() }
+    }
+
+    /// The sample read at `ratio` with Hermite interpolation, `len / ratio` frames, made once
+    /// and kept with the sample (a ratio of 1 is a plain copy). Threads asking for the same
+    /// copy at once wait for the first one instead of making it again.
+    fn resampled(&self, ratio: f64) -> Arc<Resampled> {
+        let key = ratio.to_bits();
+        let cell = {
+            let mut g = self.at_ratio.lock().unwrap();
+            match g.iter().find(|(k, _)| *k == key) {
+                Some((_, c)) => c.clone(),
+                None => {
+                    let c: Arc<std::sync::OnceLock<Arc<Resampled>>> = Default::default();
+                    g.push((key, c.clone()));
+                    c
+                }
+            }
+        };
+        cell.get_or_init(|| {
+            let n = ((self.l.len() as f64) / ratio) as usize;
+            Arc::new(if (ratio - 1.0).abs() < 1e-9 {
+                Resampled { l: self.l[..n.min(self.l.len())].to_vec(), r: self.r[..n.min(self.r.len())].to_vec() }
+            } else {
+                Resampled { l: (0..n).map(|i| hermite(&self.l, i as f64 * ratio)).collect(), r: (0..n).map(|i| hermite(&self.r, i as f64 * ratio)).collect() }
+            })
+        })
+        .clone()
+    }
 }
 
 pub struct Mic {
@@ -57,31 +98,54 @@ struct Voice {
 /// Most decoded samples kept between renders, in bytes; past it the oldest decoded go first.
 const SHARED_CAP_BYTES: usize = 1 << 30;
 
+type SampleCell = Arc<std::sync::OnceLock<std::result::Result<Arc<Sample>, String>>>;
+
 /// A decoded sample, shared by every render in this process (decoding is most of the cost of
-/// a short render). Keyed by path; bounded by `SHARED_CAP_BYTES`.
+/// a short render). Keyed by path; bounded by `SHARED_CAP_BYTES`. Each file is decoded once:
+/// threads that need it at the same moment wait for the first one, and other files are
+/// decoded on other threads meanwhile.
 fn shared_sample(path: &Path) -> Result<Arc<Sample>> {
     use std::sync::{Mutex, OnceLock};
-    type Shared = (HashMap<PathBuf, (Arc<Sample>, u64)>, usize, u64);
+    type Shared = (HashMap<PathBuf, (SampleCell, u64)>, usize, u64);
     static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
     let shared = SHARED.get_or_init(Default::default);
-    if let Some((s, _)) = shared.lock().unwrap().0.get(path) {
-        return Ok(s.clone());
-    }
-    // Decoded outside the lock, so that renders on other threads are not held up.
-    let s = Arc::new(load_flac(path)?);
-    let bytes = (s.l.len() + s.r.len()) * 4;
-    let mut g = shared.lock().unwrap();
-    let (map, total, tick) = &mut *g;
-    if let Some((old, _)) = map.get(path) {
-        return Ok(old.clone());
-    }
-    *tick += 1;
-    map.insert(path.to_path_buf(), (s.clone(), *tick));
-    *total += bytes;
-    while *total > SHARED_CAP_BYTES && map.len() > 1 {
-        let oldest = map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()).unwrap();
-        if let Some((o, _)) = map.remove(&oldest) {
-            *total -= (o.l.len() + o.r.len()) * 4;
+    let cell = {
+        let mut g = shared.lock().unwrap();
+        let (map, _, tick) = &mut *g;
+        *tick += 1;
+        let t = *tick;
+        let e = map.entry(path.to_path_buf()).or_insert_with(|| (Default::default(), t));
+        e.1 = t;
+        e.0.clone()
+    };
+    let mut fresh = false;
+    let got = cell
+        .get_or_init(|| {
+            fresh = true;
+            load_flac(path).map(Arc::new).map_err(|e| format!("{e:#}"))
+        })
+        .clone();
+    let s = match got {
+        Ok(s) => s,
+        Err(e) => {
+            // Not kept, so that a file put right is read again.
+            shared.lock().unwrap().0.remove(path);
+            anyhow::bail!("{e}");
+        }
+    };
+    if fresh {
+        // Counted twice: a sample is usually also kept at the output rate (`Sample::resampled`).
+        let mut g = shared.lock().unwrap();
+        let (map, total, _) = &mut *g;
+        *total += (s.l.len() + s.r.len()) * 8;
+        while *total > SHARED_CAP_BYTES && map.len() > 1 {
+            let oldest = map.iter().filter(|(_, (c, _))| c.get().is_some()).min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else { break };
+            if let Some((c, _)) = map.remove(&oldest) {
+                if let Some(Ok(o)) = c.get() {
+                    *total = total.saturating_sub((o.l.len() + o.r.len()) * 8);
+                }
+            }
         }
     }
     Ok(s)
@@ -92,22 +156,23 @@ fn load_flac(path: &Path) -> Result<Sample> {
     let info = reader.streaminfo();
     let ch = info.channels as usize;
     let scale = 1.0 / (1u64 << (info.bits_per_sample - 1)) as f32;
-    let mut l = Vec::with_capacity(info.samples.unwrap_or(0) as usize);
-    let mut r = Vec::new();
-    let mut i = 0usize;
-    for s in reader.samples() {
-        let v = s? as f32 * scale;
-        match i % ch {
-            0 => l.push(v),
-            1 => r.push(v),
-            _ => {}
+    let n = info.samples.unwrap_or(0) as usize;
+    let mut l = Vec::with_capacity(n);
+    let mut r = Vec::with_capacity(if ch > 1 { n } else { 0 });
+    // Block by block (much faster than sample by sample); the same values.
+    let mut blocks = reader.blocks();
+    let mut buf = Vec::new();
+    while let Some(block) = blocks.read_next_or_eof(buf).with_context(|| format!("cannot decode {}", path.display()))? {
+        l.extend(block.channel(0).iter().map(|&v| v as f32 * scale));
+        if ch > 1 {
+            r.extend(block.channel(1).iter().map(|&v| v as f32 * scale));
         }
-        i += 1;
+        buf = block.into_buffer();
     }
     if ch == 1 {
         r = l.clone();
     }
-    Ok(Sample { rate: info.sample_rate, l, r })
+    Ok(Sample::new(info.sample_rate, l, r))
 }
 
 struct Rng(u64);
@@ -336,6 +401,17 @@ impl Kit {
     /// are cut. Same strike choice, choke groups and microphone phase rules
     /// as `render_loop`; the samples are resampled with Hermite interpolation.
     pub fn render_straight(&self, hits: &[TimedHit], total_s: f64, out_rate: u32, seed: u64) -> Result<BTreeMap<String, Stem>> {
+        self.straight(hits, total_s, out_rate, seed, true)
+    }
+
+    /// Like `render_straight`, but each stem ends where its last sound ends (at most `total_s`;
+    /// empty when the bus is silent). The same samples; much less memory to fill and add up
+    /// when `total_s` leaves room for a long ring that most hits do not have.
+    pub fn render_straight_short(&self, hits: &[TimedHit], total_s: f64, out_rate: u32, seed: u64) -> Result<BTreeMap<String, Stem>> {
+        self.straight(hits, total_s, out_rate, seed, false)
+    }
+
+    fn straight(&self, hits: &[TimedHit], total_s: f64, out_rate: u32, seed: u64, pad: bool) -> Result<BTreeMap<String, Stem>> {
         let rate = out_rate as f64;
         let len = (total_s * rate).round().max(0.0) as usize;
         let mut hits: Vec<TimedHit> = hits.iter().copied().filter(|h| h.time_s.is_finite()).collect();
@@ -420,36 +496,51 @@ impl Kit {
             }
         }
 
+        // How many frames each voice plays: to the end of the sample or of the render, and when
+        // it is cut, to the end of its fade (the sample at its playing speed is made once per
+        // process: the same Hermite values at the same positions, so the sound is identical).
+        let plays: Vec<(Arc<Resampled>, usize, usize)> = voices
+            .iter()
+            .map(|v| {
+                let rs = v.sample.resampled(v.ratio);
+                let out_len = (((v.sample.l.len() as f64) / v.ratio) as usize).min(len.saturating_sub(v.start)).min(rs.l.len()).min(rs.r.len());
+                // Played in full up to the cut, then faded out.
+                let full = match v.cut {
+                    Some((at, _)) => at.saturating_sub(v.start).min(out_len),
+                    None => out_len,
+                };
+                let heard = match v.cut {
+                    Some((_, fade)) => (full + fade).min(out_len),
+                    None => out_len,
+                };
+                (rs, full, heard)
+            })
+            .collect();
         let mut stems: BTreeMap<String, Stem> = BTreeMap::new();
         for b in self.buses() {
-            stems.insert(b, Stem { l: vec![0.0; len], r: vec![0.0; len] });
+            let n = if pad { len } else { voices.iter().zip(&plays).filter(|(v, _)| self.mics[v.mic].bus == b).map(|(v, p)| v.start + p.2).max().unwrap_or(0) };
+            stems.insert(b, Stem { l: vec![0.0; n], r: vec![0.0; n] });
         }
-        for v in &voices {
+        for (v, (rs, full, heard)) in voices.iter().zip(&plays) {
             let stem = stems.get_mut(&self.mics[v.mic].bus).unwrap();
-            let src_len = v.sample.l.len();
-            let out_len = (((src_len as f64) / v.ratio) as usize).min(len.saturating_sub(v.start));
-            let exact = (v.ratio - 1.0).abs() < 1e-9;
-            for i in 0..out_len {
-                let mut g = 1.0f32;
-                if let Some((at, fade)) = v.cut {
-                    let abs = v.start + i;
-                    if abs >= at {
-                        let k = abs - at;
-                        if k >= fade {
-                            break;
-                        }
-                        g = 1.0 - k as f32 / fade as f32;
-                    }
+            #[cfg(test)]
+            if tests::REFERENCE.with(|r| r.get()) {
+                let out_len = (((v.sample.l.len() as f64) / v.ratio) as usize).min(len.saturating_sub(v.start));
+                tests::mix_reference(v, out_len, &mut stem.l, &mut stem.r);
+                continue;
+            }
+            let (full, out_len) = (*full, *heard);
+            let fade = v.cut.map(|c| c.1).unwrap_or(0);
+            let (dl, dr) = (&mut stem.l[v.start..v.start + out_len], &mut stem.r[v.start..v.start + out_len]);
+            let (gl, gr) = (v.gain_l, v.gain_r);
+            dl[..full].iter_mut().zip(&rs.l[..full]).for_each(|(o, s)| *o += s * gl);
+            dr[..full].iter_mut().zip(&rs.r[..full]).for_each(|(o, s)| *o += s * gr);
+            if v.cut.is_some() {
+                for i in full..out_len {
+                    let g = 1.0 - (i - full) as f32 / fade as f32;
+                    dl[i] += rs.l[i] * gl * g;
+                    dr[i] += rs.r[i] * gr * g;
                 }
-                let (sl, sr) = if exact {
-                    (v.sample.l[i], v.sample.r[i])
-                } else {
-                    let pos = i as f64 * v.ratio;
-                    (hermite(&v.sample.l, pos), hermite(&v.sample.r, pos))
-                };
-                let o = v.start + i;
-                stem.l[o] += sl * v.gain_l * g;
-                stem.r[o] += sr * v.gain_r * g;
             }
         }
         Ok(stems)
@@ -489,4 +580,123 @@ pub fn resample_loop(input: &[f32], out_len: usize) -> Vec<f32> {
         *y = acc as f32;
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Makes `render_straight` mix with the old per-frame loop, to compare against.
+        pub(crate) static REFERENCE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// How `render_straight` mixed a voice before samples were kept at the output rate.
+    pub(super) fn mix_reference(v: &Voice, out_len: usize, l: &mut [f32], r: &mut [f32]) {
+        let exact = (v.ratio - 1.0).abs() < 1e-9;
+        for i in 0..out_len {
+            let mut g = 1.0f32;
+            if let Some((at, fade)) = v.cut {
+                let abs = v.start + i;
+                if abs >= at {
+                    let k = abs - at;
+                    if k >= fade {
+                        break;
+                    }
+                    g = 1.0 - k as f32 / fade as f32;
+                }
+            }
+            let (sl, sr) = if exact {
+                (v.sample.l[i], v.sample.r[i])
+            } else {
+                let pos = i as f64 * v.ratio;
+                (hermite(&v.sample.l, pos), hermite(&v.sample.r, pos))
+            };
+            let o = v.start + i;
+            l[o] += sl * v.gain_l * g;
+            r[o] += sr * v.gain_r * g;
+        }
+    }
+
+    /// Decoding block by block gives the same samples as reading them one by one.
+    #[test]
+    fn block_decode_matches_sample_decode() {
+        let Some(kit) = kit() else {
+            eprintln!("no drum kit here; skipped");
+            return;
+        };
+        let paths: Vec<&PathBuf> = kit.mics.iter().flat_map(|m| m.sfz.regions.iter().filter_map(|r| r.sample.as_ref()).step_by(97)).take(12).collect();
+        assert!(paths.len() >= 6);
+        for p in paths {
+            let a = load_flac(p).unwrap();
+            let mut reader = claxon::FlacReader::open(p).unwrap();
+            let info = reader.streaminfo();
+            let ch = info.channels as usize;
+            let scale = 1.0 / (1u64 << (info.bits_per_sample - 1)) as f32;
+            let (mut l, mut r) = (Vec::new(), Vec::new());
+            for (i, s) in reader.samples().enumerate() {
+                let v = s.unwrap() as f32 * scale;
+                match i % ch {
+                    0 => l.push(v),
+                    1 => r.push(v),
+                    _ => {}
+                }
+            }
+            if ch == 1 {
+                r = l.clone();
+            }
+            assert!(a.l == l && a.r == r, "{} decodes differently", p.display());
+            assert_eq!(a.rate, info.sample_rate);
+        }
+    }
+
+    fn kit() -> Option<Kit> {
+        let data = std::env::var_os("SJ_DATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("Library/Application Support/superjam"));
+        Kit::naked_drums(&data.join("kits/naked-drums/Wilkinson Audio/Naked Drums")).ok()
+    }
+
+    /// The faster mix (samples kept at the output rate, no per-frame branches) gives the same
+    /// samples as the old loop, bit for bit, including choked hi-hats and a cut-off tail.
+    #[test]
+    fn straight_render_matches_the_reference_mix() {
+        let Some(kit) = kit() else {
+            eprintln!("no drum kit here; skipped");
+            return;
+        };
+        let mut hits = Vec::new();
+        for k in 0..32 {
+            let t = k as f64 * 0.125;
+            hits.push(TimedHit { time_s: t, key: [36, 38, 42, 46, 44, 51, 49, 45][k % 8], vel: (40 + k * 3) as u8 });
+            if k % 4 == 0 {
+                // Open hat choked by a closed one a moment later.
+                hits.push(TimedHit { time_s: t + 0.05, key: 46, vel: 100 });
+                hits.push(TimedHit { time_s: t + 0.09, key: 42, vel: 90 });
+            }
+        }
+        for rate in [48_000u32, 44_100] {
+            let a = kit.render_straight(&hits, 6.0, rate, 7).unwrap();
+            REFERENCE.with(|r| r.set(true));
+            let b = kit.render_straight(&hits, 6.0, rate, 7).unwrap();
+            REFERENCE.with(|r| r.set(false));
+            assert_eq!(a.len(), b.len());
+            let mut loud = 0.0f32;
+            for (bus, s) in &a {
+                let t = &b[bus];
+                assert_eq!(s.l.len(), t.l.len());
+                assert!(s.l == t.l && s.r == t.r, "{bus} at {rate} differs");
+                loud = loud.max(s.l.iter().fold(0.0, |m, v| m.max(v.abs())));
+            }
+            assert!(loud > 0.01, "the kit made no sound");
+            // The short render is the same sound, ending where it falls silent.
+            let c = kit.render_straight_short(&hits, 6.0, rate, 7).unwrap();
+            for (bus, s) in &a {
+                let t = &c[bus];
+                assert!(t.l.len() <= s.l.len() && t.l.len() == t.r.len());
+                assert!(s.l[..t.l.len()] == t.l[..] && s.r[..t.r.len()] == t.r[..], "{bus} short differs");
+                assert!(s.l[t.l.len()..].iter().chain(&s.r[t.r.len()..]).all(|v| *v == 0.0), "{bus} short cut off sound");
+            }
+            assert!(c.values().any(|t| t.l.len() < a.values().next().unwrap().l.len()), "nothing was shorter");
+        }
+    }
 }

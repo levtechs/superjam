@@ -1,5 +1,7 @@
 //! Recorded takes: WAV files placed into a lane of a section, played at the
-//! section's tempo, mixed into the lane's stem with short edge fades.
+//! section's tempo, mixed into the lane's stem with short edge fades. A take
+//! played at another tempo is time-stretched from the original file to fit
+//! (pitch kept, `stretch`); at its own tempo the file plays sample for sample.
 
 use crate::model::{Section, Take};
 use anyhow::{Context, Result, bail};
@@ -23,6 +25,18 @@ pub struct PlacedTake {
     /// Loop length in seconds when looped (a whole number of bars).
     pub loop_s: Option<f64>,
     pub gain: f32,
+    /// Seconds played for each second of the file (1 = as recorded; 1.04 = 4% slower).
+    /// `src_start_s` and `loop_s` are in the stretched file's seconds.
+    pub stretch: f64,
+}
+
+/// Seconds a take plays for each second of its file in this section: its played tempo
+/// over the section's (1 when it was played at the section's tempo).
+pub fn stretch_of(t: &Take, sec: &Section) -> f64 {
+    match t.played_bpm {
+        Some(p) if p != sec.tempo => p / sec.tempo,
+        _ => 1.0,
+    }
 }
 
 /// Fade at the take's edges and crossfade at loop joins, seconds.
@@ -65,7 +79,9 @@ pub fn place(sec: &Section, nth: usize, t0: f64, dir: Option<&Path>) -> Result<V
     let mut out = Vec::new();
     for t in &sec.takes {
         let file_len = check(t, dir)?;
-        let avail = file_len - t.src_start_s;
+        let k = stretch_of(t, sec);
+        let src_start_s = t.src_start_s * k;
+        let avail = (file_len - t.src_start_s) * k;
         let start = t.at_bar * bar_s;
         let loop_s = t.looped.then(|| (avail / bar_s).round().max(1.0) * bar_s);
         let dur = match (t.len_bars, loop_s) {
@@ -85,9 +101,10 @@ pub fn place(sec: &Section, nth: usize, t0: f64, dir: Option<&Path>) -> Result<V
             path: resolve(dir, &t.file),
             start_s: t0 + start,
             dur_s: dur,
-            src_start_s: t.src_start_s,
+            src_start_s,
             loop_s,
             gain: 10f32.powf(t.gain_db / 20.0),
+            stretch: k,
         });
     }
     Ok(out)
@@ -95,7 +112,7 @@ pub fn place(sec: &Section, nth: usize, t0: f64, dir: Option<&Path>) -> Result<V
 
 struct Audio {
     rate: f64,
-    ch: Vec<Vec<f32>>,
+    ch: std::sync::Arc<Vec<Vec<f32>>>,
 }
 
 fn read(path: &Path) -> Result<Audio> {
@@ -116,18 +133,34 @@ fn read(path: &Path) -> Result<Audio> {
             ch[1].push(f[1]);
         }
     }
-    Ok(Audio { rate: s.sample_rate as f64, ch })
+    Ok(Audio { rate: s.sample_rate as f64, ch: std::sync::Arc::new(ch) })
 }
 
 /// Mixes the takes into their lanes' stems (created when missing).
+/// The file's audio played at `k` seconds per second: the file itself at 1, otherwise
+/// stretched from the untouched original (kept in memory, so a tempo change is quick).
+pub fn audio_at(path: &Path, k: f64) -> Result<std::sync::Arc<Vec<Vec<f32>>>> {
+    crate::stretch::cached(path, k, || {
+        let a = read(path)?;
+        Ok(if k == 1.0 { std::sync::Arc::try_unwrap(a.ch).unwrap_or_else(|c| (*c).clone()) } else { crate::stretch::stretch(&a.ch, k, a.rate) })
+    })
+}
+
+/// Sample rate of a WAV (header only).
+pub fn wav_rate(path: &Path) -> Result<f64> {
+    Ok(hound::WavReader::open(path).with_context(|| format!("cannot open {}", path.display()))?.spec().sample_rate as f64)
+}
+
 pub fn render_into(tracks: &mut BTreeMap<String, Stem>, takes: &[PlacedTake], rate: u32, frames: usize) -> Result<()> {
-    let mut files: BTreeMap<PathBuf, Audio> = BTreeMap::new();
+    let mut files: BTreeMap<(PathBuf, u64), Audio> = BTreeMap::new();
     let r = rate as f64;
     for t in takes {
-        if !files.contains_key(&t.path) {
-            files.insert(t.path.clone(), read(&t.path)?);
+        let key = (t.path.clone(), t.stretch.to_bits());
+        if !files.contains_key(&key) {
+            let a = if t.stretch == 1.0 { read(&t.path)? } else { Audio { rate: wav_rate(&t.path)?, ch: audio_at(&t.path, t.stretch)? } };
+            files.insert(key.clone(), a);
         }
-        let a = &files[&t.path];
+        let a = &files[&key];
         let st = tracks.entry(t.lane.clone()).or_default();
         st.l.resize(st.l.len().max(frames), 0.0);
         st.r.resize(st.r.len().max(frames), 0.0);

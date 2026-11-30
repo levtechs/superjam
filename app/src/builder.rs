@@ -300,6 +300,42 @@ pub struct SecView {
     pub beats: u8,
     /// The note parts it has, by lane (guitar, keys, lead), with the instrument each plays.
     pub parts: Vec<(String, String)>,
+    /// Quarter beats in a bar.
+    pub bar_q: f64,
+    /// How each lane with notes plays (bass first, then guitar, keys, lead).
+    pub play: Vec<LanePlay>,
+}
+
+/// How one lane of a part plays: a pattern over the chords, or notes written one by one.
+#[derive(Clone, Default)]
+pub struct LanePlay {
+    pub lane: String,
+    /// The instrument ("" for the bass, which has one sound).
+    pub instrument: String,
+    /// The comping pattern or bass style it plays, when it has no written notes.
+    pub pattern: Option<String>,
+    /// The bass takes its rhythm from the kick drum.
+    pub follow_kick: bool,
+    /// Its written notes (empty when it plays a pattern).
+    pub written: Vec<song::WNote>,
+}
+
+/// The lanes of a part that play notes.
+pub fn lane_play(sec: &song::Section) -> Vec<LanePlay> {
+    let mut v = vec![];
+    if let Some(b) = &sec.bass {
+        v.push(LanePlay { lane: "bass".into(), instrument: String::new(), pattern: if b.notes.is_empty() { Some(b.style.clone().unwrap_or_else(|| "root8".into())) } else { None }, follow_kick: b.follow_kick, written: b.notes.clone() });
+    }
+    for lane in ["guitar", "keys", "lead"] {
+        if let Some(p) = sec.parts.get(lane) {
+            v.push(LanePlay { lane: lane.into(), instrument: p.instrument.clone(), pattern: if p.notes.is_empty() { p.comp.clone() } else { None }, follow_kick: false, written: p.notes.clone() });
+        }
+    }
+    v
+}
+
+fn bar_q(sec: &song::Section) -> f64 {
+    sec.meter[0] as f64 * 4.0 / sec.meter[1].max(1) as f64
 }
 
 /// The song laid out in time, for drawing.
@@ -398,6 +434,8 @@ pub struct View {
     pub song: Option<Arc<SongView>>,
     /// The song is what plays (there is one). Without it, the practice drummer plays.
     pub whole: bool,
+    /// Shown before its sound is ready (a project just opened): Play waits for it.
+    pub preparing: bool,
     pub song_draft: Option<DraftView>,
     /// The style asked of the practice drummer, if one was.
     pub practice_style: Option<String>,
@@ -557,7 +595,7 @@ impl Builder {
                         self.send(Event::CanRedo(None));
                     }
                     let blocks = matches!(name.as_str(), "remove_block" | "reject" | "move_block");
-                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song");
+                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song" | "set_tempo");
                     let dir = self.ctx.session.dir.clone();
                     let chains_before = if blocks { self.ctx.session.load().ok().map(|s| s.chains) } else { None };
                     let song_before = if songs { song::store::load(&dir).ok().flatten().map(|s| s.rev) } else { None };
@@ -906,7 +944,14 @@ impl Builder {
         }
         // Undo works across a restart for the song itself: its versions are on disk.
         if self.key.is_empty() && self.undo_keep.is_none() && self.undo_song.is_none() && self.undo_chains.is_empty() {
-            if let Some(parent) = song.as_ref().map(|s| s.parent).filter(|&p| p > 0) {
+            // Only for a change made recently (within 6 hours): an older one (an example song, last
+            // week's work) is not what the person has in mind when they open the project and press Undo.
+            let recent = std::fs::metadata(song::store::current_path(&self.ctx.session.dir))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() < 6 * 3600);
+            if let Some(parent) = song.as_ref().map(|s| s.parent).filter(|&p| p > 0 && recent) {
                 self.undo_song = Some(parent);
                 self.send(Event::CanUndo(Some("the last change to the song (from before you opened it)".into())));
             }
@@ -932,6 +977,7 @@ impl Builder {
                     if let Ok(mut view) = self.view(&st, &ph, song.as_ref(), "opening") {
                         let r = render::RATE as f64;
                         view.frames = frames;
+                        view.preparing = true;
                         view.range = view.section.as_ref().and_then(|id| sv.sections.iter().find(|x| &x.id == id)).map(|x| ((x.start_s * r) as usize, (((x.start_s + x.dur_s) * r) as usize).min(frames)));
                         self.send(Event::Updated { view });
                     }
@@ -1013,7 +1059,7 @@ impl Builder {
             }
         }
         let perf = song::perform(song)?;
-        let tracks = song::render::stems_cached(song, &perf, render::RATE, &mut self.stems)?;
+        let tracks = song::render::stems_cached_in(song, &perf, render::RATE, &mut self.stems, Some(&self.ctx.session.dir))?;
         let first = perf.placed.first().context("the song has no sections in its order")?;
         let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
         let l = Arc::new(Loops { rate: render::RATE, frames: tracks[0].l.len(), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
@@ -1043,7 +1089,7 @@ impl Builder {
             let chords = model.map(|s| s.chords.clone()).unwrap_or_default();
             let bass = model.and_then(|s| s.bass.as_ref()).map(|b| b.style.clone().unwrap_or_default());
             let drums = model.is_some_and(|s| s.drums.is_some());
-            v.sections.push(SecView { start_s: f(p, "start_s"), dur_s: f(p, "dur_s"), bars: f(p, "bars") as u32, tempo: f(p, "tempo"), chords, bass, drums, beats: model.map(|s| s.meter[0]).unwrap_or(4), parts: model.map(note_parts).unwrap_or_default(), id });
+            v.sections.push(SecView { start_s: f(p, "start_s"), dur_s: f(p, "dur_s"), bars: f(p, "bars") as u32, tempo: f(p, "tempo"), chords, bass, drums, beats: model.map(|s| s.meter[0]).unwrap_or(4), parts: model.map(note_parts).unwrap_or_default(), bar_q: model.map(bar_q).unwrap_or(4.0), play: model.map(lane_play).unwrap_or_default(), id });
         }
         for lane in ["kick", "snare", "hats", "cymbals", "toms", "bass", "guitar", "keys", "lead", "voice"] {
             let ev: Vec<[f32; 4]> = d
@@ -1081,7 +1127,7 @@ impl Builder {
             let beats = sec.bars as f64 * sec.meter[0] as f64 * 4.0 / (sec.meter[1].max(1) as f64);
             let dur = beats * 60.0 / sec.tempo.max(20.0);
             let bass = sec.bass.as_ref().map(|b| b.style.clone().unwrap_or_default());
-            v.sections.push(SecView { start_s: at, dur_s: dur, bars: sec.bars, tempo: sec.tempo, chords: sec.chords.clone(), bass, drums: sec.drums.is_some(), beats: sec.meter[0], parts: note_parts(sec), id });
+            v.sections.push(SecView { start_s: at, dur_s: dur, bars: sec.bars, tempo: sec.tempo, chords: sec.chords.clone(), bass, drums: sec.drums.is_some(), beats: sec.meter[0], parts: note_parts(sec), bar_q: bar_q(sec), play: lane_play(sec), id });
             at += dur;
         }
         v.total_s = at.max(0.1);
@@ -1468,9 +1514,16 @@ impl Builder {
             range: sel.as_ref().map(|s| ((s.start_s * loops.rate as f64) as usize, (((s.start_s + s.dur_s) * loops.rate as f64) as usize).min(loops.frames))),
             song: song_view,
             whole: self.whole,
+            preparing: false,
             practice_style: st.loop_cfg.style.clone(),
             song_draft,
-            drums: crate::ui::drums::view_for(song, sel.as_ref().map(|s| s.id.as_str()).or_else(|| song.and_then(|s| s.order.first()).map(|s| s.as_str()))),
+            // The selected part's drums, else the first part in the order that has a drummer.
+            drums: crate::ui::drums::view_for(
+                song,
+                sel.as_ref().map(|s| s.id.as_str()).or_else(|| {
+                    song.and_then(|s| s.order.iter().find(|id| s.section(id).is_some_and(|x| x.drums.is_some())).or(s.order.first())).map(|s| s.as_str())
+                }),
+            ),
         })
     }
 
@@ -1641,6 +1694,7 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
         },
         "accept_song" => "kept the song changes".to_string(),
         "reject_song" => "undid the song changes".to_string(),
+        "set_tempo" => "changed the tempo".to_string(),
         "read_recording" => "read a recording".to_string(),
         "keep_phrase" => "kept a phrase from a recording".to_string(),
         "bass_from_take" => "made a bass part from a guitar take".to_string(),

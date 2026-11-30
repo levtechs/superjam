@@ -61,10 +61,6 @@ impl St {
         let _ = self.builder.jobs.send(crate::builder::Job::Select(id));
     }
 
-    /// Loops one part of the song.
-    pub(crate) fn loop_section(&mut self, id: &str) {
-        self.select(Some(id.to_string()));
-    }
 
     /// Click on a part's name: loop it, or stop looping it.
     pub(crate) fn toggle_loop(&mut self, id: &str) {
@@ -209,15 +205,13 @@ impl St {
             }
             self.playit_button_for(ui, id);
         });
-        let h = (ui.available_height() * 0.5).clamp(160.0, 460.0);
-        ui.allocate_ui(vec2(ui.available_width(), h), |ui| self.timeline(ui, &view, &song, Some(id)));
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if let Some(iv) = view.ideas.iter().find(|i| i.idea.section == id).cloned() {
-                self.idea_details(ui, &view, &iv);
-            } else {
-                self.part_details(ui, &sec);
+            let idea = view.ideas.iter().find(|i| i.idea.section == id).cloned();
+            if let Some(iv) = &idea {
+                egui::CollapsingHeader::new("From your playing: chords, drummer, bass and tempo").id_salt(("idea-details", id)).default_open(false).show(ui, |ui| self.idea_details(ui, &view, iv));
             }
+            self.part_editor(ui, &view, &song, &sec, idea.is_some());
         });
     }
 
@@ -332,7 +326,8 @@ impl St {
         let mut tl = if only.is_some() { Timeline { px_per_s: 0.0, left_s: span0 } } else { self.tl };
         let fit = w / (span1 - span0).max(0.1) as f32;
         let mut pps = if tl.px_per_s <= 0.0 { fit } else { tl.px_per_s.max(fit) };
-        if only.is_none() && resp.hovered() {
+        // Over the whole timeline, including its row buttons and part names (not only bare lanes).
+        if only.is_none() && ui.rect_contains_pointer(rect) {
             let (zoom, scroll, cmd, at) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.command, i.pointer.hover_pos()));
             let mut factor = zoom;
             if cmd && scroll.y != 0.0 {
@@ -343,7 +338,8 @@ impl St {
                 let t_at = tl.left_s + ((anchor - lanes.left()) / pps) as f64;
                 pps = (pps * factor).clamp(fit, 600.0);
                 tl.left_s = t_at - ((anchor - lanes.left()) / pps) as f64;
-                tl.px_per_s = if (pps - fit).abs() < 0.5 { 0.0 } else { pps };
+                // Back to "fit" only when zoomed all the way out: a small first pinch step must stick.
+                tl.px_per_s = if pps <= fit * 1.0005 { 0.0 } else { pps };
             } else if !cmd && (scroll.x != 0.0 || scroll.y != 0.0) {
                 tl.left_s -= ((scroll.x + scroll.y) / pps) as f64;
             }
@@ -400,19 +396,30 @@ impl St {
                 let font = egui::FontId::proportional(10.0);
                 let mut free_from = x0;
                 let mut last = "";
+                // Some chords did not fit: say so with "…" (zooming in shows them).
+                let mut hidden = false;
                 for b in 0..s.bars as usize {
                     let text = written[b % written.len()].as_str();
                     let x = x0 + bar_w * b as f32 + 4.0;
-                    if text == last || x < free_from {
+                    if text == last {
+                        continue;
+                    }
+                    if x < free_from {
+                        hidden = true;
                         continue;
                     }
                     let wide = text.chars().count() as f32 * 5.6 + 8.0;
-                    if x + wide > x1 {
+                    if x + wide > x1 - 12.0 {
+                        hidden = true;
                         break;
                     }
                     lp.with_clip_rect(strip).text(egui::pos2(x, strip.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), v.weak_text_color());
                     free_from = x + wide;
                     last = text;
+                }
+                if hidden && x1 - x0 > 14.0 {
+                    let at = (x1 - 12.0).max(x0 + 2.0);
+                    lp.with_clip_rect(strip).text(egui::pos2(at, strip.center().y), egui::Align2::LEFT_CENTER, "…", font.clone(), v.weak_text_color());
                 }
             }
             if bar_w > 6.0 {
@@ -691,7 +698,7 @@ pub(super) fn parts_text(song: &crate::builder::SongView) -> String {
 }
 
 /// A part's chords as one text per written bar ("%" repeats the bar before).
-fn chord_bars(chords: &str) -> Vec<String> {
+pub(super) fn chord_bars(chords: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for bar in chords.split('|') {
         let bar = bar.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -709,151 +716,28 @@ fn chord_bars(chords: &str) -> Vec<String> {
     out
 }
 
-impl St {
-    /// The fine controls of a written part (one your agent wrote, or one copied from an idea):
-    /// its chords, tempo, length and bass. Every change can be undone.
-    fn part_details(&mut self, ui: &mut Ui, sec: &crate::builder::SecView) {
-        let id = sec.id.clone();
-        let name = format!("\"{id}\"");
-        let then_loop = Some(id.clone());
-        egui::Grid::new(("part-details", id.as_str())).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label(RichText::new("Chords").weak());
-            ui.vertical(|ui| {
-                let focused_key = egui::Id::new(("part-chords-focus", id.as_str()));
-                let editing = ui.data(|d| d.get_temp::<bool>(focused_key)).unwrap_or(false);
-                let text = self.jam.chords.entry(format!("part:{id}")).or_insert_with(|| sec.chords.clone());
-                if !editing && *text != sec.chords && self.busy == 0 {
-                    *text = sec.chords.clone();
-                }
-                let r = ui.add(egui::TextEdit::multiline(text).hint_text("none: type chords, one bar between each |").desired_rows(1).desired_width(360.0).return_key(None)).on_hover_text("One bar between each |, e.g. \"C | G | Am F | %\" (% repeats the bar before). The bass and keys follow them.");
-                let focused = r.has_focus();
-                ui.data_mut(|d| d.insert_temp(focused_key, focused));
-                let bad_key = egui::Id::new(("part-chords-unreadable", id.as_str()));
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                r.surrender_focus();
-            }
-            if r.lost_focus() && text.trim() != sec.chords.trim() {
-                    let chords = text.clone();
-                    match super::jam::unreadable_chord(&chords) {
-                        Some(word) => {
-                            ui.data_mut(|d| d.insert_temp(bad_key, word));
-                        }
-                        None => {
-                            ui.data_mut(|d| d.remove::<String>(bad_key));
-                            self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: chords changed. The bass and keys follow them."), then_loop.clone());
-                        }
-                    }
-                }
-                if let Some(word) = ui.data(|d| d.get_temp::<String>(bad_key)) {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(crate::widgets::BAD, format!("\"{word}\" is not a chord I can read, so nothing changed."));
-                        if ui.small_button("Put the old chords back").clicked() {
-                            self.jam.chords.insert(format!("part:{id}"), sec.chords.clone());
-                            ui.data_mut(|d| d.remove::<String>(bad_key));
-                        }
-                    });
-                }
-            });
-            ui.end_row();
-
-            ui.label(RichText::new("Tempo").weak());
-            ui.horizontal(|ui| {
-                let key = egui::Id::new(("part-tempo", id.as_str()));
-                let mut bpm = ui.data(|d| d.get_temp::<f64>(key)).unwrap_or(sec.tempo);
-                let r = ui.add(egui::DragValue::new(&mut bpm).range(40.0..=240.0).speed(0.5).fixed_decimals(0).suffix(" bpm")).on_hover_text("Drag, or click and type. The band plays this part at this tempo; your recorded takes are not stretched.");
-                if r.dragged() || r.has_focus() {
-                    ui.data_mut(|d| d.insert_temp(key, bpm));
-                } else {
-                    ui.data_mut(|d| d.remove::<f64>(key));
-                }
-                if (r.drag_stopped() || r.lost_focus()) && (bpm - sec.tempo).abs() >= 0.5 {
-                    ui.data_mut(|d| d.remove::<f64>(key));
-                    self.call_undo("set_section", json!({"section": id, "tempo": bpm.round()}), format!("{name} now plays at {} bpm.", bpm.round()), then_loop.clone());
-                }
-            });
-            ui.end_row();
-
-            ui.label(RichText::new("Length").weak());
-            ui.horizontal(|ui| {
-                for bars in [2u32, 4, 8, 16] {
-                    if ui.selectable_label(sec.bars == bars, format!("{bars} bars")).clicked() && sec.bars != bars {
-                        self.call_undo("set_section", json!({"section": id, "bars": bars}), format!("{name} is now {bars} bars long."), then_loop.clone());
-                    }
-                }
-                if ![2u32, 4, 8, 16].contains(&sec.bars) {
-                    ui.label(RichText::new(format!("now {} bars", sec.bars)).weak());
-                }
-            });
-            ui.end_row();
-
-            ui.label(RichText::new("Bass").weak());
-            ui.horizontal_wrapped(|ui| {
-                let now = sec.bass.clone();
-                if now.as_deref() == Some("") {
-                    let _ = ui.selectable_label(true, "written out").on_hover_text("Your agent wrote this bass line note by note. Pick a style to replace it.");
-                }
-                // Only the styles that fit the part's beats in a bar (a waltz bass in a 4/4 part is no help).
-                let other_meter = |label: &str| ["3/4", "6/8", "4/4", "5/4", "7/8"].iter().any(|m| label.contains(m) && !m.starts_with(&sec.beats.to_string()));
-                for st in band::bass::builtin_styles().into_iter().filter(|st| !other_meter(&st.label)) {
-                    let on = now.as_deref() == Some(st.name.as_str());
-                    // A short name on the chip; the full description on hover.
-                    let short = st.label.split(':').next().unwrap_or(&st.label).trim().to_string();
-                    if ui.selectable_label(on, &short).on_hover_text(&st.label).clicked() && !on {
-                        self.call_undo("set_bass", json!({"section": id, "style": st.name}), format!("{name}: the bass now plays {}.", short.to_lowercase()), then_loop.clone());
-                    }
-                }
-                if ui.selectable_label(now.is_none(), "none").clicked() && now.is_some() {
-                    self.call_undo("remove_from_song", json!({"section": id, "part": "bass"}), format!("{name} has no bass now."), then_loop.clone());
-                }
-            });
-            ui.end_row();
-
-            // Each note part plays an instrument of its own: pick another and only the sound changes.
-            for lane in ["guitar", "keys", "lead"] {
-                let Some((_, current)) = sec.parts.iter().find(|(l, _)| l == lane) else { continue };
-                ui.label(RichText::new(format!("{} part", lane_title(lane))).weak());
-                let mut pick = None;
-                egui::ComboBox::from_id_salt(("part-inst", id.as_str(), lane)).selected_text(inst_title(current)).width(200.0).show_ui(ui, |ui| {
-                    for (n, about) in inst::list() {
-                        if ui.selectable_label(&n == current, inst_title(&n)).on_hover_text(about).clicked() && &n != current {
-                            pick = Some(n);
-                        }
-                    }
-                });
-                if let Some(n) = pick {
-                    self.call_undo("set_part", json!({"section": id, "part": lane, "instrument": n}), format!("{name}: the {lane} part now plays on {}.", inst_title(&n).to_lowercase()), then_loop.clone());
-                }
-                ui.end_row();
-            }
-
-            ui.label(RichText::new("Drums").weak());
-            ui.horizontal(|ui| {
-                if ui.button(if sec.drums { "Change the drums" } else { "Add drums" }).on_hover_text("Opens the Drums panel for this part: grooves, one-click changes, feel, tapping in.").clicked() {
-                    self.want_panel = Some(super::Tab::Drums);
-                }
-            });
-            ui.end_row();
-        });
-        ui.add_space(6.0);
-        ui.label(RichText::new("Play over this part and press K to keep a take on it. Your agent can change anything here too: ask it in plain words, e.g. \"make the chorus drums busier\".").weak().small());
-    }
-}
-
-fn lane_title(lane: &str) -> &'static str {
-    match lane {
-        "guitar" => "Guitar",
-        "keys" => "Keys",
-        "lead" => "Lead",
-        _ => "Other",
-    }
-}
 
 /// An instrument's name as a person says it.
+/// The instruments offered for a note part on `lane`: what suits the lane first, no bass sounds.
+pub(super) fn lane_instruments(lane: &str) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = inst::list().into_iter().filter(|(n, _)| n != "bass" && n != "synth-bass").collect();
+    all.push(("alto-sax".into(), "an alto saxophone: brighter and higher than the tenor (Db3 to Ab5)".into()));
+    all.push(("flugelhorn".into(), "a flugelhorn: a softer, darker trumpet".into()));
+    let first: &[&str] = match lane {
+        "guitar" => &["guitar", "acoustic-guitar", "nylon-guitar"],
+        "keys" => &["keys", "organ"],
+        _ => &["lead", "trumpet", "flugelhorn", "sax", "alto-sax", "voice"],
+    };
+    all.sort_by_key(|(n, _)| first.iter().position(|f| f == n).unwrap_or(first.len()));
+    all
+}
+
 pub(crate) fn inst_title(name: &str) -> String {
     match name {
         "keys" => "Electric piano".into(),
         "lead" => "Synth lead".into(),
         "sax" => "Tenor sax".into(),
+        "alto-sax" => "Alto sax".into(),
         "synth-bass" => "Synth bass".into(),
         n => {
             let n = n.replace('-', " ");

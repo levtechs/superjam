@@ -23,6 +23,8 @@ pub fn load(dir: &Path) -> Result<Option<Song>> {
     let text = std::fs::read_to_string(&p)?;
     let mut s: Song = serde_json::from_str(&text).with_context(|| format!("{} cannot be read", p.display()))?;
     s.dir = Some(dir.to_path_buf());
+    // Takes saved before the played tempo was kept were played at their section's tempo.
+    s.fill_played_bpm();
     Ok(Some(s))
 }
 
@@ -78,6 +80,8 @@ pub fn undo(dir: &Path) -> Result<Song> {
     write_atomic(&current_path(dir), &text)?;
     let mut s: Song = serde_json::from_str(&text)?;
     s.dir = Some(dir.to_path_buf());
+    // Takes saved before the played tempo was kept were played at their section's tempo.
+    s.fill_played_bpm();
     Ok(s)
 }
 
@@ -87,5 +91,7 @@ pub fn restore(dir: &Path, rev: u64) -> Result<Song> {
     write_atomic(&current_path(dir), &text)?;
     let mut s: Song = serde_json::from_str(&text)?;
     s.dir = Some(dir.to_path_buf());
+    // Takes saved before the played tempo was kept were played at their section's tempo.
+    s.fill_played_bpm();
     Ok(s)
 }

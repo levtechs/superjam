@@ -63,11 +63,6 @@ fn keep_lane(lane: &str) -> &'static str {
 }
 
 impl St {
-    /// The button in the Song tab's header row, shown while a section is looping.
-    pub(super) fn playit_button(&mut self, ui: &mut Ui, view: &View) {
-        let Some(sec) = view.section.clone() else { return };
-        self.playit_button_for(ui, &sec);
-    }
 
     /// The same, for a given part: learning it loops it.
     pub(super) fn playit_button_for(&mut self, ui: &mut Ui, sec: &str) {

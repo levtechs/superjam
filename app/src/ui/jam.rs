@@ -701,7 +701,7 @@ impl St {
                 for b in styles {
                     let on = iv.bass.as_deref() == Some(b.name.as_str());
                     if ui.selectable_label(on, short(&b.label)).on_hover_text(format!("{}. {}", b.label, b.why)).clicked() && !on {
-                        self.call_undo("set_bass", json!({"section": id, "style": b.name}), format!("{name}: the bass now plays \"{}\".", short(&b.label)), then_loop.clone());
+                        self.call_undo("set_bass", json!({"section": id, "style": b.name, "follow_kick": false, "notes": []}), format!("{name}: the bass now plays \"{}\".", short(&b.label)), then_loop.clone());
                     }
                 }
                 if iv.own_bass {

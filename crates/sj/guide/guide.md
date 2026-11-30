@@ -54,7 +54,7 @@ direction.
   as bus, parallel, sidechain, saturation or compression: the person has never used a recording program. The
   same goes for option labels ("Bright", "Repeats", not "HF shelf", "Feedback").
 - `target`: where it goes. Use the narrowest target that does the job (a kick effect goes on `kick`, not `drums`).
-- `slider.default`: where the slider sits when the human first hears it. Pick a clearly audible position.
+- `slider.default`: where the slider sits when the human first hears it. Pick a clearly audible position: switching the block off should be an obvious difference, not a subtle one (people found subtle blocks pointless). At +100% the effect is strong.
 - `params[].points`: `[slider, value]` pairs, covering the whole slider range. Bipolar curves need a point at 0.
   Between points the value moves in a straight line (`lin`) or in equal ratios (`log`, values must be above 0).
 - `options`: at most two. Either a knob (`min`, `max`, `default`, `unit`) or a choice
@@ -257,8 +257,16 @@ Seeing it without rendering: `get_song` with `section` and `grid: true` (and `ba
 sixteenth grid per bar, one row per lane: check a riff sits with the kick and the backbeat is on 2 and 4.
 
 Recorded takes: `set_take` places a WAV from the session folder into a lane (guitar, lead, bass, keys)
-at a bar, optionally looped. It should have been played at the section's tempo. Remove the written part
-it replaces with `remove_from_song`.
+at a bar, optionally looped. A take remembers the tempo it was played at (`played_bpm`, the section's tempo
+when it was placed). When the section's tempo differs, the take is time-stretched to fit, with its pitch
+unchanged, always from the untouched original file. At its played tempo it plays exactly as recorded. If a
+take was played at another tempo than the section's, give `played_bpm` and it is stretched to fit. Remove
+the written part it replaces with `remove_from_song`.
+
+Changing the tempo: `set_tempo {bpm}` scales the whole song so the first section in the order gets `bpm`
+and the others keep their ratio to it; `set_tempo {section, bpm}` sets one section. Written parts follow the
+new tempo, recorded takes are stretched, and nothing is lost: going 5 faster then 5 slower gives back exactly
+the same song and the same sound. `undo_song` undoes it like any song change.
 
 Reading the render:
 - Choruses 2 to 4 LU louder than verses. Less: raise chorus intensity and comping velocity or lower the
@@ -292,7 +300,8 @@ Someone played something rough (a WAV in the session folder, or a path). To make
    cleanest pass (`best_pass`). It writes `takes/<id>.wav` (the loop) and `takes/<id>-played.wav`, and answers
    with grooves and bass styles that fit the playing. Give `section` and `lane` to place it straight into the
    song (looped from bar 1). If it was played over the song, give `known_bpm` = the section's tempo; when the
-   tempos differ the answer warns, because the take would drift against the band.
+   tempos differ the answer warns, because the take would drift against the band; it names the
+   `set_take {played_bpm}` call that stretches the take to fit instead.
 3. `bass_from_take {take}` on a single-line riff: `replayed` reads the notes and plays them on the sampled
    bass; `shifted` is the recording an octave down. The default picks and says why. With `section` it goes on
    the bass lane as a take; the section's generated bass still plays until you `remove_from_song` it.

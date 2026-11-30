@@ -36,7 +36,7 @@ impl Instrument for Acoustic {
     fn render(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64) -> kit::Stem {
         let r = rate as f32;
         let len = (total_s * rate as f64).round() as usize;
-        let (bright, ring, pick_shift) = if self.nylon { (-0.08, 1.15, 0.06) } else { (0.14, 1.3, 0.0) };
+        let (bright, ring, pick_shift) = if self.nylon { (-0.08, 0.8, 0.06) } else { (0.14, 1.0, 0.0) };
         let mono = strum(notes, rate, total_s, seed ^ 0xAC00, self.range(), &|f, hold, v, pick, rng| {
             pluck_with(f, hold, v, pick + pick_shift, r, rng, bright, ring)
         });

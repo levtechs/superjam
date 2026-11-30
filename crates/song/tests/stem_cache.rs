@@ -4,7 +4,7 @@
 use song::model::{BassPart, DrumPart, NotePart, Section, Song};
 use song::perform::{Performance, index, perform};
 use render::RATE;
-use song::render::{StemCache, stems, stems_cached};
+use song::render::{StemCache, stems, stems_cached, stems_cached_in};
 
 fn grooves(words: &str) -> Vec<String> {
     let (c, _) = band::follow::search_words(index().unwrap(), words, 8);
@@ -174,4 +174,44 @@ fn loudness_matches_whole_render_and_joins_do_not_click() {
         let s = step(&cached[j.saturating_sub(32)..(j + 32).min(cached.len())]);
         assert!(s <= inside, "join at {j}: step {s} > {inside} inside the pieces");
     }
+}
+
+/// Kept on disk in the project folder: a new cache (the song opened again) reads every piece
+/// back and renders none; the sound is within the 16-bit step of the first render; a damaged
+/// piece is rendered again.
+#[test]
+fn opening_again_reads_the_pieces_from_disk() {
+    let song = test_song();
+    let perf = perform(&song).unwrap();
+    let project = std::env::temp_dir().join(format!("sj-open-again-{}.sj", std::process::id()));
+    let _ = std::fs::remove_dir_all(&project);
+    let mut cache = StemCache::default();
+    let a = stems_cached_in(&song, &perf, RATE, &mut cache, Some(&project)).unwrap();
+    let rendered = cache.renders;
+    cache.flush();
+    let dir = song::stem_disk::dir(&project);
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(files.len(), rendered);
+
+    let mut again = StemCache::default();
+    let b = stems_cached_in(&song, &perf, RATE, &mut again, Some(&project)).unwrap();
+    assert_eq!(again.renders, 0, "rendered {:?}", again.last_rendered);
+    assert_eq!(again.from_disk, rendered);
+    let peak = a.iter().flat_map(|s| s.l.iter().chain(&s.r)).fold(0f32, |m, x| m.max(x.abs()));
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(x.l.len(), y.l.len());
+        for (u, v) in x.l.iter().zip(&y.l).chain(x.r.iter().zip(&y.r)) {
+            // Each piece is within half a 16-bit step of its block; a few pieces overlap.
+            assert!((u - v).abs() <= 4.0 * peak / 32767.0, "{u} vs {v}");
+        }
+    }
+
+    // A damaged piece is rendered again, the others still come from disk.
+    std::fs::write(&files[0], b"not a piece").unwrap();
+    let mut third = StemCache::default();
+    stems_cached_in(&song, &perf, RATE, &mut third, Some(&project)).unwrap();
+    assert_eq!(third.renders, 1);
+    assert_eq!(third.from_disk, rendered - 1);
+    third.flush();
+    std::fs::remove_dir_all(&project).unwrap();
 }

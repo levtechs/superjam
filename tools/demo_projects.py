@@ -19,7 +19,7 @@ SONGS = [
     ("bossa", "Demo - Last Tram to Lapa"),
     ("trade", "Demo - Tres Vozes (horns trade solos)"),
 ]
-SKIP = {"renders", "tmp", "lock", "seen-agent.json", "seen-human.json", "exports"}
+SKIP = {"renders", "cache", "tmp", "lock", "seen-agent.json", "seen-human.json", "exports"}
 
 # What each effect's card says. The agents wrote their descriptions for other
 # engineers ("bus compression", "260 Hz"); these say the same in a player's words.

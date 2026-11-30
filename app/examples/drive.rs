@@ -186,6 +186,8 @@ fn main() {
     h.state_mut().as_mut().unwrap().st.sim_set(Vec::new());
     let mut seed = 3u64;
 
+    // Where the mouse was last put: a real pointer stays there while keys are typed.
+    let mut last_ptr: Option<egui::Pos2> = None;
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -193,6 +195,20 @@ fn main() {
         }
         println!("\n[{}] {line}", n + 1);
         let (cmd, rest) = line.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((line, ""));
+        {
+            let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            match (cmd, v.len()) {
+                ("click-at" | "dclick-at" | "hover-at", 2) => last_ptr = Some(egui::pos2(v[0], v[1])),
+                ("drag", 4) => last_ptr = Some(egui::pos2(v[2], v[3])),
+                ("type" | "key", _) => {
+                    if let Some(p) = last_ptr {
+                        h.hover_at(p);
+                        h.step();
+                    }
+                }
+                _ => {}
+            }
+        }
         let r: Result<(), String> = (|| {
             match cmd {
                 "look" => {
@@ -271,6 +287,23 @@ fn main() {
                         return Err("click-at needs X Y".into());
                     }
                     click_at(&mut h, v[0], v[1]);
+                    settle(&mut h, 0.3);
+                }
+                "dclick-at" => {
+                    let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                    if v.len() != 2 {
+                        return Err("dclick-at needs X Y".into());
+                    }
+                    // Both clicks inside one frame: the harness moves its clock a quarter second per step.
+                    let p = egui::pos2(v[0], v[1]);
+                    h.hover_at(p);
+                    h.step();
+                    for _ in 0..2 {
+                        for down in [true, false] {
+                            h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() });
+                        }
+                        h.step();
+                    }
                     settle(&mut h, 0.3);
                 }
                 "drag" => {

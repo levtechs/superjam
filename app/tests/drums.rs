@@ -9,7 +9,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use std::path::PathBuf;
 use std::time::Duration;
-use superjam_app::ui::drums::{DrumsView, TAP_LATE_S, tap_step};
+use superjam_app::ui::drums::{DrumsView, TAP_LATE_S};
 use superjam_app::{App, Options, Tab};
 
 type H = Harness<'static, Option<App>>;
@@ -269,9 +269,8 @@ fn the_drums_panel_changes_the_drummer() {
         for _ in 0..2000 {
             h.step();
             let a = app(&h);
-            // The next frame moves the playhead on by one frame's time before the panel reads it.
-            let pos = (a.st.playhead() + frames - late) % frames;
-            let s = tap_step(pos, frames, total);
+            // Where a tap now lands, by the panel's own reckoning (the part's place in the song).
+            let Some(s) = a.st.drums_tap_step() else { continue };
             // One frame moves the playhead on by about a quarter of a step: keep the steps around it empty too.
             let free = |x: i64| !cells.contains_key(&(row, x.rem_euclid(total))) && !tapped.iter().any(|(r, t)| *r == row && *t == x.rem_euclid(total));
             if s % 2 == 1 && free(s - 1) && free(s) && free(s + 1) {

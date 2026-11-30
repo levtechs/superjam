@@ -252,11 +252,15 @@ pub struct StemCache {
     /// The pieces the last call rendered: (position in the order, or the order's length for
     /// the ending; what: "drums", the voice, or "take <id>").
     pub last_rendered: Vec<(usize, String)>,
+    /// Pieces found on disk (in the project's `cache/stems`) since the cache was made.
+    pub from_disk: usize,
+    /// Pieces still being written to disk.
+    writing: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Default for StemCache {
     fn default() -> Self {
-        StemCache { pieces: Default::default(), tick: 0, bytes: 0, cap_bytes: 1 << 30, renders: 0, hits: 0, last_rendered: vec![] }
+        StemCache { pieces: Default::default(), tick: 0, bytes: 0, cap_bytes: 1 << 30, renders: 0, hits: 0, last_rendered: vec![], from_disk: 0, writing: vec![] }
     }
 }
 
@@ -270,6 +274,12 @@ impl StemCache {
     }
     pub fn is_empty(&self) -> bool {
         self.pieces.is_empty()
+    }
+    /// Waits until the pieces rendered so far are on disk.
+    pub fn flush(&mut self) {
+        for h in self.writing.drain(..) {
+            let _ = h.join();
+        }
     }
     pub fn clear(&mut self) {
         self.pieces.clear();
@@ -319,7 +329,8 @@ fn render_job(job: &Job, len_s: f64, seed: u64, rate: u32) -> Result<Vec<(String
             let mut out: BTreeMap<String, Stem> = BTreeMap::new();
             for db in dbs {
                 let hs: Vec<kit::TimedHit> = hits.iter().filter(|h| h.1 == db).map(|h| h.0).collect();
-                let mut m = kit()?.render_straight(&hs, len_s, rate, seed)?;
+                // Each stem ends where it falls silent: most of a part's tail is not filled.
+                let mut m = kit()?.render_straight_short(&hs, len_s, rate, seed)?;
                 scale_all(&mut m, db);
                 for (k, v) in m {
                     add_into(out.entry(k).or_default(), &v);
@@ -361,6 +372,14 @@ fn render_job(job: &Job, len_s: f64, seed: u64, rate: u32) -> Result<Vec<(String
 /// is reused. Identical places in the order (a chorus played the same three times) share
 /// one piece. The trims, the hi-hat pan and the fade are applied to the assembled song.
 pub fn stems_cached(song: &Song, perf: &Performance, rate: u32, cache: &mut StemCache) -> Result<Vec<Stem>> {
+    stems_cached_in(song, perf, rate, cache, None)
+}
+
+/// `stems_cached`, also keeping rendered pieces on disk in the project folder `project`
+/// (`cache/stems`, see `stem_disk`), so that the song is ready at once when opened again.
+/// Pieces are read from disk before any is rendered; new ones are written on a thread of
+/// their own after the call returns. Takes are not kept (they are read from their files).
+pub fn stems_cached_in(song: &Song, perf: &Performance, rate: u32, cache: &mut StemCache, project: Option<&std::path::Path>) -> Result<Vec<Stem>> {
     use std::hash::{Hash, Hasher};
     let t0 = std::time::Instant::now();
     let frames = (perf.total_s * rate as f64).ceil() as usize;
@@ -465,7 +484,7 @@ pub fn stems_cached(song: &Song, perf: &Performance, rate: u32, cache: &mut Stem
                 Job::Take(t) => {
                     let meta = std::fs::metadata(&t.path).ok();
                     ("take", &t.lane, &t.path, meta.as_ref().map(|m| m.len()), meta.and_then(|m| m.modified().ok())).hash(&mut hs);
-                    (t.dur_s.to_bits(), t.src_start_s.to_bits(), t.loop_s.map(f64::to_bits), t.gain.to_bits()).hash(&mut hs);
+                    (t.dur_s.to_bits(), t.src_start_s.to_bits(), t.loop_s.map(f64::to_bits), t.gain.to_bits(), t.stretch.to_bits()).hash(&mut hs);
                     end = t.dur_s;
                 }
             }
@@ -488,6 +507,40 @@ pub fn stems_cached(song: &Song, perf: &Performance, rate: u32, cache: &mut Stem
         } else {
             todo.push(Todo { key, place: i, what, frames: piece_frames, parts });
         }
+    }
+
+    // Pieces kept on disk, read on every core.
+    let disk = project.map(crate::stem_disk::dir);
+    if let Some(dir) = &disk {
+        // Earlier writes are not waited for: a piece is renamed into place only once whole.
+        cache.writing.retain(|h| !h.is_finished());
+        let found: Vec<std::sync::Mutex<Option<Vec<(String, Stem)>>>> = todo.iter().map(|_| Default::default()).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(todo.len());
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| loop {
+                    let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(td) = todo.get(j) else { return };
+                    if !td.what.starts_with("take ") {
+                        *found[j].lock().unwrap() = crate::stem_disk::load(dir, td.key);
+                    }
+                });
+            }
+        });
+        let mut left = Vec::new();
+        for (td, f) in todo.into_iter().zip(found) {
+            match f.into_inner().unwrap() {
+                Some(st) => {
+                    let bytes = st.iter().map(|(_, s)| (s.l.len() + s.r.len()) * 4).sum();
+                    cache.bytes += bytes;
+                    cache.from_disk += 1;
+                    cache.pieces.insert(td.key, Piece { stems: Arc::new(st), bytes, used: 0 });
+                }
+                None => left.push(td),
+            }
+        }
+        todo = left;
     }
 
     // Render the missing parts, the longest first, on every core, each added into its piece.
@@ -537,6 +590,12 @@ pub fn stems_cached(song: &Song, perf: &Performance, rate: u32, cache: &mut Stem
         let bytes = st.iter().map(|(_, s)| (s.l.len() + s.r.len()) * 4).sum();
         cache.bytes += bytes;
         cache.pieces.insert(td.key, Piece { stems: Arc::new(st), bytes, used: 0 });
+    }
+    if let Some(dir) = disk {
+        let new: Vec<(u64, Arc<Vec<(String, Stem)>>)> = todo.iter().filter(|t| !t.what.starts_with("take ")).map(|t| (t.key, cache.pieces[&t.key].stems.clone())).collect();
+        if !new.is_empty() {
+            cache.writing.push(std::thread::spawn(move || crate::stem_disk::store(&dir, &new, crate::stem_disk::CAP_BYTES)));
+        }
     }
     let t_render = t0.elapsed().as_secs_f64();
 

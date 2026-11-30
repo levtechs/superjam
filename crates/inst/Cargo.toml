@@ -8,4 +8,5 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 hound.workspace = true
+claxon.workspace = true
 kit.workspace = true

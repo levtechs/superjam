@@ -7,6 +7,7 @@ mod playit;
 mod takes;
 mod remote;
 mod song;
+mod roll;
 
 use crate::builder::{BlockView, Event, Handle, Job, LogLine, View};
 use crate::engine::{self, Core, Input, Msg, Output, Remote};
@@ -61,6 +62,8 @@ struct Edit {
 }
 
 pub struct St {
+    /// Play was asked for while the sound was being prepared.
+    pub play_when_ready: bool,
     /// The folder of the project that is open.
     pub project: PathBuf,
     /// Set by the project menu; the window opens it after the frame.
@@ -141,7 +144,7 @@ pub struct St {
 
 /// What to do when a tool call the person started comes back.
 #[derive(Default)]
-struct Pending {
+pub(crate) struct Pending {
     /// What to say, in place of the tool's own answer (which is written for agents).
     say: Option<String>,
     /// Set when the call can be taken back.
@@ -344,6 +347,7 @@ impl App {
                 tl: song::Timeline::default(),
                 last_export: None,
                 redo: None,
+                play_when_ready: false,
                 undid: None,
                 redoing: None,
                 export_ask: None,
@@ -376,15 +380,23 @@ impl App {
             return;
         }
         if matches!(tab, Tab::Section(_)) {
-            // One part at a time, as a tab beside the Song, at full size.
-            self.close_part();
-            if let Some(at) = self.dock.find_tab(&Tab::Song) {
+            // As in SuperBrick: a part opens in a panel of its own under the song, so the whole song
+            // stays in view above while the part is worked on. Parts opened later join that panel.
+            let open_part = self.dock.iter_all_tabs().find(|(_, t)| matches!(t, Tab::Section(_))).map(|(_, t)| t.clone());
+            if let Some(at) = open_part.and_then(|t| self.dock.find_tab(&t)) {
                 let (surface, node) = (at.surface, at.node);
                 if let Some(leaf) = self.dock[surface][node].get_leaf_mut() {
                     leaf.tabs.push(tab);
                     leaf.active = egui_dock::TabIndex(leaf.tabs.len() - 1);
                 }
                 self.dock.set_focused_node_and_surface(egui_dock::NodePath { surface, node });
+                return;
+            }
+            if let Some(at) = self.dock.find_tab(&Tab::Song) {
+                let _ = self.dock.set_active_tab(at);
+                let (surface, node) = (at.surface, at.node);
+                let [_, below] = self.dock[surface].split_below(node, 0.26, vec![tab]);
+                self.dock.set_focused_node_and_surface(egui_dock::NodePath { surface, node: below });
                 return;
             }
         }
@@ -656,7 +668,7 @@ impl St {
         self.call_with(name, args, Pending { say: Some(say.clone()), undo: Some((say, then_loop)) });
     }
 
-    fn call_with(&mut self, name: &str, args: serde_json::Value, pending: Pending) {
+    pub(crate) fn call_with(&mut self, name: &str, args: serde_json::Value, pending: Pending) {
         if self.builder.jobs.send(Job::Call { name: name.to_string(), args }).is_ok() {
             self.busy += 1;
             self.pending.push_back(pending);
@@ -774,8 +786,19 @@ impl St {
     }
 
     pub fn toggle_play(&mut self) {
+        if self.preparing() {
+            // Not ready yet: play as soon as it is (pressing again cancels).
+            self.play_when_ready = !self.play_when_ready;
+            self.say(if self.play_when_ready { "Getting the sounds ready. It plays as soon as they are." } else { "It will not start by itself." }, false);
+            return;
+        }
         self.playing = !self.playing;
         let _ = self.remote.send(Msg::Play(self.playing));
+    }
+
+    /// The song is on screen but its sound is not ready yet.
+    pub fn preparing(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| v.preparing)
     }
 
     fn tick(&mut self, ctx: &egui::Context, step: Option<f32>) {
@@ -788,6 +811,10 @@ impl St {
                     self.view = Some(view);
                     self.send_waiting();
                     self.sync_range();
+                    if std::mem::take(&mut self.play_when_ready) && !self.playing {
+                        self.playing = true;
+                        let _ = self.remote.send(Msg::Play(true));
+                    }
                     if std::mem::take(&mut self.rewind) {
                         let _ = self.remote.send(Msg::Seek(self.view_range.0.map(|r| r.0).unwrap_or(0)));
                     }
@@ -832,7 +859,7 @@ impl St {
                     let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part" | "export");
                     let pending = if own { Pending::default() } else { self.pending.pop_front().unwrap_or_default() };
                     if !is_error {
-                        let can_undo = matches!(name.as_str(), "remove_block" | "reject" | "move_block" | "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song");
+                        let can_undo = matches!(name.as_str(), "remove_block" | "reject" | "move_block" | "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_tempo");
                         if let Some(u) = pending.undo.clone() {
                             self.undo = Some(u);
                         } else if can_undo {
@@ -1252,9 +1279,14 @@ impl St {
             if widgets::icon_button(ui, widgets::Icon::ToStart, "Back to the start", true).clicked() {
                 let _ = self.remote.send(Msg::Seek(self.view_range.0.map(|r| r.0).unwrap_or(0)));
             }
-            let (icon, tip) = if self.playing { (widgets::Icon::Pause, "Pause · Space") } else { (widgets::Icon::Play, "Play · Space") };
-            if widgets::icon_button(ui, icon, tip, true).clicked() {
-                self.toggle_play();
+            if self.preparing() {
+                // The song shows at once; its sound takes a moment. Play waits for it.
+                ui.add_sized([22.0, 22.0], egui::Spinner::new().size(15.0)).on_hover_text("Getting the song's sounds ready. Play works in a moment (Space now plays as soon as it is ready).");
+            } else {
+                let (icon, tip) = if self.playing { (widgets::Icon::Pause, "Pause · Space") } else { (widgets::Icon::Play, "Play · Space") };
+                if widgets::icon_button(ui, icon, tip, true).clicked() {
+                    self.toggle_play();
+                }
             }
             if let Some(v) = &self.view {
                 let at = self.playhead() as f64 / v.rate.max(1) as f64;
@@ -1857,7 +1889,7 @@ impl St {
         ui.horizontal(|ui| {
             ui.set_min_height(20.0);
             if let Some(solo) = view.solo.clone().filter(|s| !s.is_empty()) {
-                ui.label(RichText::new(format!("Only the {} can be heard.", target_title(&solo).to_lowercase())).color(DRAFT).small());
+                ui.label(RichText::new(format!("Only the {} can be heard.", if solo == "drums" { "drums".to_string() } else { target_title(&solo).to_lowercase() })).color(DRAFT).small());
                 if ui.small_button("Hear everything").clicked() {
                     self.set_solo("");
                     let t = after_solo_text(&view);

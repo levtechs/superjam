@@ -9,6 +9,7 @@ pub mod guitar;
 pub mod keys;
 pub mod lead;
 pub mod organ;
+pub mod sampled;
 pub mod sax;
 pub mod trumpet;
 pub mod voice;
@@ -66,7 +67,9 @@ pub fn instruments_dir() -> PathBuf {
 }
 
 /// An instrument by name. "bass" is the sampled bass, or the synth bass when
-/// the samples cannot be read (its `name()` then says "synth-bass").
+/// the samples cannot be read (its `name()` then says "synth-bass"). "guitar"
+/// and "nylon-guitar" are sampled when their FreePats folders are installed
+/// and synthesized otherwise, under the same name.
 pub fn load(name: &str) -> Result<Box<dyn Instrument>> {
     Ok(match name.trim().to_lowercase().as_str() {
         "bass" | "electric-bass" | "growlybass" => match bass::Sampled::open(&instruments_dir().join("growlybass")) {
@@ -76,10 +79,16 @@ pub fn load(name: &str) -> Result<Box<dyn Instrument>> {
         "synth-bass" => Box::new(bass::Synth),
         "keys" | "epiano" | "electric-piano" | "rhodes" => Box::new(keys::Keys),
         "organ" => Box::new(organ::Organ),
-        "guitar" | "clean-guitar" => Box::new(guitar::Guitar),
+        "guitar" | "clean-guitar" => match sampled::Guitar::electric(&instruments_dir()) {
+            Ok(g) => Box::new(g),
+            Err(_) => Box::new(guitar::Guitar),
+        },
         "lead" => Box::new(lead::Lead),
         "acoustic-guitar" | "acoustic" | "steel-guitar" => Box::new(acoustic::Acoustic { nylon: false }),
-        "nylon-guitar" | "nylon" | "classical-guitar" => Box::new(acoustic::Acoustic { nylon: true }),
+        "nylon-guitar" | "nylon" | "classical-guitar" => match sampled::Guitar::nylon(&instruments_dir()) {
+            Ok(g) => Box::new(g),
+            Err(_) => Box::new(acoustic::Acoustic { nylon: true }),
+        },
         "voice" | "vocal" | "oo" => Box::new(voice::Voice),
         "trumpet" => Box::new(trumpet::Trumpet::trumpet()),
         "flugelhorn" | "horn" => Box::new(trumpet::Trumpet::flugelhorn()),

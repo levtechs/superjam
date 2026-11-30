@@ -46,6 +46,14 @@ fn pattern(what: &str) -> Vec<Note> {
             }
             v
         }
+        // Single notes, each alone for 2 s then 0.6 s of silence, for measuring:
+        // "notes" for a guitar (E2 to E5), "bassnotes" for a bass (E1 to G2).
+        // A ":soft" suffix plays them at velocity 60 instead of 105.
+        w if w.starts_with("notes") || w.starts_with("bassnotes") => {
+            let keys: &[u8] = if w.starts_with("bass") { &[28, 33, 38, 43] } else { &[40, 45, 52, 57, 64, 69, 76] };
+            let vel = if w.ends_with(":soft") { 60 } else { 105 };
+            keys.iter().enumerate().map(|(i, &k)| Note { start_s: 0.1 + i as f64 * 2.6, dur_s: 2.0, key: k, vel }).collect()
+        }
         // A melody around E4-E5.
         _ => {
             let keys = [64u8, 67, 69, 71, 74, 71, 69, 67, 64, 62, 64, 67, 71, 76, 74, 71];

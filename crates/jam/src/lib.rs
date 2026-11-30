@@ -9,7 +9,8 @@
 //! - `section`: all of that as a section of a song, so a jam is already the
 //!   first part of a song an agent can build on.
 
-use analyze::{Analysis, BeatGrid};
+pub mod chords;
+
 use anyhow::{Context, Result, bail};
 use capture::keep::KeepOptions;
 use capture::phrase::{PhraseParams, phrases};
@@ -89,6 +90,10 @@ pub struct Take {
     pub chords: String,
     /// 0 to 1: how well the chords matched on average.
     pub chords_sure: f32,
+    /// The same chords bar by bar, each with the beat it starts on (bar times in seconds into the
+    /// audio given to `keep`).
+    #[serde(default)]
+    pub chord_bars: Vec<chords::Bar>,
     /// Other tempos the playing could be read at, most likely first.
     pub other_tempos: Vec<f64>,
     /// A melody or riff of single notes, as opposed to chords.
@@ -146,7 +151,8 @@ impl Take {
     }
 }
 
-fn key_chord(key: &str) -> String {
+/// The chord of a key ("E minor" is "Em"), the song's spelling.
+pub fn key_chord(key: &str) -> String {
     let mut w = key.split_whitespace();
     let note = w.next().unwrap_or("E");
     let minor = w.next().map(|m| m.starts_with("min")).unwrap_or(false);
@@ -186,63 +192,6 @@ fn song_chord(label: &str) -> Option<String> {
         return Some(l.to_string());
     }
     plain_chord(l).filter(|p| song::theory::parse_chord(p).is_ok())
-}
-
-/// Reads the chords bar by bar, at most two to a bar.
-fn chords_by_bar(a: &Analysis, grid: &BeatGrid, bar_start: i64, bars: u32, home: &str) -> (String, f32) {
-    let bpb = grid.beats_per_bar as f64;
-    let mut sure = Vec::new();
-    let mut prev: Option<String> = None;
-    let mut out: Vec<String> = Vec::new();
-    for b in 0..bars as i64 {
-        let mut halves: Vec<Option<String>> = Vec::new();
-        for h in 0..2 {
-            let t0 = grid.time_of((bar_start + b) as f64 * bpb + h as f64 * bpb / 2.0);
-            let t1 = grid.time_of((bar_start + b) as f64 * bpb + (h + 1) as f64 * bpb / 2.0);
-            // Weight of each label inside the half bar: time covered, by how well it matched.
-            let mut best: Vec<(String, f64, f32)> = Vec::new();
-            for c in &a.chords {
-                if c.chord.is_none() {
-                    continue;
-                }
-                let over = (c.end.min(t1) - c.start.max(t0)).max(0.0);
-                if over <= 0.0 {
-                    continue;
-                }
-                let Some(label) = song_chord(&c.label) else { continue };
-                match best.iter_mut().find(|x| x.0 == label) {
-                    Some(x) => {
-                        x.1 += over;
-                        x.2 = x.2.max(c.confidence);
-                    }
-                    None => best.push((label, over, c.confidence)),
-                }
-            }
-            best.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
-            match best.first() {
-                Some((label, over, conf)) if *over >= 0.3 * (t1 - t0) && *conf >= 0.3 => {
-                    sure.push(*conf);
-                    halves.push(Some(label.clone()));
-                }
-                _ => halves.push(None),
-            }
-        }
-        let first = halves[0].clone().or_else(|| prev.clone()).unwrap_or_else(|| home.to_string());
-        let second = halves[1].clone().unwrap_or_else(|| first.clone());
-        prev = Some(second.clone());
-        out.push(if first == second { first } else { format!("{first} {second}") });
-    }
-    // "%" for a bar that repeats the one before, as a person would write it.
-    let mut text: Vec<String> = Vec::new();
-    for (i, bar) in out.iter().enumerate() {
-        if i > 0 && *bar == out[i - 1] {
-            text.push("%".to_string());
-        } else {
-            text.push(bar.clone());
-        }
-    }
-    let mean = if sure.is_empty() { 0.0 } else { sure.iter().sum::<f32>() / sure.len() as f32 };
-    (text.join(" | "), mean)
 }
 
 /// Turns a kept loop so that it starts `bars` bars later: what was its first
@@ -426,6 +375,9 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
         let mut take = keep(&cut, rate, (lead as f64 / r, (lead + b - a) as f64 / r), &o, session)?;
         take.from_s += shift;
         take.to_s += shift;
+        for b in &mut take.chord_bars {
+            b.start_s += shift;
+        }
         return Ok(take);
     }
     // A marked stretch of sparse or quiet notes may not read as a phrase. If
@@ -527,7 +479,12 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
     let bpb = grid.beats_per_bar.max(1);
     let bar_start = k.selection.bar_start.unwrap_or(0);
     let key = k.analysis.key.key.name();
-    let (chords, chords_sure) = chords_by_bar(&k.analysis, grid, bar_start, lp.bars, &key_chord(&key));
+    let mut reading = chords::read(&k.audio, rate, grid, bar_start, lp.bars, &key_chord(&key));
+    let (chords, chords_sure) = (reading.text(), reading.sure());
+    // Bar times in the audio that was given, not in the stretch looked at.
+    for b in &mut reading.bars {
+        b.start_s += k.offset;
+    }
     // Attacks, in beats from bar one of the clip. With tightening on these are
     // where the attacks now sit; without, where they were played.
     let total = (lp.bars * bpb) as f64;
@@ -569,6 +526,7 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
         key_sure: k.analysis.key.confidence,
         chords,
         chords_sure,
+        chord_bars: reading.bars,
         other_tempos,
         single_line: k.analysis.single_line,
         swing: shape.swing,
@@ -644,6 +602,7 @@ pub fn section(id: &str, take: &Take, lane: &str, groove: Option<&GrooveChoice>,
             "src_start_s": 0.0,
             "looped": true,
             "gain_db": 0.0,
+            "played_bpm": take.bpm,
         }],
     });
     if let Some(g) = groove {
@@ -712,6 +671,8 @@ pub fn layer(sec: &mut song::Section, take: &Take, lane: &str) -> Result<()> {
         "len_bars": len_bars,
         "looped": true,
         "gain_db": 0.0,
+        // Laid over the section as if played to it (it plays as recorded at this tempo).
+        "played_bpm": sec.tempo,
     });
     sec.takes.push(serde_json::from_value(v).context("the take could not be added to the section")?);
     Ok(())

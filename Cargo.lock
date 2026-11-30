@@ -1928,6 +1928,7 @@ name = "inst"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "claxon",
  "hound",
  "kit",
 ]

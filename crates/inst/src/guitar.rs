@@ -20,22 +20,41 @@ pub fn pluck(freq: f32, hold_s: f32, vel: f32, pick_pos: f32, rate: f32, rng: &m
 /// strings) and a ring time factor.
 #[allow(clippy::too_many_arguments)]
 pub fn pluck_with(freq: f32, hold_s: f32, vel: f32, pick_pos: f32, rate: f32, rng: &mut Rng, bright: f32, ring: f32) -> Vec<f32> {
-    let a = (0.55 + 0.25 * vel + bright).min(0.97); // brighter when picked harder
-    let t60 = ring * 4.0 * (110.0 / freq).powf(0.4);
-    let d = (rate / freq - (1.0 - a) / a).max(2.0);
-    let len = d.ceil() as usize + 2;
+    // Loss in the loop: a gentle low-pass, so the upper harmonics fade only a
+    // little faster than the fundamental, as on a real string (measured against
+    // GuitarSet steel and FreePats recordings: brightness falls by a factor of
+    // 1 to 1.5 over the first second, not 3 to 6).
+    let a = (0.93 + 0.05 * vel + 0.3 * bright).clamp(0.5, 0.997);
+    // Real strings lose 6 to 25 dB a second, low to high.
+    let t60 = ring * 7.5 * (110.0 / freq).powf(0.6);
+    // Loop delay: whole samples, then an all-pass for the fraction. (A linear
+    // interpolation there would be a low-pass on every trip round the loop and
+    // dull the string in a fraction of a second.)
+    let d = (rate / freq - (1.0 - a) / a).max(2.2);
+    let len = ((d - 0.1).floor() as usize).max(2);
+    let frac = d - len as f32;
+    let ap_c = (1.0 - frac) / (1.0 + frac);
     let mut buf = vec![0.0f32; len];
-    let period = (rate / freq) as usize;
-    let pick = ((period as f32) * pick_pos).round().max(1.0) as usize;
-    let mut exc = vec![0.0f32; period + pick];
-    let c = 0.25 + 0.6 * vel;
+    let period = ((rate / freq) as usize).max(2);
+    // The string pulled aside at the pick: a triangle peaking there, which gives
+    // the strong fundamental and the pick-position notches of a real pluck, plus
+    // a little noise for the pick scraping the string.
+    let pick = ((period as f32) * pick_pos).round().clamp(1.0, period as f32 - 1.0) as usize;
+    let mut exc: Vec<f32> = (0..period)
+        .map(|i| if i < pick { i as f32 / pick as f32 } else { (period - i) as f32 / (period - pick) as f32 })
+        .collect();
+    let mean = exc.iter().sum::<f32>() / period as f32;
+    let scrape = 0.12 + 0.18 * vel;
+    for e in exc.iter_mut() {
+        *e = *e - mean + scrape * rng.s();
+    }
+    // Softer strokes are rounder: the pick (or finger) is smoothed by more.
+    let c = 0.18 + 0.6 * vel + bright;
+    let c = c.clamp(0.05, 1.0);
     let mut lp = 0.0f32;
-    let noise: Vec<f32> = (0..period).map(|_| rng.s()).collect();
-    for (i, e) in exc.iter_mut().enumerate() {
-        let x = if i < period { noise[i] } else { 0.0 };
-        let y = if i >= pick && i - pick < period { noise[i - pick] } else { 0.0 };
-        lp += c * ((x - y) - lp);
-        *e = lp * vel;
+    for e in exc.iter_mut() {
+        lp += c * (*e - lp);
+        *e = lp * vel * 0.9;
     }
     let hold = (hold_s * rate) as usize;
     let total = hold + (0.09 * rate) as usize;
@@ -44,12 +63,13 @@ pub fn pluck_with(freq: f32, hold_s: f32, vel: f32, pick_pos: f32, rate: f32, rn
     let mut out = vec![0.0f32; total];
     let mut w = 0usize;
     let mut loop_lp = 0.0f32;
+    let (mut ap_x, mut ap_y) = (0.0f32, 0.0f32);
     for (n, o) in out.iter_mut().enumerate() {
-        let rp = (w as f32 - d + 2.0 * len as f32) % len as f32;
-        let i0 = rp.floor() as usize % len;
-        let frac = rp - rp.floor();
-        let s = buf[i0] * (1.0 - frac) + buf[(i0 + 1) % len] * frac;
-        loop_lp += a * (s - loop_lp);
+        let s = buf[w];
+        let y = ap_c * s + ap_x - ap_c * ap_y;
+        ap_x = s;
+        ap_y = y;
+        loop_lp += a * (y - loop_lp);
         let g = if n < hold { g_hold } else { g_rel };
         let e = if n < exc.len() { exc[n] } else { 0.0 };
         buf[w] = e + loop_lp * g;

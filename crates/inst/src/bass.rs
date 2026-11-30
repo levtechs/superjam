@@ -168,6 +168,30 @@ fn full_bottom(x: &mut [f32], key: u8, rate: f32) {
     }
 }
 
+/// The tone knob rolled back and the string left to ring. The samples are
+/// recorded with every knob open, so each note's attack is far brighter than a
+/// bass in a band (the brightness falls by up to 6 times over the first second;
+/// FreePats finger bass YR, played with the tone knob halfway, falls by 1 to 1.5)
+/// and the note fades 6 to 8 dB a second against 0.5 to 4.5 on the reference.
+/// A low-pass near 1.3 kHz (higher for higher notes) takes the edge off the attack, and while the note is
+/// held its level is lifted by 4 dB a second (at most 7 dB), so a held note
+/// sustains like a real bass; the release keeps the level it reached.
+fn tone(x: &mut [f32], key: u8, hold: usize, rate: f32) {
+    // Higher notes have less body to lose; open the filter a little for them.
+    // Two gentle stages: the top is rounded off, but the 1-2 kHz the bass
+    // needs to be heard in a band stays.
+    let fc = 2500.0 + 20.0 * key.saturating_sub(28) as f32;
+    let mut a = Biquad::lowpass(rate, fc, 0.7);
+    let mut b = Biquad::lowpass(rate, fc * 1.8, 0.6);
+    let per_sample = 4.0 / 20.0 / rate;
+    let cap = 7.0 / 20.0;
+    for (i, v) in x.iter_mut().enumerate() {
+        let lift = (i.min(hold) as f32 * per_sample).min(cap);
+        // 2 dB down overall: the lift raises held notes, and hard lines must not clip.
+        *v = b.run(a.run(*v)) * 0.8 * 10f32.powf(lift);
+    }
+}
+
 impl Instrument for Sampled {
     fn name(&self) -> &str {
         "bass"
@@ -214,6 +238,7 @@ impl Instrument for Sampled {
             let tail = (0.08 * r) as usize;
             let mut one = vec![0.0f32; (hold + (release * r) as usize + 1 + tail).min(len - start)];
             play(&mut one, &s, reg, key, 0, hold, release, gain, r);
+            tone(&mut one, n.key.clamp(lo, hi), hold, r);
             full_bottom(&mut one, n.key.clamp(lo, hi), r);
             out[start..start + one.len()].iter_mut().zip(&one).for_each(|(o, v)| *o += v);
             // The finger leaving the string, when there is room to hear it.

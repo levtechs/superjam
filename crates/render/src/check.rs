@@ -173,16 +173,18 @@ pub fn check_block(def: &BlockDef, dry: &Stem, mono: bool, rate: u32) -> Result<
         }
         let d = |k: &str| p.delta.get(k).copied().unwrap_or(0.0).abs();
         let sustain0 = dry_m.get("sustain_ms").copied().unwrap_or(0.0).max(1.0);
-        let changed = p.max_band_change_db >= 1.5
-            || d("crest_db") >= 1.0
-            || d("punch_db") >= 1.5
-            || d("width") >= 0.08
-            || d("sustain_ms") / sustain0 >= 0.15
-            || d("range_db") >= 1.5
-            || (!m.match_loudness && p.level_change_db.abs() >= 1.5);
+        // The ends of the slider must be clearly heard: the owner found blocks that passed the old
+        // marks (half these) too subtle to notice when switched off.
+        let changed = p.max_band_change_db >= 3.0
+            || d("crest_db") >= 2.0
+            || d("punch_db") >= 3.0
+            || d("width") >= 0.15
+            || d("sustain_ms") / sustain0 >= 0.3
+            || d("range_db") >= 3.0
+            || (!m.match_loudness && p.level_change_db.abs() >= 3.0);
         if !changed {
             rep.fails.push(format!(
-                "at slider {} the sound barely changes: largest band change {:.1} dB, punch {:+.1} dB, crest {:+.1} dB, sustain {:+.0} ms, width {:+.2}. Pass mark: any one of a band moving 1.5 dB, crest 1 dB, punch 1.5 dB, width 0.08, sustain 15% or range 1.5 dB. Use stronger settings at the ends of the slider{}",
+                "at slider {} the sound barely changes: largest band change {:.1} dB, punch {:+.1} dB, crest {:+.1} dB, sustain {:+.0} ms, width {:+.2}. Pass mark (it must be clearly heard): any one of a band moving 3 dB, crest 2 dB, punch 3 dB, width 0.15, sustain 30% or range 3 dB. Use stronger settings at the ends of the slider{}",
                 pct(end),
                 p.max_band_change_db,
                 p.delta.get("punch_db").copied().unwrap_or(0.0),

@@ -152,3 +152,56 @@ fn human_edit_on_a_draft_is_kept() {
     assert!(!call(&mut ctx, "get_song", json!({})).text.contains("fade"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// set_tempo scales the whole song (or sets one section), records the played tempo on a take,
+/// says it is stretched, and 5 faster then 5 slower gives back the same song file.
+#[test]
+fn set_tempo_round_trip() {
+    let dir = std::env::temp_dir().join(format!("sj-tempo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("takes")).unwrap();
+    let spec = hound::WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(dir.join("takes/t1.wav"), spec).unwrap();
+    for i in 0..(48000 * 8) {
+        w.write_sample(((i as f32 * 196.0 * std::f32::consts::TAU / 48000.0).sin() * 8000.0) as i16).unwrap();
+    }
+    w.finalize().unwrap();
+    let mut ctx = Ctx::new(Session::open(Some(dir.clone())).unwrap());
+    call(&mut ctx, "set_song", json!({"title": "t", "key": "E", "style": "rock"}));
+    call(&mut ctx, "set_section", json!({"section": "a", "bars": 4, "tempo": 120, "chords": "E | A | B | E"}));
+    call(&mut ctx, "set_section", json!({"section": "b", "bars": 4, "tempo": 90, "chords": "A | B"}));
+    call(&mut ctx, "set_song", json!({"order": "a b"}));
+    call(&mut ctx, "set_take", json!({"section": "a", "take": "r1", "file": "takes/t1.wav", "lane": "guitar", "at_bar": 0, "len_bars": 4}));
+    let song_dir = song::store::load(&ctx.session.dir).ok().flatten().and_then(|s| s.dir).unwrap();
+    let before = std::fs::read_to_string(song_dir.join("song.json")).unwrap();
+    let s0 = song::store::load(&song_dir).unwrap().unwrap();
+    assert_eq!(s0.section("a").unwrap().takes[0].played_bpm, Some(120.0));
+
+    let o = call(&mut ctx, "set_tempo", json!({"bpm": 125}));
+    assert!(o.text.contains("125") && o.text.contains("stretched"), "{}", o.text);
+    let s1 = song::store::load(&song_dir).unwrap().unwrap();
+    assert_eq!(s1.section("a").unwrap().tempo, 125.0);
+    assert_eq!(s1.section("b").unwrap().tempo, 93.75);
+    assert_eq!(s1.section("a").unwrap().takes[0].played_bpm, Some(120.0), "the take keeps the tempo it was played at");
+    let o = call(&mut ctx, "set_tempo", json!({"bpm": 120}));
+    assert!(o.text.contains("120"), "{}", o.text);
+    let mut after: Value = serde_json::from_str(&std::fs::read_to_string(song_dir.join("song.json")).unwrap()).unwrap();
+    let mut want: Value = serde_json::from_str(&before).unwrap();
+    for v in [&mut after, &mut want] {
+        for k in ["rev", "parent", "note"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+    }
+    assert_eq!(after, want, "120 to 125 to 120 gives the same song back");
+
+    // One section alone; the same tempo again is refused plainly.
+    call(&mut ctx, "set_tempo", json!({"section": "b", "bpm": 100}));
+    let s2 = song::store::load(&song_dir).unwrap().unwrap();
+    assert_eq!((s2.section("a").unwrap().tempo, s2.section("b").unwrap().tempo), (120.0, 100.0));
+    let o = sj::tools::call(&mut ctx, "set_tempo", &json!({"section": "b", "bpm": 100}), None);
+    assert!(o.is_error && o.text.contains("already"), "{}", o.text);
+    // Undo goes back one tempo change.
+    call(&mut ctx, "undo_song", json!({}));
+    assert_eq!(song::store::load(&song_dir).unwrap().unwrap().section("b").unwrap().tempo, 90.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

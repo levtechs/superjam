@@ -151,6 +151,8 @@ fn about_found(f: &Found) -> String {
 /// What the panel remembers between frames.
 #[derive(Default)]
 pub struct DrumsSt {
+    /// "Drums only" is on: the loop and solo that were in place before, to put back.
+    pub solo_prev: Option<(Option<String>, Option<String>)>,
     /// Clicked or tapped, not sent yet.
     pub pending: Vec<Change>,
     last_click: Option<Instant>,
@@ -238,9 +240,11 @@ impl St {
         let Some(dv) = view.drums.clone() else {
             ui.centered_and_justified(|ui| {
                 let text = if view.section.is_some() {
-                    "This part has no drummer yet. Search for a groove below, or ask your agent."
+                    "This part has no drummer yet. Ask your agent for one, or keep a phrase in Jam and pick a drummer on its card."
+                } else if view.song.is_some() {
+                    "No part of this song has drums yet. Ask your agent for a drummer, or pick one on an idea's card in Jam."
                 } else {
-                    "Nothing of your song is looping. Keep a phrase in Jam, or click a section in Song, and its drummer shows here."
+                    "Keep a phrase in Jam and its drummer shows here."
                 };
                 ui.label(RichText::new(text).weak());
             });
@@ -277,11 +281,42 @@ impl St {
                 self.drums.tap = true;
                 self.drums.tapped = 0;
                 self.drums.tap_heard = false;
+                // Taps land on this part's grid, so loop it.
+                if view.section.as_deref() != Some(dv.section.as_str()) {
+                    self.select(Some(dv.section.clone()));
+                }
                 if !self.playing {
                     self.toggle_play();
                 }
             } else if !tap && self.drums.tap {
                 self.drums_tap_end(&dv);
+            }
+            let only = self.drums.solo_prev.is_some() && view.solo.as_deref() == Some("drums");
+            if !only && self.drums.solo_prev.is_some() {
+                // Solo was changed elsewhere: "Drums only" is over.
+                self.drums.solo_prev = None;
+            }
+            let b = egui::Button::new(if only { "Hear the band again" } else { "Play drums only" }).selected(only);
+            if ui.add(b).on_hover_text("Loops this part and plays only its drums, so you can hear the beat on its own. Click again to hear the whole band.").clicked() {
+                if only {
+                    let (lp, solo) = self.drums.solo_prev.take().unwrap_or((None, None));
+                    self.set_solo(solo.as_deref().unwrap_or(""));
+                    if lp != view.section {
+                        self.select(lp);
+                    }
+                    self.say("The whole band plays again.", false);
+                } else {
+                    self.drums.solo_prev = Some((view.section.clone(), view.solo.clone()));
+                    if view.section.as_deref() != Some(dv.section.as_str()) {
+                        self.select(Some(dv.section.clone()));
+                    }
+                    self.set_solo("drums");
+                    if !self.playing {
+                        self.toggle_play();
+                    }
+                    let name = self.section_name(&view, &dv.section);
+                    self.say(&format!("Only the drums of {name} play, looping. Click \"Hear the band again\" for everyone."), false);
+                }
             }
             for (k, what) in [("F", "kick"), ("J", "snare"), ("H", "hi-hat")] {
                 let key = RichText::new(format!(" {k} ")).monospace().strong();
@@ -411,6 +446,33 @@ impl St {
         });
     }
 
+    /// How far through the grid the playhead is (0 to 1), `late_s` seconds ago, or None when the
+    /// playhead is not in this part. The grid shows `dv.bars` bars at the part's tempo, wherever the
+    /// part sits in the song, so the line moves one bar per bar of music.
+    fn drum_frac(&self, view: &View, dv: &DrumsView, late_s: f64) -> Option<f64> {
+        let rate = view.rate.max(1) as f64;
+        let t = self.playhead() as f64 / rate - late_s;
+        let bar_s = dv.quarters_per_bar * 60.0 / dv.tempo.max(1.0);
+        let grid_s = bar_s * dv.bars.max(1) as f64;
+        if let Some(song) = view.song.as_ref().filter(|_| view.whole) {
+            let s = song.sections.iter().find(|s| s.id == dv.section && t >= s.start_s - 1e-6 && t < s.start_s + s.dur_s)?;
+            return Some(((t - s.start_s).max(0.0) % grid_s) / grid_s);
+        }
+        if view.frames == 0 {
+            return None;
+        }
+        let loop_s = view.frames as f64 / rate;
+        Some((t.rem_euclid(loop_s) % grid_s) / grid_s)
+    }
+
+    /// The step a tap right now would land on (for tests), or None when the playhead is not in the part.
+    pub fn drums_tap_step(&self) -> Option<i64> {
+        let view = self.view.as_ref()?;
+        let dv = view.drums.as_ref()?;
+        let frac = self.drum_frac(view, dv, TAP_LATE_S)?;
+        Some(((frac * dv.steps() as f64).round() as i64).rem_euclid(dv.steps().max(1)))
+    }
+
     fn drums_tap(&mut self, ui: &mut Ui, view: &View, dv: &DrumsView) {
         if !self.drums.tap || ui.ctx().egui_wants_keyboard_input() || view.frames == 0 {
             return;
@@ -426,9 +488,10 @@ impl St {
             if !ui.input(|i| i.key_pressed(key)) || !self.playing {
                 continue;
             }
-            let late = (TAP_LATE_S * view.rate as f64) as usize;
-            let pos = (self.playhead() + view.frames - late.min(view.frames)) % view.frames;
-            let step = tap_step(pos, view.frames, dv.steps());
+            let Some(frac) = self.drum_frac(view, dv, TAP_LATE_S) else {
+                continue;
+            };
+            let step = ((frac * dv.steps() as f64).round() as i64).rem_euclid(dv.steps().max(1));
             if self.drums_cell(dv, row, step).is_none() {
                 self.drums.tapped += 1;
             }
@@ -530,9 +593,8 @@ impl St {
             }
         }
         // The playhead.
-        if view.frames > 0 && (self.playing || self.playhead() > 0) {
-            let f = (self.playhead() % view.frames) as f32 / view.frames as f32;
-            let x = cells.left() + f * cells.width();
+        if let Some(f) = self.drum_frac(&view, &dv, 0.0).filter(|_| self.playing || self.playhead() > 0) {
+            let x = cells.left() + f as f32 * cells.width();
             painter.line_segment([Pos2::new(x, cells.top()), Pos2::new(x, cells.bottom())], Stroke::new(2.0, Color32::WHITE));
         }
         if let Some(r) = clear {

@@ -139,7 +139,7 @@ fn a_written_part_is_shown_as_tab_and_the_persons_take_replaces_it() {
     h.step();
     h.step();
     shot(&mut h, "40-playit-open");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Bass").click();
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Bass").last().unwrap().click(); // the part editor has a "Bass" lane button too; the window's is drawn last
     h.step();
     h.step();
     let bass = song::playtab::part_for_playing(&stored(&session), "verse", "bass").unwrap();
@@ -161,7 +161,7 @@ fn a_written_part_is_shown_as_tab_and_the_persons_take_replaces_it() {
     shot(&mut h, "40-playit-lead");
 
     // Back to the bass: silence it.
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Bass").click();
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Bass").last().unwrap().click();
     h.step();
     h.step();
     h.get_by_label("Silence the built-in bass while I play").click();
