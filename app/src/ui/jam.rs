@@ -929,7 +929,13 @@ impl St {
             ui.label(RichText::new("Drummer").weak());
             for (n, g) in iv.idea.band.grooves.iter().enumerate() {
                 let on = iv.groove.as_deref() == Some(g.id.as_str());
-                let (chip, hint) = iv.groove_words.get(n).cloned().unwrap_or_else(|| (format!("{} {}", style_name(g.style.split('/').next().unwrap_or("groove")), n + 1), format!("A real drummer's take, recorded at {:.0} bpm.", g.bpm)));
+                let (mut chip, hint) = iv.groove_words.get(n).cloned().unwrap_or_else(|| (format!("{} {}", style_name(g.style.split('/').next().unwrap_or("groove")), n + 1), format!("A real drummer's take, recorded at {:.0} bpm.", g.bpm)));
+                if chip.is_empty() {
+                    if !on {
+                        continue;
+                    }
+                    chip = format!("{} {}", style_name(g.style.split('/').next().unwrap_or("groove")), n + 1);
+                }
                 if ui.selectable_label(on, chip.as_str()).on_hover_text(hint).clicked() && !on {
                     let hear = self.loop_to_hear(&id);
                     self.call_undo("set_drums", json!({"section": id, "groove": g.id}), format!("{name}: the drummer now plays \"{chip}\".{hear}"), then_loop.clone());

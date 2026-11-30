@@ -989,6 +989,11 @@ impl St {
 
     /// Takes back the last thing that can be taken back.
     pub fn undo_now(&mut self) {
+        if self.jam.replace_take.is_some() {
+            self.jam.replace_take = None;
+            self.say("Not recording it again: the old take stays. Press Undo again to take back an earlier step.", false);
+            return;
+        }
         self.edits.retain(|k, _| !k.starts_with("g:"));
         let Some((what, then_loop)) = self.undo.take() else {
             self.say("Nothing to undo.", false);

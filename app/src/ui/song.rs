@@ -278,7 +278,8 @@ impl St {
                     self.hear_from(&id);
                 }
                 let chords = song.sections.iter().find(|s| s.id == id).map(|s| s.chords.clone()).unwrap_or_default();
-                if let Some(f) = crate::builder::key_fit(&chords, m).filter(|f| f.shift != 0 && f.outside.len() <= 1) {
+                let has_takes = song.take_ids.iter().any(|(s, _)| s == &id);
+                if let Some(f) = crate::builder::key_fit(&chords, m).filter(|f| f.shift != 0 && (f.outside.len() <= 1 || !has_takes)) {
                     let label = format!("Move {name} to {m}");
                     let out = if f.outside.is_empty() { String::new() } else { crate::builder::outside_words(&f.outside) };
                     let hint = format!(
@@ -369,8 +370,9 @@ impl St {
             let title = if song.title == "Jam" || song.title.trim().is_empty() { sj::session::project_name(&self.project) } else { song.title.clone() };
             ui.label(RichText::new(&title).strong());
             let (_, main_key, judge) = song_key_parts(&view, &song);
+            let _ = judge;
             let key_text = match main_key {
-                Some((_, k)) if song.key_set || !judge => format!("in {k} · "),
+                Some((_, k)) => format!("in {k} · "),
                 _ => String::new(),
             };
             ui.label(RichText::new(format!("{key_text}{}:{:02} · {}", total / 60, total % 60, parts_text(&song))).weak());

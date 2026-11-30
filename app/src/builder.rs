@@ -356,7 +356,8 @@ pub fn groove_words(grooves: &[jam::GrooveChoice]) -> Vec<(String, String)> {
         if out.iter().any(|(n, _)| n == &name) {
             // Same words as a chip before it: add another of its features, else its recorded tempo.
             let more = feats[i].iter().filter(|w| **w != pick).map(|w| format!("{name}, {w}")).find(|n| !out.iter().any(|(o, _)| o == n));
-            name = more.unwrap_or_else(|| format!("{name}, {:.0} bpm", g.bpm));
+            // Nothing tells them apart: the card shows only the first (an empty name means "leave it out").
+            name = more.unwrap_or_default();
         }
         let all = feats[i].join(", ");
         out.push((name, format!("A real drummer's take ({}), recorded at {:.0} bpm: {all}. It plays at your idea's tempo.", style(g), g.bpm)));
@@ -734,7 +735,7 @@ impl Builder {
                     let dir = self.ctx.session.dir.clone();
                     let chains_before = if blocks { self.ctx.session.load().ok().map(|s| s.chains) } else { None };
                     let song_before = if songs { song::store::load(&dir).ok().flatten().map(|s| s.rev) } else { None };
-                    let draft_before = if name == "reject_song" { Some(std::fs::read_to_string(song::draft::path(&dir)).ok()) } else { None };
+                    let draft_before = if name == "reject_song" || song::draft::path(&dir).exists() { Some(std::fs::read_to_string(song::draft::path(&dir)).ok()) } else { None };
                     let out = sj::tools::call(&mut self.ctx, &name, &args, Some("human".to_string()));
                     if !out.is_error {
                         let (label, then_loop) = undo.clone().unwrap_or_else(|| ("the last change".to_string(), None));
@@ -1627,7 +1628,7 @@ impl Builder {
             if song.ending == "fade" {
                 text.push_str(" It fades out at the end, as you set.");
             } else if tail >= 1.5 {
-                text.push_str(&format!(" (The last chord rings for {tail:.0} s after the final bar.)"));
+                text.push_str(" (The last chord rings out a little after the end.)");
             }
         }
         // Say when not everything is in the file.
@@ -2172,6 +2173,9 @@ impl Builder {
         let mut take = jam::keep(&audio, render::RATE, (0.0, audio.len() as f64 / render::RATE as f64), &opts, &dir)?;
         if idea.lane == "bass" {
             Self::to_bass(&dir, &mut take)?;
+        }
+        if bpm.is_some() {
+            take.with_drummer = true;
         }
         let mut band = jam::band_for(&take, idea.genre.as_deref(), 4)?;
         let bass_style = if idea.lane == "bass" { None } else { band.bass.first().map(|b| b.name.clone()) };

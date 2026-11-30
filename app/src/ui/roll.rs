@@ -621,11 +621,7 @@ let current = sec.chords.clone();
                             }
                         }
                         // A bar typed as % stays % (as in the Chords fields).
-                        for b in &pct_bars {
-                            if *b > 0 && *b < bars.len() && bars[*b] == bars[*b - 1] {
-                                bars[*b] = "%".into();
-                            }
-                        }
+                        let _ = &pct_bars;
                         let text = bars.join(" | ");
                         let mut what = if has_bars { shown.join(" | ") } else { shown.join(" ") };
                         if cut > 0 {
