@@ -967,17 +967,31 @@ impl Builder {
         let before = song.rev;
         let name = idea_or_part(section);
         let sec = song.section_mut(section).ok_or_else(|| anyhow::anyhow!("that part is gone"))?;
+        let was = energy_of(sec).unwrap_or(1);
         let mut what: Vec<&str> = vec![];
+        // Everything else in the part rises or falls with it: 2 dB a step, so a Big chorus lifts as a whole.
+        let step = (level.min(2) as f32 - was as f32) * 2.0;
+        let mut lifted = false;
+        if step != 0.0 {
+            for t in sec.takes.iter_mut() {
+                t.gain_db = (t.gain_db + step).clamp(-24.0, 12.0);
+                lifted = true;
+            }
+            for p in sec.parts.values_mut() {
+                p.level_db = (p.level_db + step).clamp(-24.0, 12.0);
+                lifted = true;
+            }
+        }
         if let Some(d) = sec.drums.as_mut() {
             match level {
                 0 => {
                     d.intensity = 0.3;
                     d.crash = false;
-                    what.push("the drums play softly, with no crash");
+                    what.push("softer drums, no crash");
                 }
                 1 => {
                     d.intensity = 0.55;
-                    what.push("the drums play as usual");
+                    what.push("the drums as usual");
                 }
                 _ => {
                     d.intensity = 0.92;
@@ -985,7 +999,7 @@ impl Builder {
                     if d.fill == "none" || d.fill.is_empty() {
                         d.fill = "end".into();
                     }
-                    what.push("the drums hit harder, with a crash and a fill");
+                    what.push("harder drums with a crash and a fill");
                 }
             }
         }
@@ -994,16 +1008,19 @@ impl Builder {
             b.busier = level >= 2;
             b.octave_jumps = level >= 2;
             what.push(match level {
-                0 => "the bass plays fewer notes",
-                1 => "the bass plays its style as written",
-                _ => "the bass plays busier, with octave jumps",
+                0 => "a simpler bass",
+                1 => "the bass as usual",
+                _ => "a busier bass",
             });
+        }
+        if lifted {
+            what.push(if step > 0.0 { "the rest 2 dB louder" } else { "the rest 2 dB quieter" });
         }
         anyhow::ensure!(!what.is_empty(), "this part has no drums or bass style to change");
         let word = ENERGY[level.min(2) as usize];
         let saved = song::store::save(&dir, song, &format!("the human made {section} {}", word.to_lowercase()))?;
         song::draft::after_change(&dir, before, saved.rev, "human")?;
-        let said = what.join(", and ");
+        let said = what.join("; ");
         Ok(format!("{name} is {}: {said}. Undo takes it back.", word.to_lowercase()))
     }
 
