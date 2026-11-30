@@ -705,7 +705,7 @@ impl Builder {
                             self.send(Event::Kept { section, from: a, to: b });
                             let what = self.undo_keep.as_ref().map(|k| match &k.new_idea {
                                 Some(id) => format!("the new idea {}", id.to_uppercase()),
-                                None if text.contains("so it went on top as a lead") => "the lead you just kept".to_string(),
+                                None if text.contains("as a lead:") => "the lead you just kept".to_string(),
                                 None => format!("the {kind} you just kept"),
                             });
                             self.send(Event::CanUndo(what));
@@ -1209,9 +1209,6 @@ impl Builder {
         if lane == "bass" {
             more = Self::to_bass(&dir, &mut take)?;
         }
-        if as_lead {
-            more = format!("It was a single-note line, so it went on top as a lead. {more}");
-        }
         // Kept at the drummer's tempo: check that the playing really was at that tempo.
         let mut own_tempo: Option<f64> = None;
         if let Some(known) = job.known_bpm {
@@ -1230,7 +1227,7 @@ impl Builder {
             }
         }
         if take.tightened && take.moved_ms.0 > 28.0 && job.known_bpm.is_some() && own_tempo.is_none() {
-            more = format!("That one was loose: notes were moved by {:.0} ms on average, so playing it again may sound better. {more}", take.moved_ms.0);
+            more = format!("The timing was loose ({:.0} ms); another go may sound better. {more}", take.moved_ms.0);
         }
         let cur = song::store::load(&dir)?;
         let mut ideas = jam::load_ideas(&dir);
@@ -1270,15 +1267,15 @@ impl Builder {
                 let tail_only = sec.bars == had && take.bars > had && (past == 0 || take.bars == had + 1);
                 if tail_only {
                 } else if take.bars > had && sec.bars == had {
-                    more = format!("You played {} and the {word} is {} long, so only the first {} are used. {more}", bars(take.bars), bars(had), bars(had));
+                    more = format!("Only its first {} are used (the {word} is {} long). {more}", bars(had), bars(had));
                 } else if take.bars > had {
                     more = format!("The {word} is now {} long to fit it. {more}", bars(take.bars));
                 } else if take.bars < had {
-                    more = format!("It is {} long and repeats under the {word}'s {}. {more}", bars(take.bars), bars(had));
+                    more = format!("It repeats under the {word}'s {}. {more}", bars(had));
                 }
                 if let Some((n, of)) = take.pass {
                     let nth = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"].get(n.saturating_sub(1) as usize).copied().unwrap_or("last");
-                    more = format!("You played it {of} times; your {nth} try was the cleanest, so that one is used. {more}");
+                    more = format!("Your {nth} try of {of} was the cleanest, so that one is used. {more}");
                 }
                 let before = song.rev;
                 let saved = song::store::save(&dir, song, &format!("the human added a {lane} take to {id}"))?;
@@ -1297,7 +1294,13 @@ impl Builder {
                 }
                 jam::save_ideas(&dir, &ideas)?;
                 let shown = if tail_only { had } else { take.bars };
-                let said = if is_idea { format!("Added on top of idea {}: {} of {lane}.", id.to_uppercase(), bars(shown)) } else { format!("Kept your {lane} take on \"{id}\": {}.", bars(shown)) };
+                let said = if as_lead && is_idea {
+                    format!("Your melody went on top of idea {} as a lead: {}.", id.to_uppercase(), bars(shown))
+                } else if is_idea {
+                    format!("Added on top of idea {}: {} of {lane}.", id.to_uppercase(), bars(shown))
+                } else {
+                    format!("Kept your {lane} take on \"{id}\": {}.", bars(shown))
+                };
                 (id.clone(), said)
             }
             None => {
@@ -1365,7 +1368,7 @@ impl Builder {
                 if first {
                     self.set_loop_section(Some(id.clone()));
                 } else {
-                    says.push_str(&format!(" Press Loop on its card (or click it in Song) to hear idea {} with the band.", id.to_uppercase()));
+                    says.push_str(" Press Loop on its card to hear it with the band.");
                 }
                 (id, says)
             }
@@ -1667,7 +1670,10 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
         return Some(LogLine { t_ms, by, text: w.to_string(), bad: false });
     }
     let named = |id: &str| names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| id.to_string());
-    let sec_name = v["section"].as_str().map(|s| format!("\"{s}\""));
+    // Ideas are named by one letter; written parts by a word.
+    let sec_name = v["section"].as_str().map(|s| {
+        if s.len() == 1 && s.chars().all(|c| c.is_ascii_lowercase()) { format!("idea {}", s.to_uppercase()) } else { format!("\"{s}\"") }
+    });
     let sec = sec_name.as_ref().map(|s| format!(" of {s}")).unwrap_or_default();
     let blk = v["block"].as_str().map(|s| format!(" \"{}\"", named(s))).unwrap_or_default();
     if let Some(tool) = v["tool"].as_str() {

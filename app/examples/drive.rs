@@ -380,13 +380,19 @@ fn main() {
                     let audio = phrase(v[0], bpm, bars, wobble, wrong, seed)?;
                     // A person playing over a loop comes in on its first bar.
                     if app(&h).st.playing {
-                        let frames = app(&h).st.view.as_ref().map(|v| v.frames).unwrap_or(0);
+                        // The end of what loops: the looped part, else the whole loop.
+                        let (lo, hi) = app(&h).st.view.as_ref().map(|v| v.range.unwrap_or((0, v.frames))).unwrap_or((0, 0));
+                        let mut found = false;
                         for _ in 0..6000 {
                             h.step();
                             let pos = app(&h).st.playhead();
-                            if pos + 48000 <= frames && pos + 48000 + 1600 > frames {
+                            if pos >= lo && pos + 48000 <= hi && pos + 48000 + 1600 > hi {
+                                found = true;
                                 break;
                             }
+                        }
+                        if !found {
+                            println!("  (could not find the loop's bar line; playing anyway)");
                         }
                     }
                     let secs = audio.len() as f32 / 48000.0;

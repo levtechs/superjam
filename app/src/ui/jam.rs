@@ -492,7 +492,12 @@ impl St {
                         let _ = id;
                     }
                     (None, Some(id)) => {
-                        if ui.add_enabled(!self.jam.keeping, egui::Button::new(format!("on top of {}", self.keep_name(&id))).small()).on_hover_text("Adds the phrase to this idea instead, at the idea's tempo. Shift+K.").clicked() {
+                        // Guitar over a looping idea: say what K does with chords and with a melody.
+                        if smart {
+                            ui.label(RichText::new(format!("chords: a new idea · a melody: on top of {}", self.keep_name(id))).weak().small());
+                        }
+                        let other = if smart { "always on top".to_string() } else { format!("on top of {}", self.keep_name(&id)) };
+                        if ui.add_enabled(!self.jam.keeping, egui::Button::new(other).small()).on_hover_text("Adds the phrase to this idea instead, at the idea's tempo, whatever it is. Shift+K.").clicked() {
                             if flip {
                                 self.jam.again_other = false;
                                 self.keep_as(false);
@@ -518,12 +523,7 @@ impl St {
             ui.label(RichText::new(text).color(crate::widgets::DRAFT));
         }
         if ideas == 0 {
-            let text = if self.listening() {
-                "Play. When a phrase comes out well, press K: it becomes an idea, with a drummer and a bass player."
-            } else {
-                "Switch on Listen (top bar) and play. Everything is remembered for three minutes; press K to keep the last phrase."
-            };
-            ui.label(RichText::new(text).weak());
+            self.start_area(ui, &view);
             self.demo_row(ui);
             return;
         }
@@ -923,6 +923,58 @@ pub(crate) fn style_name(style: &str) -> String {
 
 impl St {
     /// On a project with nothing in it yet: the finished examples, one click away.
+    /// An empty project: the three steps, with the first two as big buttons.
+    fn start_area(&mut self, ui: &mut egui::Ui, view: &View) {
+        let live = self.listening();
+        let has_tape = self.remote.tape.available().1 > self.remote.tape.available().0;
+        ui.add_space(10.0);
+        ui.vertical_centered(|ui| {
+            let big = |text: &str, on: bool| {
+                let t = RichText::new(text).size(20.0);
+                if on {
+                    egui::Button::new(t.color(egui::Color32::from_gray(20))).fill(crate::widgets::BRAND).min_size(egui::vec2(240.0, 44.0))
+                } else {
+                    egui::Button::new(t).min_size(egui::vec2(240.0, 44.0))
+                }
+            };
+            let title = if !live {
+                "Catch an idea"
+            } else if has_tape {
+                "Listening. When a phrase comes out well, press K."
+            } else {
+                "Listening. Play something."
+            };
+            ui.label(RichText::new(title).size(22.0));
+            ui.add_space(10.0);
+            // 1. Listen.
+            if !live {
+                if ui.add(big("1.  Listen", true)).on_hover_text("SuperJam hears your guitar or microphone and remembers the last three minutes. macOS asks for microphone permission the first time.").clicked() {
+                    self.listen_switch(true);
+                }
+            } else if ui.add(big("1.  Listening", false).selected(true)).on_hover_text("Click to stop listening.").clicked() {
+                self.listen_switch(false);
+            }
+            ui.add_space(6.0);
+            // 2. Play, with or without the drummer.
+            let drummer = if self.playing { "2.  Stop the drummer" } else { "2.  Play with a drummer" };
+            let style = view.practice_style.as_deref().map(crate::ui::style_word).unwrap_or_else(|| "rock".to_string());
+            if ui.add(big(drummer, false).selected(self.playing)).on_hover_text(format!("A real drummer's {style} groove at {:.0} bpm. Change the tempo in the top bar and the style with Band plays above. Or play on your own: that works too.", view.bpm)).clicked() {
+                self.toggle_play();
+            }
+            ui.label(RichText::new(format!("{style} at {:.0} bpm, or play on your own", view.bpm)).weak().small());
+            ui.add_space(6.0);
+            // 3. Keep.
+            let can = has_tape && live;
+            let r = ui.add_enabled(can, big("3.  Keep it  (K)", can));
+            let r = if can { r.on_hover_text("Keeps the last phrase you played as idea A, with a drummer and a bass player.") } else { r.on_disabled_hover_text("Play something first; then K keeps the last phrase.") };
+            if r.clicked() {
+                self.keep_as(false);
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Everything you play is remembered for three minutes, so there is no record button: play, and keep what was good.").weak());
+        });
+    }
+
     fn demo_row(&mut self, ui: &mut egui::Ui) {
         // Only for projects in the project list; a folder opened by hand (tests, `--session`) shows none.
         if self.project.parent() != Some(sj::session::projects_dir().as_path()) {

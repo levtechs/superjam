@@ -66,6 +66,17 @@ fn default_range(lane: &str) -> (u8, u8) {
 }
 
 impl St {
+    /// What a part is called in a sentence: "Idea A" or "\"chorus\"".
+    pub(crate) fn part_name(&self, id: &str) -> String {
+        match self.view.as_ref() {
+            Some(v) => {
+                let t = Self::section_title(v, id);
+                if let Some(rest) = t.strip_prefix("idea ") { format!("Idea {rest}") } else { t }
+            }
+            None => format!("\"{id}\""),
+        }
+    }
+
     /// The part editor under a part's timeline: its basics, then one lane at a time.
     pub(super) fn part_editor(&mut self, ui: &mut Ui, view: &View, song: &SongView, sec: &SecView, idea: bool) {
         let id = sec.id.clone();
@@ -123,7 +134,7 @@ impl St {
                 ui.menu_button("+ Add a part", |ui| {
                     for l in missing {
                         if ui.button(lane_name(l)).clicked() {
-                            let name = format!("\"{id}\"");
+                            let name = self.part_name(&id);
                             let (tool, args, say) = match l {
                                 "bass" => ("set_bass", json!({"section": id, "style": "root8"}), format!("{name}: a bass part plays the root of each chord.")),
                                 "guitar" => ("set_part", json!({"section": id, "part": "guitar", "comp": "strum8"}), format!("{name}: a guitar part strums the chords.")),
@@ -157,7 +168,7 @@ impl St {
     /// Chords, tempo and length.
     fn part_basics(&mut self, ui: &mut Ui, sec: &SecView, idea: bool) {
         let id = sec.id.clone();
-        let name = format!("\"{id}\"");
+        let name = self.part_name(&id);
         let then_loop = Some(id.clone());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Length").weak());
@@ -221,7 +232,7 @@ impl St {
     /// The sound and the pattern of a lane, and taking it out.
     fn lane_header(&mut self, ui: &mut Ui, sec: &SecView, p: &LanePlay) {
         let id = sec.id.clone();
-        let name = format!("\"{id}\"");
+        let name = self.part_name(&id);
         let then_loop = Some(id.clone());
         let lane = p.lane.clone();
         ui.horizontal_wrapped(|ui| {
@@ -414,6 +425,23 @@ impl St {
                     }
                     let end = ((at / bar_t) + 1) * bar_t; // to the next bar line
                     let len = end.min(total_t) - at;
+                    // A lane still playing its pattern: the typed chord takes the place of what the
+                    // pattern played there, instead of piling on top of it.
+                    if p.written.is_empty() {
+                        let mut i = 0;
+                        while i < buf.notes.len() {
+                            let n = buf.notes[i];
+                            if n.at >= at && n.at < end.min(total_t) && !buf.sel[i] {
+                                buf.notes.remove(i);
+                                buf.sel.remove(i);
+                            } else {
+                                if n.at < at && n.at + n.len > at && !buf.sel[i] {
+                                    buf.notes[i].len = at - n.at; // a note held over from before stops here
+                                }
+                                i += 1;
+                            }
+                        }
+                    }
                     let keys = voicing(&lane, c, prev.as_deref());
                     for k in &keys {
                         buf.notes.push(WNote { at, len, key: *k, vel: 90 });
@@ -814,7 +842,7 @@ impl St {
                     self.take_open(&ctx, id, take);
                 }
                 if ui.button("Take off").clicked() {
-                    self.call_undo("remove_from_song", json!({"section": id, "take": take}), format!("Took your {lane} take off \"{id}\". Undo brings it back."), Some(id.to_string()));
+                    self.call_undo("remove_from_song", json!({"section": id, "take": take}), format!("Took your {lane} take off {}. Undo brings it back.", self.part_name(id)), Some(id.to_string()));
                 }
             });
         }

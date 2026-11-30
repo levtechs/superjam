@@ -846,7 +846,7 @@ impl St {
                     let mut back_to_guitar = false;
                     if name == "keep" {
                         self.jam.keeping = false;
-                        self.jam.last_lead_auto = !is_error && text.contains("so it went on top as a lead");
+                        self.jam.last_lead_auto = !is_error && text.contains("as a lead:");
                         // A lead, a voice or a bass is the exception: the next thing kept is guitar
                         // again unless the person says otherwise.
                         if !is_error && self.jam.lane != 0 && !playit::is_open(ctx) {
@@ -933,10 +933,10 @@ impl St {
                         };
                         let first = if back_to_guitar { format!("{first} \"Keep as\" is back on Guitar.") } else { first };
                         // Either way can be swapped straight after: Undo, then K goes the other way.
-                        let first = if name == "keep" && !is_error && (first.starts_with("Added on top of") || first.starts_with("Kept your")) {
-                            format!("{first} Meant a new idea? Press Undo, then K.")
+                        let first = if name == "keep" && !is_error && (first.starts_with("Added on top of") || first.starts_with("Kept your") || first.starts_with("Your melody went on top")) {
+                            format!("{first} Meant a new idea? Undo, then K.")
                         } else if name == "keep" && !is_error && first.starts_with("New idea") && self.jam.last_keep.is_some_and(|(_, o)| o == false) && self.view.as_ref().is_some_and(|v| v.ideas.len() > 1 && v.section.is_some()) {
-                            format!("{first} Meant it on top of the looping idea? Press Undo, then K.")
+                            format!("{first} Meant it on top of the looping idea? Undo, then K.")
                         } else {
                             first
                         };
@@ -1349,12 +1349,7 @@ impl St {
             // Catching ideas: Listen, and Keep.
             let live = self.listening();
             if ui.add(egui::Button::new("Listen").selected(live)).on_hover_text("Hears your instrument through the blocks. Everything you play is remembered for three minutes, so a good phrase can be kept with K.\nIt stays on next time you open SuperJam.\nmacOS asks for microphone permission the first time. Use headphones.").clicked() {
-                self.set_live(!live);
-                // Remembered, so the next time a project opens it is already listening.
-                if self.output.is_some() {
-                    self.settings.listen = Some(self.listening());
-                    crate::settings::save(&self.settings);
-                }
+                self.listen_switch(!live);
             }
             if live {
                 widgets::meter(ui, [self.jam_level(), self.jam_level()], 46.0).on_hover_text("Input level");
@@ -1444,6 +1439,16 @@ impl St {
         self.sim.as_ref().map(|s| s.pos >= s.audio.len()).unwrap_or(true)
     }
 
+    /// Listen switched by the person: remembered, so the next time a project
+    /// opens it is already listening.
+    pub(crate) fn listen_switch(&mut self, on: bool) {
+        self.set_live(on);
+        if self.output.is_some() {
+            self.settings.listen = Some(self.listening());
+            crate::settings::save(&self.settings);
+        }
+    }
+
     pub fn set_live(&mut self, on: bool) {
         if !on {
             let _ = self.remote.send(Msg::LiveOff);
@@ -1517,7 +1522,7 @@ impl St {
                         let c = if self.status_bad { BAD } else { ui.visuals().text_color() };
                         ui.add(egui::Label::new(RichText::new(&self.status).color(c)).truncate()).on_hover_text(&self.status);
                     } else {
-                        ui.label(RichText::new("Ask your agent for a sound, or add a block yourself.").weak());
+                        ui.label(RichText::new("Play something and press K to keep it. Your agent can do anything here too: just ask it.").weak());
                     }
                 });
             });

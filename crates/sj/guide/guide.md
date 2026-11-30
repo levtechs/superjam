@@ -54,7 +54,7 @@ direction.
   as bus, parallel, sidechain, saturation or compression: the person has never used a recording program. The
   same goes for option labels ("Bright", "Repeats", not "HF shelf", "Feedback").
 - `target`: where it goes. Use the narrowest target that does the job (a kick effect goes on `kick`, not `drums`).
-- `slider.default`: where the slider sits when the human first hears it. Pick a clearly audible position: switching the block off should be an obvious difference, not a subtle one (people found subtle blocks pointless). At +100% the effect is strong.
+- `slider.default`: where the slider sits when the human first hears it. Pick a clearly audible position: switching the block off should be an obvious difference, not a subtle one (people found subtle blocks pointless). At +100% the effect is strong. See "How big a change is obvious" below.
 - `params[].points`: `[slider, value]` pairs, covering the whole slider range. Bipolar curves need a point at 0.
   Between points the value moves in a straight line (`lin`) or in equal ratios (`log`, values must be above 0).
 - `options`: at most two. Either a knob (`min`, `max`, `default`, `unit`) or a choice
@@ -112,6 +112,34 @@ Which intent to choose:
 - Tone: `centroid_hz` for a brightness control, `bass_db` for weight, `punch_db` for attack.
 
 All comparisons are made at matched loudness, so a block that only makes things louder shows no change.
+
+### How big a change is obvious
+
+The check only asks for an audible change at the end of the slider. The human hears the default position, so
+measure that too: `render_and_measure` with `slider` at your default. At matched loudness, aim for at least one
+of these on the block's own target at the default:
+
+- a band moves 4 dB or more (`band_*_db`), or the largest third-octave change is 6 dB or more;
+- `crest_db` or `punch_db` moves 3 or more;
+- `width` moves 0.2 or more;
+- `sustain_ms` moves 30% or more;
+- `harmonics_db` (`probe_block`) above -30 for a drive.
+
+Measured on the demo songs, blocks the owner called "barely does anything" moved bands 1 to 3 dB, crest under 2
+and width under 0.1 at their slider, and switching all six blocks of a song off changed the whole mix by under
+1.5 dB in every octave. What made them weak:
+
+- small moves (a 3 to 5 dB bell or shelf) that loudness matching then partly cancels: a shelf that lifts 750 Hz
+  by 5 dB and cuts the lows by 5 dB reads as a 2 dB change after matching. Make EQ moves 6 to 10 dB where they
+  count, and move the middle (250 Hz to 4 kHz), where people listen, not only the very low or very top;
+- a `mix` knob that tops out at 1 behind a wet path that is quiet on its own (a reverb, a parallel
+  compressor). Let the wet path reach 1.5 to 2 at the top of the slider, and give the hslider that range;
+- a default near 0.3 to 0.5 on a curve that only starts to bite above 0.7. Put the default at 0.6 to 0.75 and
+  shape the curve so the default already sounds like the block's name.
+
+A change in the sub band alone (under 60 Hz) does not count: it is not heard on small speakers. In a full song
+each lane is masked by the others, so a lane block needs the numbers above on its own target to be heard in the
+mix at all; a master block needs them on the whole mix.
 
 ## Faust essentials
 
@@ -191,7 +219,8 @@ Starting points, not rules. Change them when the measurements or the human say s
 2. `search_library` for a recipe close to what the human asked for, and `get_faust_doc` for any function you
    are unsure about.
 3. `create_block`. Read the table and the picture. If a check failed, the message says which and why.
-4. If the direction is right but the effect is weak, wrong at the ends or mostly a level change, `revise_block`.
+4. `render_and_measure` at the default slider. If the direction is right but the change there is under the
+   numbers in "How big a change is obvious", or wrong at the ends or mostly a level change, `revise_block`.
 5. `render_and_measure` on the whole chain or the master to see the block in context.
 6. Tell the human in two or three sentences what the slider does, what each end sounds like and what to
    listen for. They accept or reject it in the player.
