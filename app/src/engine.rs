@@ -133,6 +133,16 @@ impl Remote {
     }
 }
 
+impl Core {
+    /// Puts earlier playing on the tape, as if it had just been played (with the loop stopped). Only on the
+    /// window's thread, before this core goes to the audio thread.
+    pub fn prefill_tape(&mut self, samples: &[f32]) {
+        for c in samples.chunks(4096) {
+            self.tape.write(c, 0, false);
+        }
+    }
+}
+
 pub struct Core {
     cur: Option<Box<Mix>>,
     next: Option<Box<Mix>>,

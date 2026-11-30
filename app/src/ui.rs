@@ -225,7 +225,8 @@ impl App {
         let wake = ctx.clone();
         let builder = crate::builder::start(opts.session.clone(), move || wake.request_repaint())?;
         let rate = render::RATE;
-        let (core, remote) = engine::new(rate);
+        let (mut core, remote) = engine::new(rate);
+        let restored = restore_tape(&project, &mut core, rate);
         let (output, manual, audio_note) = if opts.audio {
             match engine::open_output(core, rate, crate::settings::load().output.as_deref()) {
                 Ok(o) => (Some(o), None, None),
@@ -248,6 +249,17 @@ impl App {
                 app.st.say(format!("{was} (Listen was on last time, so it is on again.)"), false);
             }
         }
+        if let Some((secs, ms)) = restored {
+            app.st.jam.scan_all = true;
+            let was = app.st.status.clone();
+            let m = (secs / 60.0).floor() as u64;
+            let len = if m > 0 { format!("{m}:{:02}", (secs as u64) % 60) } else { format!("{} s", secs.round() as u64) };
+            let back = format!(
+                "Your playing from {} that you did not keep ({len}) is back on the tape: K keeps its last phrase, or drag over the tape to pick one.",
+                crate::widgets::ago(ms)
+            );
+            app.st.say(if was.is_empty() { back } else { format!("{was} {back}") }, false);
+        }
         if let (Some(path), true) = (&opts.input_wav, app.st.manual.is_some()) {
             let audio = render::sources::load_wav_mono(path, rate)?;
             app.st.sim = Some(Sim { audio, pos: 0, tx: None });
@@ -263,8 +275,14 @@ impl App {
         Ok(Self::assemble(builder, remote, None, Some(core), Some(note), project, opts.audio))
     }
 
+    /// Saves what is on the tape and was not kept (for tests; the window does it when it closes).
+    pub fn save_tape_now(&mut self) {
+        self.st.save_tape();
+    }
+
     /// Closes this project and opens another in the same window.
     fn open_project(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        self.st.save_tape();
         let name = sj::session::project_name(&dir);
         match Self::new(ctx, Options { session: Some(dir.clone()), audio: self.audio, input_wav: None, home: false }) {
             Ok(mut new) => {
@@ -596,6 +614,52 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
+
+    fn on_exit(&mut self) {
+        // Playing nobody kept is not thrown away when SuperJam closes: it is back on the tape next time.
+        self.st.save_tape();
+    }
+}
+
+/// Where a project keeps playing that was on the tape, not kept, when it closed.
+fn tape_dir(project: &std::path::Path) -> PathBuf {
+    project.join("tape")
+}
+
+/// The saved tapes of a project, newest first: (file, saved at in ms since 1970).
+fn saved_tapes(project: &std::path::Path) -> Vec<(PathBuf, u128)> {
+    let mut v: Vec<(PathBuf, u128)> = std::fs::read_dir(tape_dir(project))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let ms = p.file_stem()?.to_str()?.parse::<u128>().ok()?;
+            (p.extension()? == "wav").then_some((p, ms))
+        })
+        .collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
+}
+
+/// Puts the newest saved tape of a project back on the tape: how long it is and when it was saved.
+fn restore_tape(project: &std::path::Path, core: &mut Core, rate: u32) -> Option<(f64, u128)> {
+    let (file, ms) = saved_tapes(project).into_iter().next()?;
+    let mut r = hound::WavReader::open(&file).ok()?;
+    if r.spec().sample_rate != rate || r.spec().channels != 1 {
+        return None;
+    }
+    let x: Vec<f32> = match r.spec().sample_format {
+        hound::SampleFormat::Int => r.samples::<i16>().flatten().map(|v| v as f32 / 32768.0).collect(),
+        hound::SampleFormat::Float => r.samples::<f32>().flatten().collect(),
+    };
+    if x.is_empty() {
+        return None;
+    }
+    let keep = (crate::engine::TAPE_SECONDS * rate as f64) as usize;
+    let x = if x.len() > keep { &x[x.len() - keep..] } else { &x[..] };
+    core.prefill_tape(x);
+    Some((x.len() as f64 / rate as f64, ms))
 }
 
 struct Viewer<'a> {
@@ -841,6 +905,48 @@ impl St {
     /// True while a human action is still being carried out.
     pub fn busy(&self) -> bool {
         self.busy > 0 || self.builder.working.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Writes the playing on the tape since the last keep to the project's `tape/` folder (newest three kept),
+    /// when there is any sound in it.
+    pub(crate) fn save_tape(&mut self) {
+        let tape = &self.remote.tape;
+        let rate = self.remote.rate;
+        let (lo, hi) = tape.available();
+        let from = self.jam.kept.iter().map(|k| k.1).max().unwrap_or(0).max(lo);
+        if hi <= from + rate as u64 {
+            return;
+        }
+        let Some(x) = tape.read(from, hi) else { return };
+        // Only the stretch with sound in it, with half a second either side.
+        let loud = |v: &f32| v.abs() >= 0.01;
+        let (Some(a), Some(b)) = (x.iter().position(loud), x.iter().rposition(loud)) else { return };
+        let pad = rate as usize / 2;
+        let (a, b) = (a.saturating_sub(pad), (b + pad).min(x.len()));
+        if b - a < rate as usize {
+            return;
+        }
+        let dir = tape_dir(&self.project);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let path = dir.join(format!("{ms}.wav"));
+        let tmp = dir.join(format!("{ms}.wav.tmp"));
+        let ok = hound::WavWriter::create(&tmp, spec).ok().and_then(|mut w| {
+            for v in &x[a..b] {
+                w.write_sample((v.clamp(-1.0, 1.0) * 32767.0) as i16).ok()?;
+            }
+            w.finalize().ok()
+        });
+        if ok.is_some() && std::fs::rename(&tmp, &path).is_ok() {
+            for (old, _) in saved_tapes(&self.project).into_iter().skip(3) {
+                let _ = std::fs::remove_file(old);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     pub fn toggle_play(&mut self) {

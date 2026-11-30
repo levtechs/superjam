@@ -75,6 +75,8 @@ little, and turns it into **idea A**, looping with a drummer and a bass player.
 - While an idea loops, K puts the next phrase **on top of it**. The Keep button always says where it will go.
   If the idea already has your guitar chords and you play a melody over it, the melody goes on top as a lead;
   new chords become a new idea. Undo, then K, keeps it the other way.
+- Playing you did not keep is not lost when you close SuperJam or switch projects: it is saved with the project
+  and back on the tape next time you open it (the status line says so), so K or a drag still keeps it.
 - You can also drop a sound file (WAV, a voice memo, mp3, AIFF or FLAC) on the window. It becomes a new idea.
 
 On the idea's card:

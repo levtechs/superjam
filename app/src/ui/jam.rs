@@ -68,6 +68,8 @@ pub struct JamSt {
     strip_right: Option<u64>,
     found_at: Instant,
     found_to: u64,
+    /// Look for phrases on the whole tape once (after earlier playing was put back on it).
+    pub(crate) scan_all: bool,
     /// Stretches that became ideas: start, end, idea.
     pub kept: Vec<(u64, u64, String)>,
     select: Option<(u64, u64)>,
@@ -117,6 +119,7 @@ impl Default for JamSt {
             finder: None,
             found_at: Instant::now(),
             found_to: 0,
+            scan_all: false,
             kept: Vec::new(),
             select: None,
             drag_from: None,
@@ -206,7 +209,12 @@ impl St {
             }
         }
         if self.jam.finder.is_none() && hi > self.jam.found_to && self.jam.found_at.elapsed() > Duration::from_millis(500) {
-            let (from, x) = tape.read_last(60.0);
+            let (from, x) = if std::mem::take(&mut self.jam.scan_all) {
+                let (lo, hi) = tape.available();
+                (lo, tape.read(lo, hi).unwrap_or_default())
+            } else {
+                tape.read_last(60.0)
+            };
             let rate = self.remote.rate;
             let (tx, rx) = channel();
             std::thread::spawn(move || {

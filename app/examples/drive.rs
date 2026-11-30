@@ -437,6 +437,10 @@ fn main() {
                     settle(&mut h, 1.0);
                 }
                 "status" => {}
+                "close" => {
+                    h.state_mut().as_mut().unwrap().save_tape_now();
+                    println!("saved the tape");
+                }
                 other => return Err(format!("no such command '{other}'")),
             }
             Ok(())
