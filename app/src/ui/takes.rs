@@ -87,7 +87,7 @@ impl St {
         let mut open = true;
         let busy = self.busy();
         egui::Window::new(format!("Your {name} in {}", title.trim_matches('"'))).id(egui::Id::new("take-edit-window")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
-            ui.label(RichText::new("Each change is heard at once. Undo (bottom right, or Cmd+Z) takes the last one back.").weak().small());
+            ui.label(RichText::new("Each change is heard at once. Undo (top left, or Cmd+Z) takes the last one back.").weak().small());
             ui.add_space(4.0);
             ui.add_enabled_ui(!busy, |ui| {
                 egui::Grid::new("take-edit-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {

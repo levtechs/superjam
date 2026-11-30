@@ -1012,6 +1012,24 @@ impl Builder {
         }
     }
 
+    /// After a Redo the loop stays where the person left it; it moves only when the looped part
+    /// is gone (or nothing loops and the redone change made a part to loop).
+    fn loop_stays_or(&mut self, fallback: Option<String>) {
+        let dir = self.ctx.session.dir.clone();
+        let song = song::store::load(&dir).ok().flatten();
+        let has = |id: &str| song.as_ref().is_some_and(|s| s.sections.iter().any(|x| x.id == id));
+        let now = self.ctx.session.load().ok().and_then(|s| s.loop_cfg.section);
+        match now {
+            Some(id) if has(&id) => {}
+            Some(_) => self.set_loop_section(fallback.filter(|f| has(f))),
+            None => {
+                if song.as_ref().is_none_or(|s| s.order.len() <= 1) {
+                    self.set_loop_section(fallback.filter(|f| has(f)));
+                }
+            }
+        }
+    }
+
     fn redo_step(&mut self, r: Redo) -> anyhow::Result<Step> {
         let dir = self.ctx.session.dir.clone();
         match r {
@@ -1021,7 +1039,7 @@ impl Builder {
                 song::store::restore(&dir, k.after)?;
                 let _ = song::draft::after_change(&dir, now, k.after, "human");
                 jam::save_ideas(&dir, &ideas)?;
-                self.set_loop_section(loop_after);
+                self.loop_stays_or(loop_after);
                 Ok(Step::Keep(k))
             }
             Redo::Song { before, rev, loop_after } => {
@@ -1029,7 +1047,7 @@ impl Builder {
                 anyhow::ensure!(now == before, "the song has changed since then");
                 song::store::restore(&dir, rev)?;
                 let _ = song::draft::after_change(&dir, now, rev, "human");
-                self.set_loop_section(loop_after);
+                self.loop_stays_or(loop_after);
                 Ok(Step::Song { before, draft: None })
             }
             Redo::Chains(after) => {
@@ -1623,7 +1641,7 @@ impl Builder {
                     says = if own_practice {
                         format!("{says} You played at about {own:.0} bpm, not the drummer's {known:.0}, so it was kept at your tempo and the drummer follows it.")
                     } else {
-                        format!("{says} You played at about {own:.0} bpm, not the loop's {known:.0}, so it has its own tempo (\"{known:.0} bpm\" on its card puts it at the loop's).")
+                        format!("{says} That is your own tempo (the loop is {known:.0}).")
                     };
                     // First, so the card offers the drummer's tempo as a one-click fix.
                     take.other_tempos.retain(|t| (t - known).abs() >= 1.5);

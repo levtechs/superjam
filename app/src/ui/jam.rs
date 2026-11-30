@@ -777,7 +777,10 @@ impl St {
                 let chords = text.clone();
                 ui.data_mut(|d| d.insert_temp(sent_key, chords.clone()));
                 match unreadable_chord(&chords) {
-                    Some(word) => bad = Some(word),
+                    Some(word) => {
+                        self.say(format!("\"{word}\" is not a chord I can read, so the chords did not change."), true);
+                        bad = Some(word);
+                    }
                     None => {
                         bad = None;
                         self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: chords changed. The bass follows them."), then_loop.clone());
@@ -978,7 +981,7 @@ impl St {
                     }
                     ui.label(format!("{} bar{} · {:.0} bpm · {}", iv.bars, if iv.bars == 1 { "" } else { "s" }, iv.tempo, take.key));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Discard").on_hover_text("Takes this idea out of the song. Undo (bottom right, or Cmd+Z) brings it back.").clicked() {
+                        if ui.small_button("Discard").on_hover_text("Takes this idea out of the song. Undo (top left, or Cmd+Z) brings it back.").clicked() {
                             if looped {
                                 self.select(None);
                             }

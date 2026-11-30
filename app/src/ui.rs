@@ -1399,7 +1399,8 @@ impl St {
                     if (r.drag_stopped() || r.lost_focus()) && self.tempo_edit.is_some() {
                         self.tempo_edit = None;
                         if (t - now).abs() >= 0.5 {
-                            self.call_say("set_loop", json!({ "bpm": t }), format!("The practice drummer now plays at {t:.0} bpm."));
+                            let edge = if t >= 239.5 { " (240 is the fastest)" } else if t <= 40.5 { " (40 is the slowest)" } else { "" };
+                            self.call_say("set_loop", json!({ "bpm": t }), format!("The practice drummer now plays at {t:.0} bpm{edge}."));
                         }
                     }
                 } else {
