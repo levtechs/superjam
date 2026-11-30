@@ -80,6 +80,9 @@ pub struct Shared {
     pub xruns: AtomicU64,
     /// Times playing stopped by itself at the end of the song.
     pub ends: AtomicU64,
+    /// How long after a callback its sound comes out of the speakers, as the sound card reports it
+    /// (millionths of a second; 0 until a real device has run).
+    pub out_latency_us: AtomicU32,
 }
 
 impl Shared {
@@ -100,6 +103,7 @@ impl Shared {
             longest_gap_us: AtomicU32::new(0),
             xruns: AtomicU64::new(0),
             ends: AtomicU64::new(0),
+            out_latency_us: AtomicU32::new(0),
         }
     }
 
@@ -626,9 +630,14 @@ pub fn open_output(mut core: Core, rate: u32, want: Option<&str>) -> anyhow::Res
     let cfg = small_buffer(with_rate(range, rate));
     let channels = cfg.channels as usize;
     let shared = core.shared.clone();
+    let lat = core.shared.clone();
     let stream = dev.build_output_stream(
         cfg,
-        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| core.fill(data, channels),
+        move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+            let t = info.timestamp();
+            lat.out_latency_us.store(t.playback.duration_since(t.callback).as_micros().min(u32::MAX as u128) as u32, Relaxed);
+            core.fill(data, channels)
+        },
         move |_| {
             shared.xruns.fetch_add(1, Relaxed);
         },
@@ -644,6 +653,20 @@ pub struct Input {
     pub device: String,
     /// The rate the device itself runs at. When it is not the engine's, its sound is converted on the way in.
     pub device_rate: u32,
+    /// How long after it was played a sound reaches the input callback, as the sound card reports it
+    /// (millionths of a second; 0 until it has run).
+    pub latency_us: Arc<AtomicU32>,
+}
+
+/// The delay from hearing the loop to having what was played on the tape: the output's delay to the
+/// speakers, the input's delay from the strings, and the little the engine waits before reading input.
+/// `None` until both devices have reported theirs.
+pub fn round_trip_s(out_us: u32, in_us: u32, rate: u32) -> Option<f64> {
+    if out_us == 0 || in_us == 0 {
+        return None;
+    }
+    let queue = (CUSHION as f64 + BUFFER as f64) / rate.max(1) as f64;
+    Some(((out_us as f64 + in_us as f64) / 1e6 + queue).clamp(0.002, 0.25))
 }
 
 /// Converts live input that arrives at another sample rate (a USB microphone fixed at 44100 Hz, say)
@@ -725,9 +748,13 @@ pub fn open_input(rate: u32, want: Option<&str>, channel: usize) -> anyhow::Resu
     let channels = (cfg.channels as usize).max(1);
     let (mut tx, rx) = RingBuffer::<f32>::new(rate as usize / 2);
     let mut convert = (device_rate != rate).then(|| Resampler::new(device_rate, rate));
+    let latency_us = Arc::new(AtomicU32::new(0));
+    let lat = latency_us.clone();
     let stream = dev.build_input_stream(
         cfg,
-        move |data: &[f32], _: &cpal::InputCallbackInfo| {
+        move |data: &[f32], info: &cpal::InputCallbackInfo| {
+            let t = info.timestamp();
+            lat.store(t.callback.duration_since(t.capture).as_micros().min(u32::MAX as u128) as u32, Relaxed);
             let ch = channel.min(channels - 1);
             match convert.as_mut() {
                 None => {
@@ -748,7 +775,7 @@ pub fn open_input(rate: u32, want: Option<&str>, channel: usize) -> anyhow::Resu
         None,
     )?;
     stream.play()?;
-    Ok((Input { _stream: stream, device, device_rate }, rx))
+    Ok((Input { _stream: stream, device, device_rate, latency_us }, rx))
 }
 
 /// Frames per callback asked of the sound card: short enough that playing

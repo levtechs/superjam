@@ -1321,7 +1321,21 @@ impl St {
 
     /// The project's name; behind it, making a new project and opening another.
     /// Which devices the sound goes out of and comes in on.
+    /// The delay from hearing the loop to having the playing on the tape: measured from the sound card
+    /// when it reports it, else the usual guess.
+    pub(crate) fn round_trip(&self) -> f64 {
+        self.measured_round_trip().unwrap_or(crate::builder::ROUND_TRIP_S)
+    }
+
+    fn measured_round_trip(&self) -> Option<f64> {
+        let input = self.input.as_ref()?;
+        engine::round_trip_s(self.remote.shared.out_latency_us.load(std::sync::atomic::Ordering::Relaxed), input.latency_us.load(std::sync::atomic::Ordering::Relaxed), self.remote.rate)
+    }
+
     fn sound_menu(&mut self, ui: &mut Ui) {
+        let delay_note = self.measured_round_trip().map(|rt| {
+            format!("What you play reaches SuperJam {:.0} ms after you hear the beat (as the sound card reports it). Kept takes are moved back by that much, so they sit where you played them.", rt * 1000.0)
+        });
         let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let r = egui::containers::menu::MenuButton::new(RichText::new("Sound  v")).config(stay).ui(ui, |ui| {
             ui.set_min_width(300.0);
@@ -1367,6 +1381,9 @@ impl St {
                         }
                     }
                 });
+            }
+            if let Some(note) = &delay_note {
+                ui.label(RichText::new(note).weak().small());
             }
             ui.separator();
             let out_name = s.output.clone().or(d.default_output.clone()).unwrap_or_default();

@@ -339,7 +339,7 @@ impl St {
                 let bar = rate * 60.0 / bpm * 4.0;
                 let into = p - start;
                 let ahead = (bar - into.rem_euclid(bar)) % bar;
-                let line = (a - from) as f64 / rate + ahead / rate + crate::builder::ROUND_TRIP_S;
+                let line = (a - from) as f64 / rate + ahead / rate + self.round_trip();
                 let at_start = (into - (a - from) as f64).rem_euclid(len.max(1.0));
                 (Some(bpm), Some(line), view.section.clone(), Some((at_start, len)))
             }
@@ -398,6 +398,7 @@ impl St {
             tighten: self.jam.tighten && LANES[self.jam.lane].0 != "voice",
             known_bpm,
             bar_line,
+            round_trip: self.round_trip(),
             onto,
             loop_at,
             from_file: None,
@@ -445,6 +446,7 @@ impl St {
             tighten: self.jam.tighten && LANES[self.jam.lane].0 != "voice",
             known_bpm: None,
             bar_line: None,
+            round_trip: crate::builder::ROUND_TRIP_S,
             onto: None,
             loop_at: None,
             from_file: Some(name.clone()),

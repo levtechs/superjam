@@ -86,6 +86,8 @@ pub struct KeepJob {
     /// (seconds into `audio`).
     pub known_bpm: Option<f64>,
     pub bar_line: Option<f64>,
+    /// The delay from hearing the loop to the playing being on the tape (seconds).
+    pub round_trip: f64,
     /// The idea that was playing: the take goes on top of it.
     pub onto: Option<String>,
     /// Where the loop was (frames into it) when `audio` began, and how long
@@ -1511,7 +1513,7 @@ impl Builder {
         if let (Some(_), Some((at, len)), Some(bpm)) = (&job.onto, job.loop_at, job.known_bpm) {
             let rate = render::RATE as f64;
             let bar = rate * 60.0 / bpm * 4.0;
-            let pos = (at + (take.from_s - ROUND_TRIP_S) * rate).rem_euclid(len.max(1.0));
+            let pos = (at + (take.from_s - job.round_trip) * rate).rem_euclid(len.max(1.0));
             let bars_in_loop = (len / bar).round().max(1.0) as i64;
             let first = ((pos / bar).round() as i64).rem_euclid(bars_in_loop);
             jam::rotate(&dir, &take, first as u32)?;

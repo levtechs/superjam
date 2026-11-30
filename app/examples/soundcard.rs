@@ -64,6 +64,7 @@ fn main() -> anyhow::Result<()> {
     println!("the device asks for {frames} frames at a time ({due:.1} ms); asked {calls} times in {:.1} s", started.elapsed().as_secs_f32());
     println!("worst share of a deadline used: {:.0}%", worst * 100.0);
     println!("longest wait between two asks: {gap:.1} ms (one buffer is {due:.1} ms)");
+    println!("the device says its sound comes out {:.1} ms after each ask", sh.out_latency_us.load(Relaxed) as f64 / 1000.0);
     println!("loudest sample computed: {peak:.2} (so the mixer really ran); limiter held back {} samples", sh.limiter_hits.load(Relaxed));
     let faults = (0..engine::MAX_BLOCKS).filter(|i| sh.fault[*i].load(Relaxed) != 0).count();
     println!("blocks switched off by a guard: {faults}");
