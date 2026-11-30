@@ -1151,7 +1151,7 @@ impl St {
                     if name == "export" {
                         self.saving = false;
                     }
-                    let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part" | "export" | "balance" | "everywhere");
+                    let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part" | "export" | "balance" | "everywhere" | "before");
                     let pending = if own { Pending::default() } else { self.pending.pop_front().unwrap_or_default() };
                     if !is_error {
                         // What Undo and Redo would do next is told by the background thread
@@ -1432,13 +1432,24 @@ impl St {
                 if ui.add(keep).on_hover_text("The changed song is what plays now. This says you are happy with it.").clicked() {
                     self.call("accept_song", json!({}));
                 }
-                if ui.button("Hear the song").on_hover_text("Plays the changed song from the start, so you can judge it.").clicked() {
-                    self.select(None);
-                    let _ = self.remote.send(Msg::Seek(0));
-                    if !self.playing {
-                        self.toggle_play();
+                let before = self.view.as_ref().is_some_and(|v| v.hearing_before);
+                let mut hear = |st: &mut Self, want_before: bool| {
+                    st.select(None);
+                    if want_before != before && st.builder.jobs.send(crate::builder::Job::HearBefore(want_before)).is_ok() {
+                        st.busy += 1;
                     }
+                    let _ = st.remote.send(Msg::Seek(0));
+                    if !st.playing {
+                        st.toggle_play();
+                    }
+                };
+                if ui.selectable_label(!before, "With the changes").on_hover_text("Plays the changed song from the start, so you can judge it.").clicked() {
+                    hear(self, false);
                 }
+                if ui.selectable_label(before, "Before").on_hover_text("Plays the song as it was before your agent's changes, from the start, to compare.").clicked() {
+                    hear(self, true);
+                }
+                ui.label(RichText::new("Hear it:").weak());
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new(format!("{who}: {what}"))).truncate()).on_hover_text(format!("Changes waiting for you:\n{}", d.changes.join("\n")));
                 });

@@ -46,6 +46,8 @@ pub enum Job {
     Balance,
     /// Put back a built-in part the person had put their own take in place of.
     PutPart { section: String, lane: String },
+    /// While an agent's song change waits: play the song as it was before it (true) or as changed (false).
+    HearBefore(bool),
     /// Puts one part's drums, bass, guitar, keys or lead (its sound and how it plays) in every other part.
     Everywhere { section: String, lane: String },
 }
@@ -519,6 +521,8 @@ pub struct View {
     /// the takes' waveforms on the timeline.
     pub take_env: Option<Arc<Vec<(String, Vec<f32>)>>>,
     pub song_draft: Option<DraftView>,
+    /// The song as it was before the agent's waiting change is what plays (the timeline shows the change).
+    pub hearing_before: bool,
     /// The style asked of the practice drummer, if one was.
     pub practice_style: Option<String>,
     /// The drums of the looping section, for the Drums panel.
@@ -585,7 +589,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, before: false, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.load_history();
         b.run(job_rx);
     })?;
@@ -660,6 +664,8 @@ struct Builder {
     kept_undo: Option<KeepUndo>,
     song_view: Option<(u64, Arc<SongView>)>,
     whole_loops: Option<(u64, Arc<Loops>)>,
+    /// Playing the accepted song instead of the agent's waiting change.
+    before: bool,
     /// The takes' waveforms for the loops they were drawn from (by the loops' address).
     env_cache: Option<(usize, Arc<Vec<(String, Vec<f32>)>>)>,
     /// An answer to send once the screen shows the change (see `look_then`).
@@ -687,7 +693,16 @@ impl Builder {
                 Ok(Job::Quit) | Err(RecvTimeoutError::Disconnected) => return,
                 // Each answer is sent after the window has the new picture, so
                 // the message and what is on screen never disagree.
+                Ok(Job::HearBefore(on)) => {
+                    self.before = on;
+                    self.rev = None;
+                    self.look();
+                    let text = if self.before { "Playing the song as it was before your agent's changes." } else { "Playing the song with your agent's changes." };
+                    self.send(Event::Called { name: "before".into(), text: text.into(), is_error: false });
+                }
                 Ok(Job::Call { name, args, undo }) => {
+                    // Any change by the person: what plays is the song as it is now.
+                    self.before = false;
                     let quiet = matches!(name.as_str(), "set_slider" | "set_option" | "set_mix" | "get_state" | "get_song" | "get_song_events");
                     if !quiet && !self.redos.is_empty() {
                         self.redos.clear();
@@ -1341,7 +1356,24 @@ impl Builder {
                 self.record("the last change to the song (from before you opened it)".into(), None, Step::Song { before: parent, draft: None });
             }
         }
-        let key = if self.whole { format!("{}|song {}", blocks_key(&st), song.as_ref().map(|s| s.rev).unwrap_or(0)) } else { structure_key(&st) };
+        let earlier: Option<song::Song> = if self.before && self.whole {
+            match song::draft::pending(&dir) {
+                Ok(Some((_, Some(mut old)))) if !old.order.is_empty() => {
+                    // Read from its version file: give it the project's folder and played tempos, as a loaded song has.
+                    old.dir = Some(dir.to_path_buf());
+                    old.fill_played_bpm();
+                    Some(old)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if earlier.is_none() {
+            self.before = false;
+        }
+        let played_rev = earlier.as_ref().or(song.as_ref()).map(|s| s.rev).unwrap_or(0);
+        let key = if self.whole { format!("{}|song {}", blocks_key(&st), played_rev) } else { structure_key(&st) };
         let same = key == self.key;
         if std::env::var_os("SJ_TRACE").is_some() {
             eprintln!("look: song rev {:?}, same {same}, key {key}", song.as_ref().map(|s| s.rev));
@@ -1381,7 +1413,7 @@ impl Builder {
             }
         }
         let loops = match (self.whole, &song) {
-            (true, Some(s)) => self.whole_song(s),
+            (true, Some(s)) => self.whole_song(earlier.as_ref().unwrap_or(s)),
             _ => self.ctx.loops(&st),
         };
         let loops = match loops {
@@ -2154,6 +2186,7 @@ impl Builder {
             take_env: None,
             practice_style: st.loop_cfg.style.clone(),
             song_draft,
+            hearing_before: self.before,
             // The selected part's drums, else the first part in the order that has a drummer.
             drums: crate::ui::drums::view_for(
                 song,
