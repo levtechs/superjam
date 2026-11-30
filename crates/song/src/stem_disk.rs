@@ -16,9 +16,9 @@ use std::time::SystemTime;
 const MAGIC: &[u8; 8] = b"SJSTEM1\0";
 const BLOCK: usize = 256;
 /// Most bytes of pieces kept per project; past it the pieces used longest ago go first.
-pub const CAP_BYTES: u64 = 400 << 20;
+pub const CAP_BYTES: u64 = 250 << 20;
 /// Program builds whose pieces are kept (the newest ones); older ones are deleted.
-const KEEP_BUILDS: usize = 2;
+const KEEP_BUILDS: usize = 1;
 
 /// Names this program: its size and modification time, hashed.
 fn build_id() -> &'static str {
@@ -280,7 +280,7 @@ mod tests {
         let d = dir(&root);
         let p = std::sync::Arc::new(piece());
         let size = encode(&p).len() as u64;
-        // Of two older builds' folders, the newer is kept and the older goes.
+        // Other builds' folders go (their pieces are never used by this program).
         let older = d.parent().unwrap().join("0000000000000000");
         let newer = d.parent().unwrap().join("0000000000000001");
         for (f, ago) in [(&older, 200), (&newer, 100)] {
@@ -289,7 +289,7 @@ mod tests {
         }
         store(&d, &[(1, p.clone())], u64::MAX);
         assert!(!older.exists());
-        assert!(newer.exists());
+        assert!(!newer.exists());
         assert!(load(&d, 1).is_some());
         assert!(load(&d, 2).is_none());
         // Damaged: refused and deleted.
