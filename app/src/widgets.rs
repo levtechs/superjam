@@ -231,3 +231,25 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool) -> Respons
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &name));
     resp.on_hover_text(tip)
 }
+
+
+/// A text field that is clicked into selects all its text, so typing replaces it
+/// (a first click otherwise puts the cursor at the end and typing appends).
+pub fn select_all_on_focus(ctx: &egui::Context, r: &egui::Response, text: &str) {
+    if r.gained_focus() {
+        if let Some(mut st) = egui::text_edit::TextEditState::load(ctx, r.id) {
+            let n = text.chars().count();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+            st.store(ctx, r.id);
+        }
+    }
+}
+
+/// Chords typed with spaces and no bar lines ("Em C G D") mean one chord per bar.
+pub fn chords_by_bar(text: &str) -> String {
+    let t = text.trim();
+    if t.contains('|') || t.split_whitespace().count() < 2 {
+        return t.to_string();
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" | ")
+}

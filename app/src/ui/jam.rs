@@ -755,6 +755,7 @@ impl St {
             let text = self.jam.chords.entry(id.clone()).or_insert_with(|| iv.chords.clone());
             // Wraps onto more lines when there are many bars; Enter still finishes the edit.
             let r = ui.add(egui::TextEdit::multiline(text).hint_text("none yet: play chords on top, or type them").desired_rows(1).desired_width(310.0).return_key(None)).on_hover_text(if take.chords_sure >= 0.5 { "One bar between each |. Change them if they are wrong; the bass follows.\nE5 means a power chord (no major or minor)." } else { "A guess: the reading was not sure. One bar between each |; the bass follows.\nE5 means a power chord (no major or minor)." });
+            crate::widgets::select_all_on_focus(ui.ctx(), &r, text);
             let bad_key = egui::Id::new(("chords-unreadable", id.as_str()));
             let mut bad: Option<String> = ui.data(|d| d.get_temp(bad_key));
             if r.changed() {
@@ -773,6 +774,9 @@ impl St {
             if sent.as_deref() == Some(iv.chords.as_str()) {
                 ui.data_mut(|d| d.remove::<String>(sent_key));
             }
+            if r.lost_focus() {
+                *text = crate::widgets::chords_by_bar(text);
+            }
             if r.lost_focus() && *text != iv.chords && sent.as_deref() != Some(text.as_str()) {
                 let chords = text.clone();
                 ui.data_mut(|d| d.insert_temp(sent_key, chords.clone()));
@@ -783,7 +787,7 @@ impl St {
                     }
                     None => {
                         bad = None;
-                        self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: chords changed. The bass follows them."), then_loop.clone());
+                        self.call_undo("set_section", json!({"section": id, "chords": chords}), format!("{name}: the chords are now {chords}. The bass follows them."), then_loop.clone());
                     }
                 }
             } else if !r.has_focus() && !busy && bad.is_none() {
@@ -847,7 +851,7 @@ impl St {
             });
         }
         // What you played, one row each; a part added on top can be taken off again.
-        if iv.takes.len() > 1 {
+        if !iv.takes.is_empty() {
             for (n, (lane, take_id, len)) in iv.takes.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let sung = lane == "voice";

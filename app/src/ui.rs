@@ -922,7 +922,7 @@ impl St {
                         let first = text.lines().find(|l| !l.starts_with("Since your last call") && !l.trim().is_empty()).unwrap_or("").to_string();
                         // Tool answers are written for agents; say these two the way a person would.
                         let first = match (name.as_str(), is_error, self.redoing.take()) {
-                            ("redo", false, Some(w)) => format!("Redone: {w}."),
+                            ("redo", false, Some(w)) => format!("Redone: {}.", w.split(" (back to ").next().unwrap_or(&w)),
                             _ => first,
                         };
                         let first = match (name.as_str(), is_error) {
@@ -1379,7 +1379,11 @@ impl St {
                         Some(name) => (RichText::new(format!("Looping {}", name.strip_prefix("Idea ").map(|r| format!("idea {r}")).unwrap_or_else(|| name.clone()))).color(BRAND).strong(), "Play goes round this part. Click to play the song on through instead."),
                         None => (RichText::new("Song").weak(), "Play plays the song through. Click a part's name in Song (or Loop on an idea) to loop it."),
                     };
-                    if ui.add(egui::Button::new(text).frame(false)).on_hover_text(tip).clicked() && looping.is_some() {
+                    let r = ui.add(egui::Button::new(text).frame(false).truncate());
+                    if r.rect.width() < 150.0 {
+                        ui.add_space(150.0 - r.rect.width());
+                    }
+                    if r.on_hover_text(tip).clicked() && looping.is_some() {
                         self.select(None);
                         self.say("Playing the song on through (the loop is off).", false);
                     }
