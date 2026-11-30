@@ -484,7 +484,14 @@ impl St {
                 (false, _, true) => format!("{title}  {} bars", s.bars),
                 _ => title,
             };
-            lp.with_clip_rect(h).text(h.left_center() + vec2(5.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(11.0), if looped { Color32::from_gray(20) } else { v.text_color() });
+            let shown = lp.with_clip_rect(h).text(h.left_center() + vec2(5.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(11.0), if looped { Color32::from_gray(20) } else { v.text_color() });
+            // A name cut short by the part's width: the whole name on hover.
+            if shown.right() > h.right() && ui.rect_contains_pointer(h) {
+                let ch = if s.chords.trim().is_empty() { String::new() } else { format!("\nChords: {}", s.chords.trim()) };
+                egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), ui.id().with(("part-name-tip", n)), egui::PopupAnchor::Pointer).show(|ui| {
+                    ui.label(format!("{}: {} bars at {:.0} bpm{ch}\nClick to loop it, double-click to open it.", section_label(view, &s.id), s.bars, s.tempo));
+                });
+            }
             lp.line_segment([egui::pos2(x0, rect.top()), egui::pos2(x0, rect.bottom())], Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color));
             if view.song_draft.as_ref().is_some_and(|d| d.sections.contains(&s.id)) {
                 lp.rect_filled(egui::Rect::from_min_max(egui::pos2(x0 + 1.0, rect.top() + name_h - 3.0), egui::pos2(x1 - 1.0, rect.top() + name_h - 1.0)), 0.0, DRAFT);
