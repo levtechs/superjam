@@ -72,6 +72,8 @@ pub struct JamSt {
     pub(crate) scan_all: bool,
     /// Where playing brought back from last time ends on the tape (its "ago" labels would be wrong).
     pub(crate) restored_end: Option<u64>,
+    /// Playing before this point was let go of: it is not saved when the project closes.
+    pub(crate) forget_before: Option<u64>,
     /// Stretches that became ideas: start, end, idea.
     pub kept: Vec<(u64, u64, String)>,
     select: Option<(u64, u64)>,
@@ -123,6 +125,7 @@ impl Default for JamSt {
             found_to: 0,
             scan_all: false,
             restored_end: None,
+            forget_before: None,
             kept: Vec::new(),
             select: None,
             drag_from: None,
@@ -740,11 +743,18 @@ impl St {
                 p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0, v.text_color()));
             }
             let xr = x.min(rect.right()) - 4.0;
-            if xr > rect.left() + 90.0 {
+            if xr > rect.left() + 170.0 {
                 let g = p.layout_no_wrap("from last time".into(), egui::FontId::proportional(10.0), v.text_color());
                 let r = egui::Rect::from_min_size(egui::pos2(xr - g.size().x - 6.0, rect.bottom() - g.size().y - 6.0), g.size() + vec2(6.0, 2.0));
                 p.rect_filled(r, 3.0, Color32::from_black_alpha(170));
                 p.galley(r.min + vec2(3.0, 1.0), g, v.text_color());
+                // Not wanted: let it go, so it does not come back every time the project opens.
+                if self.restored.is_some() {
+                    let br = egui::Rect::from_min_size(egui::pos2(r.left() - 66.0, r.top() - 2.0), vec2(62.0, 18.0));
+                    if ui.put(br, egui::Button::new(RichText::new("Let it go").small())).on_hover_text("This playing from last time is not wanted: it will not come back when the project opens again.").clicked() {
+                        self.let_go_of_restored();
+                    }
+                }
             }
         }
         // Earlier playing is there: say so, and a way back to now.
@@ -1173,7 +1183,7 @@ pub(crate) fn chords_said(name: &str, chords: &str, bars: u32, follow: &[String]
     }
     if bars > 0 && n > bars {
         s.push_str(&format!(
-            " Only the first {bars} of the {n} chords play: {name} is {bars} bars (Length makes it longer)."
+            " Only the first {bars} of the {n} chords fit in {bars} bars (Length, in the part's own panel, makes it longer)."
         ));
     } else if n > 0 && n < bars {
         if bars % n == 0 {
@@ -1227,17 +1237,25 @@ impl St {
             text = text.replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" ");
             r.surrender_focus();
         }
-        if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        let edited_key = egui::Id::new(("chords-edited", id));
+        let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if enter {
             r.surrender_focus();
+        }
+        if r.changed() || enter {
+            ui.data_mut(|d| d.insert_temp(edited_key, true));
         }
         let focused = r.has_focus();
         ui.data_mut(|d| d.insert_temp(focus_key, focused));
         let mut out = None;
         if r.lost_focus() {
+            let edited: bool = ui.data_mut(|d| d.remove_temp::<bool>(edited_key)).unwrap_or(false);
             text = crate::widgets::chords_by_bar(&text);
             if text.trim() == current.trim() {
                 if bad.take().is_some() {
                     self.say("The chords stay as they were.", false);
+                } else if edited {
+                    self.say("Those are already the chords, so nothing changed.", false);
                 }
             } else if refused.as_deref() == Some(text.as_str()) {
                 // Left with the refused entry still in it: it stays, red, until it is fixed or put back.

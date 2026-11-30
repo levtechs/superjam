@@ -944,34 +944,57 @@ impl St {
     /// Writes the playing on the tape since the last keep to the project's `tape/` folder (newest three kept),
     /// when there is any sound in it.
     pub(crate) fn save_tape(&mut self) {
-        self.save_tape_inner();
-        if let Some(old) = self.restored.take() {
-            let _ = std::fs::remove_file(old);
+        // Playing brought back from last time and not touched since keeps its file (and its date).
+        if self.save_tape_inner() {
+            if let Some(old) = self.restored.take() {
+                let _ = std::fs::remove_file(old);
+            }
         }
     }
 
-    fn save_tape_inner(&mut self) {
+    /// Lets go of the playing brought back from last time: it is not saved again and will not come back.
+    pub(crate) fn let_go_of_restored(&mut self) {
+        if let Some(old) = self.restored.take() {
+            let _ = std::fs::remove_file(old);
+        }
+        self.jam.forget_before = self.jam.restored_end.take();
+        self.say("Let go: that playing will not come back next time (it stays on the tape until you close the project).", false);
+    }
+
+    /// True when the old saved playing (if any) is replaced or no longer needed.
+    fn save_tape_inner(&mut self) -> bool {
         let tape = &self.remote.tape;
         let rate = self.remote.rate;
         let (lo, hi) = tape.available();
-        let from = self.jam.kept.iter().map(|k| k.1).max().unwrap_or(0).max(lo);
+        let from = self.jam.kept.iter().map(|k| k.1).max().unwrap_or(0).max(lo).max(self.jam.forget_before.unwrap_or(0));
         if hi <= from + rate as u64 {
-            return;
+            return true;
         }
-        let Some(x) = tape.read(from, hi) else { return };
+        let Some(x) = tape.read(from, hi) else { return true };
         // Only the stretch with sound in it, with half a second either side.
         let loud = |v: &f32| v.abs() >= 0.01;
-        let (Some(a), Some(b)) = (x.iter().position(loud), x.iter().rposition(loud)) else { return };
+        let (Some(a), Some(b)) = (x.iter().position(loud), x.iter().rposition(loud)) else { return true };
         let pad = rate as usize / 2;
         let (a, b) = (a.saturating_sub(pad), (b + pad).min(x.len()));
         if b - a < rate as usize {
-            return;
+            return true;
+        }
+        // What is left is all from last time: leave its file as it is.
+        let restored_end = self.jam.restored_end.filter(|_| self.restored.is_some());
+        if restored_end.is_some_and(|e| from + (b as u64) <= e + rate as u64 / 2) {
+            return false;
         }
         let dir = tape_dir(&self.project);
         if std::fs::create_dir_all(&dir).is_err() {
-            return;
+            return false;
         }
-        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        // When it starts in last time's playing, it keeps last time's date.
+        let old_ms = self.restored.as_ref().and_then(|f| f.file_stem()?.to_str()?.parse::<u128>().ok());
+        let ms = match (restored_end, old_ms) {
+            (Some(e), Some(m)) if from + (a as u64) < e => m,
+            _ => now_ms,
+        };
         let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
         let path = dir.join(format!("{ms}.wav"));
         let tmp = dir.join(format!("{ms}.wav.tmp"));
@@ -982,11 +1005,17 @@ impl St {
             w.finalize().ok()
         });
         if ok.is_some() && std::fs::rename(&tmp, &path).is_ok() {
+            // The restored file may have the same name (same date): it was just replaced, not removed.
+            if self.restored.as_ref() == Some(&path) {
+                self.restored = None;
+            }
             for (old, _) in saved_tapes(&self.project).into_iter().skip(3) {
                 let _ = std::fs::remove_file(old);
             }
+            true
         } else {
             let _ = std::fs::remove_file(&tmp);
+            false
         }
     }
 

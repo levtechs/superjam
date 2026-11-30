@@ -379,6 +379,8 @@ let current = sec.chords.clone();
         ui.horizontal(|ui| {
             ui.label("Add a chord");
             let r = ui.add(egui::TextEdit::singleline(&mut chord_text).id(field_id).desired_width(150.0).hint_text("G6, Am7, Cmaj7 ..."));
+            // Clicking in selects what is there, so typing replaces it (a refused entry is not added to).
+            crate::widgets::select_all_on_focus(ui.ctx(), &r, &chord_text);
             if r.has_focus() {
                 field_keys = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.modifiers.shift));
             }
@@ -412,10 +414,12 @@ let current = sec.chords.clone();
             let mut shown: Vec<String> = Vec::new();
             let mut bad: Option<String> = None;
             let mut cut = 0usize;
+            let mut pct_bars: Vec<usize> = Vec::new();
             if has_bars {
                 let start_bar = place / bar_t;
                 let mut prev_bar: Option<String> = None;
                 for (k, seg) in text.split('|').map(str::trim).filter(|s| !s.is_empty()).enumerate() {
+                    let was_pct = seg == "%";
                     let seg = if seg == "%" {
                         match &prev_bar {
                             Some(p) => p.clone(),
@@ -469,7 +473,10 @@ let current = sec.chords.clone();
                     }
                     // A bar that only rings on reads as a repeat of the bar before.
                     whole_bars.push((b as usize, seg.clone()));
-                    shown.push(seg.clone());
+                    if was_pct {
+                        pct_bars.push(b as usize);
+                    }
+                    shown.push(if was_pct { "%".to_string() } else { seg.clone() });
                     prev_bar = Some(seg);
                 }
             } else {
@@ -514,6 +521,7 @@ let current = sec.chords.clone();
                     self.say(super::jam::chord_refusal(&w), true);
                 }
             } else if !segs.is_empty() {
+                let notes_before = buf.notes.clone();
                 buf.sel.iter_mut().for_each(|x| *x = false);
                 let mut prev: Option<Vec<u8>> = None;
                 for (at, end, c) in &segs {
@@ -586,15 +594,31 @@ let current = sec.chords.clone();
                                 last = b.clone();
                             }
                         }
+                        // A bar typed as % stays % (as in the Chords fields).
+                        for b in &pct_bars {
+                            if *b > 0 && *b < bars.len() && bars[*b] == bars[*b - 1] {
+                                bars[*b] = "%".into();
+                            }
+                        }
                         let text = bars.join(" | ");
                         let mut what = if has_bars { shown.join(" | ") } else { shown.join(" ") };
                         if cut > 0 {
-                            what = format!("{what} (only the chords up to bar {nbars} fit, where the part ends; Length makes it longer)");
+                            what = format!("{what} (only those up to bar {nbars} fit; Length makes the part longer)");
                         }
                         if text != sec.chords || cut > 0 {
                             new_chords = Some((text, what));
                         }
                     }
+                }
+                // The same chords again: nothing to put in, and no Undo step for it.
+                let key = |v: &Vec<WNote>| {
+                    let mut k: Vec<(u64, u64, u8, u8)> = v.iter().map(|n| (n.at, n.len, n.key, n.vel)).collect();
+                    k.sort_unstable();
+                    k
+                };
+                if new_chords.is_none() && key(&notes_before) == key(&buf.notes) && !p.written.is_empty() {
+                    chord_commit = false;
+                    self.say("Those chords are already there, so nothing changed.", false);
                 }
             }
         }
