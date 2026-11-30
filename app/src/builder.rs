@@ -830,8 +830,15 @@ impl Builder {
                     None => { let _ = std::fs::remove_file(&p); }
                 }
             }
-            if let Some(sec) = then_loop {
-                self.set_loop_section(Some(sec));
+            // Undo leaves the loop and playhead where they are; only a loop on a part that the undo
+            // took away moves (to the part the change was about, if it is there).
+            let looped = self.ctx.session.load().ok().and_then(|st| st.loop_cfg.section.clone());
+            if let Some(cur) = looped {
+                let song = song::store::load(&dir).ok().flatten();
+                let has = |id: &str| song.as_ref().is_some_and(|s| s.section(id).is_some());
+                if !has(&cur) {
+                    self.set_loop_section(then_loop.filter(|s| has(s)));
+                }
             }
             return Ok(());
         }
@@ -1113,6 +1120,13 @@ impl Builder {
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let secs = x.l.len() as f64 / render::RATE as f64;
         let mut text = format!("The song is saved as \"{name}\" ({}:{:02}). \"Show the file\" opens its folder.", (secs / 60.0) as u32, (secs % 60.0) as u32);
+        // The file runs on past the last bar while the final notes ring out: say so, or the length looks wrong.
+        if let Ok(perf) = song::perform(&song) {
+            let tail = secs - perf.end_s;
+            if tail >= 1.5 {
+                text.push_str(&format!(" The last {tail:.0} seconds are the final notes ringing out."));
+            }
+        }
         // Say when not everything is in the file.
         if let Some(solo) = st.solo.as_ref().filter(|s| !s.is_empty()) {
             text.push_str(&format!(" Only the {} is in it, because it is soloed.", crate::widgets::target_title(solo).to_lowercase()));

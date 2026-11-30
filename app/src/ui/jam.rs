@@ -862,6 +862,10 @@ impl St {
                         }
                         if ui.add(egui::Button::new(if looped { "Looping" } else { "Loop" }).selected(looped)).on_hover_text(if looped { "Play goes round this idea. Click to play the song on through." } else { "Play goes round this idea, so you can play over it and keep a part on top." }).clicked() {
                             self.toggle_loop(&id);
+                            // Loop means "let me hear it": start playing if it was stopped.
+                            if !looped && !self.playing && !self.preparing() {
+                                self.toggle_play();
+                            }
                         }
                     });
                 });
@@ -895,10 +899,6 @@ fn short(label: &str) -> &str {
 /// The first word in a row of chords that is not a chord, if any.
 /// Bars are separated by |; % repeats the bar before.
 /// Whether the project has no ideas kept from the person's playing.
-pub(crate) fn has_no_ideas(project: &std::path::Path) -> bool {
-    jam::load_ideas(project).is_empty()
-}
-
 pub(crate) fn unreadable_chord(chords: &str) -> Option<String> {
     for bar in chords.split('|') {
         for word in bar.split_whitespace() {

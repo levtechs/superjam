@@ -19,7 +19,8 @@ SONGS = [
     ("bossa", "Demo - Last Tram to Lapa"),
     ("trade", "Demo - Tres Vozes (horns trade solos)"),
 ]
-SKIP = {"renders", "cache", "tmp", "lock", "seen-agent.json", "seen-human.json", "exports"}
+# log.jsonl is how the agent made the song: dozens of lines that mean nothing to a new player.
+SKIP = {"renders", "cache", "tmp", "lock", "seen-agent.json", "seen-human.json", "exports", "log.jsonl"}
 
 # What each effect's card says. The agents wrote their descriptions for other
 # engineers ("bus compression", "260 Hz"); these say the same in a player's words.

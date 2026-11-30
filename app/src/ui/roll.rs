@@ -459,6 +459,15 @@ impl St {
                 let nbars = sec.bars.max(1) as usize;
                 let mut bars = super::song::chord_bars(&sec.chords);
                 bars.truncate(nbars);
+                // A shorter chord list repeats over the part: spell it out bar by bar first, so a
+                // chord typed in one bar changes only that bar.
+                if !bars.is_empty() && bars.len() < nbars {
+                    let n = bars.len();
+                    for i in n..nbars {
+                        let b = bars[i % n].clone();
+                        bars.push(b);
+                    }
+                }
                 let mut at = place;
                 let mut ok = true;
                 for w in names.iter().take(chords.len()) {
@@ -799,7 +808,8 @@ impl St {
             let mut say = if p.written.is_empty() { format!("{name}: the {lane} now plays your notes. Undo goes back to its pattern.") } else { format!("{name}: {lane} notes changed.") };
             let (tool, mut args) = if lane == "bass" { ("set_bass", json!({"section": id, "notes": notes})) } else { ("set_part", json!({"section": id, "part": lane, "notes": notes})) };
             if let Some((chords, typed)) = new_chords.take() {
-                say = format!("{name}: {typed} put in on the {lane}. The part's chords are now {chords}, and the band follows them.");
+                let switched = if p.written.is_empty() { format!(" The {lane} now plays written notes instead of its pattern (Undo goes back).") } else { String::new() };
+                say = format!("{name}: {typed} put in on the {lane}. The part's chords are now {chords}, and the band follows them.{switched}");
                 args["chords"] = json!(chords);
             }
             self.call_with(tool, args, super::Pending { say: Some(say), undo: Some((format!("the {lane} notes in {name}"), Some(id.clone()))) });

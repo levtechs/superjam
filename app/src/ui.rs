@@ -288,8 +288,10 @@ impl App {
     }
 
     fn assemble(builder: Handle, remote: Remote, output: Option<Output>, manual: Option<Core>, audio_note: Option<String>, project: PathBuf, audio: bool) -> Self {
-        // A new project opens on Jam, to catch the first idea; one with a song opens on the song.
-        let song_first = ::song::store::load(&project).ok().flatten().is_some_and(|s| s.sections.len() > 1 || (jam::has_no_ideas(&project) && !s.sections.is_empty()));
+        // A project of ideas opens on Jam, to catch the next one; one with parts beyond the ideas
+        // (a song being arranged) opens on the song.
+        let ideas: std::collections::BTreeSet<String> = ::jam::load_ideas(&project).into_iter().map(|i| i.section).collect();
+        let song_first = ::song::store::load(&project).ok().flatten().is_some_and(|s| s.sections.iter().any(|sec| !ideas.contains(&sec.id)));
         let mut app = Self::assemble_inner(builder, remote, output, manual, audio_note, project, audio);
         if song_first {
             app.show(Tab::Song);
@@ -1618,6 +1620,7 @@ impl St {
                 changed |= ui.selectable_value(&mut self.dry, true, "Without").on_hover_text("The same with every block off, to compare").changed();
                 if changed {
                     self.push_all();
+                    self.say(if self.dry { "Every block is off: this is the band without them. \"With blocks\" puts them back." } else { "Every block is working again." }, false);
                 }
             }
             let drafts = view.blocks().filter(|(_, _, b)| b.draft).count();
@@ -1762,7 +1765,12 @@ impl St {
                         }
                     });
                     let mut on = !off;
-                    if ui.toggle_value(&mut on, "On").on_hover_text("Switch this block off to hear the difference. This is not saved.").changed() {
+                    let toggle = if self.dry {
+                        ui.add_enabled(false, egui::Button::new("Off")).on_disabled_hover_text("All blocks are off (\"Without\" at the top of this panel).")
+                    } else {
+                        ui.toggle_value(&mut on, if off { "Off" } else { "On" }).on_hover_text("Switch this block off to hear the difference. This is not saved.")
+                    };
+                    if toggle.changed() {
                         if on {
                             self.bypassed.remove(&block.id);
                         } else {
