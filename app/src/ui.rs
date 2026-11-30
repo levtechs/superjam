@@ -699,7 +699,7 @@ impl St {
     }
 
     pub(crate) fn call_with(&mut self, name: &str, args: serde_json::Value, pending: Pending) {
-        if self.builder.jobs.send(Job::Call { name: name.to_string(), args }).is_ok() {
+        if self.builder.jobs.send(Job::Call { name: name.to_string(), args, undo: pending.undo.clone() }).is_ok() {
             self.busy += 1;
             self.pending.push_back(pending);
         }
@@ -758,7 +758,7 @@ impl St {
 
     /// Runs a tool for the person and says nothing when it is done (the window already shows it).
     pub(crate) fn call_quiet(&mut self, name: &str, args: serde_json::Value) {
-        let _ = self.builder.jobs.send(Job::Call { name: name.to_string(), args });
+        let _ = self.builder.jobs.send(Job::Call { name: name.to_string(), args, undo: None });
     }
 
     /// Takes back the last thing that can be taken back.
@@ -855,6 +855,10 @@ impl St {
                     if std::mem::take(&mut self.play_when_ready) && !self.playing {
                         self.playing = true;
                         let _ = self.remote.send(Msg::Play(true));
+                        // Replace "it plays as soon as the sounds are ready" now that it does.
+                        if self.status.contains("as soon as") {
+                            self.say("Playing.", false);
+                        }
                     }
                     if std::mem::take(&mut self.rewind) {
                         let _ = self.remote.send(Msg::Seek(self.view_range.0.map(|r| r.0).unwrap_or(0)));
@@ -867,7 +871,7 @@ impl St {
                     self.push_all();
                 }
                 Event::CanRedo(what) => {
-                    self.redo = what.map(|w| self.undid.clone().unwrap_or(w));
+                    self.redo = what;
                 }
                 Event::CanUndo(what) => {
                     self.undo = what.map(|w| (w, None));
@@ -901,20 +905,8 @@ impl St {
                     let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part" | "export");
                     let pending = if own { Pending::default() } else { self.pending.pop_front().unwrap_or_default() };
                     if !is_error {
-                        let can_undo = matches!(name.as_str(), "remove_block" | "reject" | "move_block" | "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_tempo");
-                        if let Some(u) = pending.undo.clone() {
-                            self.undo = Some(u);
-                        } else if can_undo {
-                            self.undo = Some(("the last change".to_string(), None));
-                        } else if name == "undo" || name == "put_part" {
-                            self.undo = None;
-                        }
-                        // A Redo can be undone again, under the same name.
-                        if name == "redo" {
-                            if let Some(w) = self.redoing.clone() {
-                                self.undo = Some((w, None));
-                            }
-                        }
+                        // What Undo and Redo would do next is told by the background thread
+                        // (CanUndo / CanRedo), which keeps the steps.
                     }
                     // Slider and level writes are routine; only say so when they fail.
                     let routine = matches!(name.as_str(), "set_slider" | "set_option" | "set_mix") && pending.say.is_none();
@@ -977,7 +969,7 @@ impl St {
                         // Only after K's own pick; a choice the person made is not questioned.
                         let auto = name == "keep" && !is_error && !self.jam.keep_explicit;
                         let first = if auto && (first.starts_with("Added on top of") || first.starts_with("Kept your") || first.starts_with("Your melody went on top")) {
-                            format!("{first} Meant a new idea? Undo, then K.")
+                            format!("{first} Meant a new idea? Undo, then K (or next time press \"or: as a new idea\").")
                         } else if let (true, true, Some(over)) = (auto, first.starts_with("New idea"), self.jam.keep_over.clone()) {
                             let title = self.view.as_ref().map(|v| Self::section_title(v, &over)).unwrap_or_else(|| over.clone());
                             format!("{first} Meant it on top of {title}? Undo, then K.")
@@ -1980,9 +1972,11 @@ impl St {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.selectable_label(drums_solo, "S").on_hover_text("Solo: hear only the drums. Click again to hear everything.").clicked() {
                         self.set_solo(if drums_solo { "" } else { "drums" });
+                        self.say(if drums_solo { after_solo_text(&view) } else { "Only the drums can be heard. Click S again to hear everything.".to_string() }, false);
                     }
                     if ui.selectable_label(all_muted, "M").on_hover_text("Mute: silence the whole kit. Click again to bring it back.").clicked() {
                         self.set_mute(&drum_buses, !all_muted);
+                        self.say(if all_muted { "Back: the drums." } else { "Muted: the drums. Click M again to bring them back." }, false);
                     }
                     self.group_fader(ui, &view, 0, "drums", "All the drums together, after their blocks. 0 means as the single drums set them.");
                 });

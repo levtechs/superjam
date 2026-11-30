@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 pub enum Job {
     /// Run a tool as the human.
-    Call { name: String, args: Value },
+    Call { name: String, args: Value, undo: Option<(String, Option<String>)> },
     /// Look at the session again now.
     Refresh,
     Quit,
@@ -217,6 +217,28 @@ enum Redo {
     Keep { k: KeepUndo, ideas: Vec<jam::Idea>, loop_after: Option<String> },
     Song { before: u64, rev: u64, loop_after: Option<String> },
     Chains(Vec<(String, Vec<Slot>, Vec<(String, u32)>)>),
+}
+
+/// One thing Undo can take back.
+enum Step {
+    Keep(KeepUndo),
+    /// The song version before the change, and the draft record (accepted-song.json) before
+    /// "Undo song changes", put back when that is undone.
+    Song { before: u64, draft: Option<Option<String>> },
+    /// The blocks of each sound the change touched, as they were before it, and their ids after it.
+    Chains(Vec<(String, Vec<Slot>, Vec<(String, u32)>)>),
+}
+
+struct Undoable {
+    label: String,
+    then_loop: Option<String>,
+    step: Step,
+}
+
+struct Redoable {
+    label: String,
+    then_loop: Option<String>,
+    redo: Redo,
 }
 
 /// What is needed to take back a phrase that was just kept.
@@ -531,7 +553,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_draft: None, undo_keep: None, redo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), kept_undo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.run(job_rx);
     })?;
     Ok(Handle { jobs, events, working, pulse })
@@ -593,14 +615,11 @@ struct Builder {
     whole: bool,
     /// When the song and the ideas were last written.
     stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
-    /// The blocks of each sound the last removal, discard or move changed, as they were before it.
-    undo_chains: Vec<(String, Vec<Slot>, Vec<(String, u32)>)>,
-    /// The song version before the person's last song change, while that can still be taken back.
-    undo_song: Option<u64>,
-    /// The draft record (accepted-song.json) as it was before "Undo song changes", put back when that is undone.
-    undo_draft: Option<Option<String>>,
-    undo_keep: Option<KeepUndo>,
-    redo: Option<Redo>,
+    /// What Undo can take back, newest last, each with its name; and what Redo can bring back.
+    undos: Vec<Undoable>,
+    redos: Vec<Redoable>,
+    /// A keep's undo record, until the keep's answer gives it a name.
+    kept_undo: Option<KeepUndo>,
     song_view: Option<(u64, Arc<SongView>)>,
     whole_loops: Option<(u64, Arc<Loops>)>,
     /// The takes' waveforms for the loops they were drawn from (by the loops' address).
@@ -629,8 +648,10 @@ impl Builder {
                 Ok(Job::Quit) | Err(RecvTimeoutError::Disconnected) => return,
                 // Each answer is sent after the window has the new picture, so
                 // the message and what is on screen never disagree.
-                Ok(Job::Call { name, args }) => {
-                    if !matches!(name.as_str(), "set_slider" | "set_option" | "set_mix" | "get_state" | "get_song" | "get_song_events") && self.redo.take().is_some() {
+                Ok(Job::Call { name, args, undo }) => {
+                    let quiet = matches!(name.as_str(), "set_slider" | "set_option" | "set_mix" | "get_state" | "get_song" | "get_song_events");
+                    if !quiet && !self.redos.is_empty() {
+                        self.redos.clear();
                         self.send(Event::CanRedo(None));
                     }
                     let blocks = matches!(name.as_str(), "remove_block" | "reject" | "move_block");
@@ -641,14 +662,11 @@ impl Builder {
                     let draft_before = if name == "reject_song" { Some(std::fs::read_to_string(song::draft::path(&dir)).ok()) } else { None };
                     let out = sj::tools::call(&mut self.ctx, &name, &args, Some("human".to_string()));
                     if !out.is_error {
-                        if blocks || songs {
-                            self.undo_keep = None;
-                        }
+                        let (label, then_loop) = undo.clone().unwrap_or_else(|| ("the last change".to_string(), None));
                         if let Some(before) = chains_before {
                             if let Ok(after) = self.ctx.session.load() {
                                 let ids = |v: Option<&Vec<Slot>>| v.map(|v| v.iter().map(|s| (s.block.clone(), s.version)).collect::<Vec<_>>()).unwrap_or_default();
-                                self.undo_song = None;
-                                self.undo_chains = before
+                                let changed: Vec<(String, Vec<Slot>, Vec<(String, u32)>)> = before
                                     .into_iter()
                                     .filter(|(t, v)| ids(Some(v)) != ids(after.chains.get(t)))
                                     .map(|(t, v)| {
@@ -656,15 +674,16 @@ impl Builder {
                                         (t, v, now)
                                     })
                                     .collect();
+                                if !changed.is_empty() {
+                                    self.record(label.clone(), then_loop.clone(), Step::Chains(changed));
+                                }
                             }
                         }
                         if songs {
                             let now = song::store::load(&dir).ok().flatten();
                             if let (Some(before), Some(now)) = (song_before, now) {
                                 if now.rev != before {
-                                    self.undo_song = Some(before);
-                                    self.undo_draft = draft_before.clone();
-                                    self.undo_chains.clear();
+                                    self.record(label.clone(), then_loop.clone(), Step::Song { before, draft: draft_before.clone() });
                                 }
                             }
                         }
@@ -685,12 +704,15 @@ impl Builder {
                     self.look_then(Event::Called { name, text: out.text, is_error: out.is_error });
                 }
                 Ok(Job::PutPart { section, lane }) => {
-                    if self.redo.take().is_some() {
+                    if !self.redos.is_empty() {
+                        self.redos.clear();
                         self.send(Event::CanRedo(None));
                     }
+                    let before = song::store::load(&self.ctx.session.dir).ok().flatten().map(|s| s.rev);
                     let r = self.put_part(&section, &lane);
-                    self.undo_keep = None;
-                    self.undo_song = None;
+                    if let (Ok(()), Some(before)) = (&r, before) {
+                        self.record(format!("bringing back the built-in {lane}"), None, Step::Song { before, draft: None });
+                    }
                     let (text, is_error) = match r {
                         Ok(()) => (format!("The built-in {lane} plays in this part again. Your take is still there, on top of it."), false),
                         Err(e) => (format!("Could not bring the built-in {lane} back: {e:#}."), true),
@@ -703,7 +725,7 @@ impl Builder {
                         Ok(()) => ("Undone.".to_string(), false),
                         Err(e) => (format!("Could not undo: {e:#}."), true),
                     };
-                    self.send(Event::CanRedo(self.redo.as_ref().map(|_| "what you undid".to_string())));
+                    self.tell_undo_redo();
                     self.look_then(Event::Called { name: "undo".into(), text, is_error });
                 }
                 Ok(Job::Redo) => {
@@ -712,7 +734,7 @@ impl Builder {
                         Ok(what) => (format!("Redone: {what}."), false),
                         Err(e) => (format!("Could not redo: {e:#}."), true),
                     };
-                    self.send(Event::CanRedo(None));
+                    self.tell_undo_redo();
                     self.look_then(Event::Called { name: "redo".into(), text, is_error });
                 }
                 Ok(Job::Export { path, everything }) => {
@@ -723,7 +745,8 @@ impl Builder {
                     self.send(Event::Called { name: "export".into(), text, is_error });
                 }
                 Ok(Job::Keep(job)) => {
-                    if self.redo.take().is_some() {
+                    if !self.redos.is_empty() {
+                        self.redos.clear();
                         self.send(Event::CanRedo(None));
                     }
                     let from = job.tape_from;
@@ -737,12 +760,14 @@ impl Builder {
                             // A file has no place on the tape.
                             let (a, b) = if file.is_some() { (u64::MAX, u64::MAX) } else { (from + (span.0 * rate) as u64, from + (span.1 * rate) as u64) };
                             self.send(Event::Kept { section, from: a, to: b });
-                            let what = self.undo_keep.as_ref().map(|k| match &k.new_idea {
-                                Some(id) => format!("the new idea {}", id.to_uppercase()),
-                                None if text.contains("as a lead:") => "the lead you just kept".to_string(),
-                                None => format!("the {kind} you just kept"),
-                            });
-                            self.send(Event::CanUndo(what));
+                            if let Some(k) = self.kept_undo.take() {
+                                let what = match &k.new_idea {
+                                    Some(id) => format!("the new idea {}", id.to_uppercase()),
+                                    None if text.contains("as a lead:") => "the lead you just kept".to_string(),
+                                    None => format!("the {kind} you just kept"),
+                                };
+                                self.record(what, None, Step::Keep(k));
+                            }
                             let text = match &file {
                                 Some(name) => format!("From {name}: {}", text),
                                 None => text,
@@ -758,9 +783,13 @@ impl Builder {
                         Err(e) => (format!("Not changed: {e:#}."), true),
                     };
                     if !is_error {
-                        self.redo = None;
-                        self.send(Event::CanRedo(None));
-                        self.send(Event::CanUndo(Some(format!("the new reading of idea {}", section.to_uppercase()))));
+                        if !self.redos.is_empty() {
+                            self.redos.clear();
+                            self.send(Event::CanRedo(None));
+                        }
+                        if let Some(k) = self.kept_undo.take() {
+                            self.record(format!("the new reading of idea {}", section.to_uppercase()), None, Step::Keep(k));
+                        }
                     }
                     self.look();
                     self.send(Event::Called { name: "keep".into(), text, is_error });
@@ -808,83 +837,130 @@ impl Builder {
         });
     }
 
-    fn undo(&mut self, then_loop: Option<String>) -> anyhow::Result<()> {
+    /// Remembers a step Undo can take back, and tells the window its name.
+    fn record(&mut self, label: String, then_loop: Option<String>, step: Step) {
+        self.undos.push(Undoable { label: label.clone(), then_loop, step });
+        if self.undos.len() > 60 {
+            self.undos.remove(0);
+        }
+        self.send(Event::CanUndo(Some(label)));
+    }
+
+    /// Tells the window what Undo and Redo would do next.
+    fn tell_undo_redo(&self) {
+        self.send(Event::CanUndo(self.undos.last().map(|u| u.label.clone())));
+        self.send(Event::CanRedo(self.redos.last().map(|r| r.label.clone())));
+    }
+
+    /// Takes back the newest step; Redo can bring it back.
+    fn undo(&mut self, hint: Option<String>) -> anyhow::Result<()> {
+        let top = self.undos.pop().ok_or_else(|| anyhow::anyhow!("there is nothing more to undo"))?;
+        let then_loop = top.then_loop.clone().or(hint);
+        match self.undo_step(top.step, then_loop.clone()) {
+            Ok(redo) => {
+                self.redos.push(Redoable { label: top.label, then_loop, redo });
+                Ok(())
+            }
+            Err(e) => {
+                // Something changed the song or the blocks since: the older steps are not safe either.
+                self.undos.clear();
+                Err(e)
+            }
+        }
+    }
+
+    fn undo_step(&mut self, step: Step, then_loop: Option<String>) -> anyhow::Result<Redo> {
         let dir = self.ctx.session.dir.clone();
-        if let Some(k) = self.undo_keep.take() {
-            let human = || Some("human".to_string());
-            let now = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
-            anyhow::ensure!(now.rev == k.after, "the song has changed since then");
-            if k.new_idea.is_some() {
-                // Back to what was looping before the idea took over.
-                let back = k.loop_before.clone().unwrap_or_default();
-                self.set_loop_section(k.loop_before.clone());
-                let _ = back;
+        match step {
+            Step::Keep(k) => {
+                let human = || Some("human".to_string());
+                let now = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
+                anyhow::ensure!(now.rev == k.after, "the song has changed since then");
+                if k.new_idea.is_some() {
+                    // Back to what was looping before the idea took over.
+                    self.set_loop_section(k.loop_before.clone());
+                }
+                if k.before > 0 {
+                    let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), human());
+                    anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the song could not be stepped back"));
+                } else if let Some(id) = &k.new_idea {
+                    let out = sj::tools::call(&mut self.ctx, "remove_from_song", &json!({"section": id}), human());
+                    anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the idea could not be removed"));
+                }
+                let ideas_now = jam::load_ideas(&dir);
+                jam::save_ideas(&dir, &k.ideas)?;
+                let loop_after = self.ctx.session.load().ok().and_then(|s| s.loop_cfg.section);
+                Ok(Redo::Keep { ideas: ideas_now, loop_after: k.new_idea.clone().or(loop_after), k })
             }
-            if k.before > 0 {
-                let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), human());
+            Step::Song { before, draft } => {
+                let now = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
+                anyhow::ensure!(now.parent == before, "the song has changed since then");
+                let loop_after = self.ctx.session.load().ok().and_then(|s| s.loop_cfg.section);
+                let rev = now.rev;
+                let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), Some("human".to_string()));
                 anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the song could not be stepped back"));
-            } else if let Some(id) = &k.new_idea {
-                let out = sj::tools::call(&mut self.ctx, "remove_from_song", &json!({"section": id}), human());
-                anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the idea could not be removed"));
-            }
-            let ideas_now = jam::load_ideas(&dir);
-            jam::save_ideas(&dir, &k.ideas)?;
-            let loop_after = self.ctx.session.load().ok().and_then(|s| s.loop_cfg.section);
-            self.redo = Some(Redo::Keep { ideas: ideas_now, loop_after: k.new_idea.clone().or(loop_after), k });
-            return Ok(());
-        }
-        if let Some(before) = self.undo_song.take() {
-            let now = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
-            anyhow::ensure!(now.parent == before, "the song has changed since then");
-            let loop_after = self.ctx.session.load().ok().and_then(|s| s.loop_cfg.section);
-            self.redo = Some(Redo::Song { before, rev: now.rev, loop_after });
-            let out = sj::tools::call(&mut self.ctx, "undo_song", &json!({}), Some("human".to_string()));
-            anyhow::ensure!(!out.is_error, "{}", out.text.lines().next().unwrap_or("the song could not be stepped back"));
-            if let Some(draft) = self.undo_draft.take() {
-                let p = song::draft::path(&dir);
-                match draft {
-                    Some(text) => { let _ = std::fs::write(&p, text); }
-                    None => { let _ = std::fs::remove_file(&p); }
+                if let Some(draft) = draft {
+                    let p = song::draft::path(&dir);
+                    match draft {
+                        Some(text) => {
+                            let _ = std::fs::write(&p, text);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
                 }
-            }
-            // Undo leaves the loop and playhead where they are; only a loop on a part that the undo
-            // took away moves (to the part the change was about, if it is there).
-            let looped = self.ctx.session.load().ok().and_then(|st| st.loop_cfg.section.clone());
-            if let Some(cur) = looped {
-                let song = song::store::load(&dir).ok().flatten();
-                let has = |id: &str| song.as_ref().is_some_and(|s| s.section(id).is_some());
-                if !has(&cur) {
-                    self.set_loop_section(then_loop.filter(|s| has(s)));
+                // Undo leaves the loop and playhead where they are; only a loop on a part that the undo
+                // took away moves (to the part the change was about, if it is there).
+                let looped = self.ctx.session.load().ok().and_then(|st| st.loop_cfg.section.clone());
+                if let Some(cur) = looped {
+                    let song = song::store::load(&dir).ok().flatten();
+                    let has = |id: &str| song.as_ref().is_some_and(|s| s.section(id).is_some());
+                    if !has(&cur) {
+                        self.set_loop_section(then_loop.filter(|s| has(s)));
+                    }
                 }
+                Ok(Redo::Song { before, rev, loop_after })
             }
-            return Ok(());
+            Step::Chains(saved) => {
+                anyhow::ensure!(!saved.is_empty(), "there is nothing to undo");
+                let st = self.ctx.session.load()?;
+                let after: Vec<(String, Vec<Slot>, Vec<(String, u32)>)> = saved
+                    .iter()
+                    .map(|(t, before, _)| (t.clone(), st.chains.get(t).cloned().unwrap_or_default(), before.iter().map(|s| (s.block.clone(), s.version)).collect()))
+                    .collect();
+                self.ctx.session.update(|st| {
+                    for (t, _, now) in &saved {
+                        let cur: Vec<(String, u32)> = st.chains.get(t).map(|v| v.iter().map(|s| (s.block.clone(), s.version)).collect()).unwrap_or_default();
+                        anyhow::ensure!(&cur == now, "the blocks have changed since then");
+                    }
+                    for (t, slots, _) in &saved {
+                        st.chains.insert(t.clone(), slots.clone());
+                    }
+                    Ok(())
+                })?;
+                Ok(Redo::Chains(after))
+            }
         }
-        let saved = std::mem::take(&mut self.undo_chains);
-        anyhow::ensure!(!saved.is_empty(), "there is nothing to undo");
-        if let Ok(st) = self.ctx.session.load() {
-            let after: Vec<(String, Vec<Slot>, Vec<(String, u32)>)> = saved
-                .iter()
-                .map(|(t, before, _)| (t.clone(), st.chains.get(t).cloned().unwrap_or_default(), before.iter().map(|s| (s.block.clone(), s.version)).collect()))
-                .collect();
-            self.redo = Some(Redo::Chains(after));
-        }
-        self.ctx.session.update(|st| {
-            for (t, _, now) in &saved {
-                let cur: Vec<(String, u32)> = st.chains.get(t).map(|v| v.iter().map(|s| (s.block.clone(), s.version)).collect()).unwrap_or_default();
-                anyhow::ensure!(&cur == now, "the blocks have changed since then");
-            }
-            for (t, slots, _) in &saved {
-                st.chains.insert(t.clone(), slots.clone());
-            }
-            Ok(())
-        })?;
-        Ok(())
     }
 
     /// Brings back what Undo just took away, and makes it undoable again.
     fn redo(&mut self) -> anyhow::Result<String> {
+        let top = self.redos.pop().ok_or_else(|| anyhow::anyhow!("there is nothing to redo"))?;
+        match self.redo_step(top.redo) {
+            Ok(step) => {
+                self.undos.push(Undoable { label: top.label.clone(), then_loop: top.then_loop, step });
+                Ok(top.label)
+            }
+            Err(e) => {
+                self.redos.clear();
+                Err(e)
+            }
+        }
+    }
+
+    fn redo_step(&mut self, r: Redo) -> anyhow::Result<Step> {
         let dir = self.ctx.session.dir.clone();
-        let r = self.redo.take().ok_or_else(|| anyhow::anyhow!("there is nothing to redo"))?;
         match r {
             Redo::Keep { k, ideas, loop_after } => {
                 let now = song::store::load(&dir)?.map(|s| s.rev).unwrap_or(0);
@@ -893,13 +969,7 @@ impl Builder {
                 let _ = song::draft::after_change(&dir, now, k.after, "human");
                 jam::save_ideas(&dir, &ideas)?;
                 self.set_loop_section(loop_after);
-                let what = match &k.new_idea {
-                    Some(id) => format!("the new idea {}", id.to_uppercase()),
-                    None => "the take".to_string(),
-                };
-                self.undo_keep = Some(k);
-                self.send(Event::CanUndo(Some(what.clone())));
-                Ok(what)
+                Ok(Step::Keep(k))
             }
             Redo::Song { before, rev, loop_after } => {
                 let now = song::store::load(&dir)?.map(|s| s.rev).unwrap_or(0);
@@ -907,8 +977,7 @@ impl Builder {
                 song::store::restore(&dir, rev)?;
                 let _ = song::draft::after_change(&dir, now, rev, "human");
                 self.set_loop_section(loop_after);
-                self.undo_song = Some(before);
-                Ok("the song change".to_string())
+                Ok(Step::Song { before, draft: None })
             }
             Redo::Chains(after) => {
                 let before_now = self.ctx.session.load()?.chains;
@@ -922,15 +991,15 @@ impl Builder {
                     }
                     Ok(())
                 })?;
-                self.undo_song = None;
-                self.undo_chains = after
-                    .into_iter()
-                    .map(|(t, slots, _)| {
-                        let ids = slots.iter().map(|s| (s.block.clone(), s.version)).collect();
-                        (t.clone(), before_now.get(&t).cloned().unwrap_or_default(), ids)
-                    })
-                    .collect();
-                Ok("the block change".to_string())
+                Ok(Step::Chains(
+                    after
+                        .into_iter()
+                        .map(|(t, slots, _)| {
+                            let ids = slots.iter().map(|s| (s.block.clone(), s.version)).collect();
+                            (t.clone(), before_now.get(&t).cloned().unwrap_or_default(), ids)
+                        })
+                        .collect(),
+                ))
             }
         }
     }
@@ -996,7 +1065,7 @@ impl Builder {
             st.solo = None;
         }
         // Undo works across a restart for the song itself: its versions are on disk.
-        if self.key.is_empty() && self.undo_keep.is_none() && self.undo_song.is_none() && self.undo_chains.is_empty() {
+        if self.key.is_empty() && self.undos.is_empty() {
             // Only for a change made recently (within 6 hours): an older one (an example song, last
             // week's work) is not what the person has in mind when they open the project and press Undo.
             let recent = std::fs::metadata(song::store::current_path(&self.ctx.session.dir))
@@ -1005,8 +1074,7 @@ impl Builder {
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age.as_secs() < 6 * 3600);
             if let Some(parent) = song.as_ref().map(|s| s.parent).filter(|&p| p > 0 && recent) {
-                self.undo_song = Some(parent);
-                self.send(Event::CanUndo(Some("the last change to the song (from before you opened it)".into())));
+                self.record("the last change to the song (from before you opened it)".into(), None, Step::Song { before: parent, draft: None });
             }
         }
         let key = if self.whole { format!("{}|song {}", blocks_key(&st), song.as_ref().map(|s| s.rev).unwrap_or(0)) } else { structure_key(&st) };
@@ -1405,9 +1473,7 @@ impl Builder {
                 let saved = song::store::save(&dir, song, &format!("the human added a {lane} take to {id}"))?;
                 // The person's own change: not a draft waiting for the person.
                 song::draft::after_change(&dir, before, saved.rev, "human")?;
-                self.undo_keep = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before.clone(), new_idea: None, loop_before: None });
-                self.undo_song = None;
-                self.undo_chains.clear();
+                self.kept_undo = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before.clone(), new_idea: None, loop_before: None });
                 if let Some(i) = ideas.iter_mut().find(|i| i.section == id) {
                     i.layers.push(take.clone());
                     // The idea's key is the one its chords were read in.
@@ -1454,9 +1520,7 @@ impl Builder {
                 let song = jam::into_song(cur, sec, &take, genre.as_deref().unwrap_or("rock"));
                 let saved = song::store::save(&dir, song, &format!("the human kept idea {id}"))?;
                 song::draft::after_change(&dir, before, saved.rev, "human")?;
-                self.undo_keep = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before.clone(), new_idea: Some(id.clone()), loop_before: loop_before.clone() });
-                self.undo_song = None;
-                self.undo_chains.clear();
+                self.kept_undo = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before.clone(), new_idea: Some(id.clone()), loop_before: loop_before.clone() });
                 let mut says = take.says();
                 if melody_only {
                     says = says.replacen(&format!(": {}.", take.chords), ". No chords yet, so only the drummer plays along: play chords on top and they are read from that, or type them on the card.", 1);
@@ -1576,9 +1640,7 @@ impl Builder {
         jam::save_ideas(&dir, &ideas)?;
         // The new reading is written to new files, so the old version of the song still fits
         // the old ones: Undo puts the idea back as it was.
-        self.undo_keep = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before, new_idea: None, loop_before: None });
-        self.undo_song = None;
-        self.undo_chains.clear();
+        self.kept_undo = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before, new_idea: None, loop_before: None });
         self.rev = None;
         Ok(says)
     }

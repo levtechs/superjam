@@ -458,6 +458,30 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
             }
         }
     }
+    // Played along, started a bar late: an odd count whose first bar holds no notes (or only a
+    // pickup in its last beat) is the phrase plus an empty bar before it. Keep it from bar two.
+    if opts.bar_line.is_some() && !opts.exact {
+        let bars = k.selection.bars.unwrap_or(0);
+        if let (true, Some(start), Some(g)) = (bars >= 3 && bars % 2 == 1, k.selection.bar_start, k.analysis.grid.as_ref()) {
+            let bpb = opts.beats_per_bar.max(1) as f64;
+            let b0 = g.time_of(start as f64 * bpb);
+            let b1 = g.time_of((start as f64 + 1.0) * bpb);
+            let early: Vec<f64> = k.analysis.onsets.iter().map(|o| o.time).filter(|&t| t >= b0 - 0.04 && t < b1 - 0.04).collect();
+            let pickup = early.iter().all(|&t| t > b1 - g.period * 1.1);
+            if early.is_empty() || (early.len() <= 2 && pickup) {
+                let mut o2 = opts.clone();
+                o2.exact = true;
+                o2.best_pass = false;
+                o2.bar_line = Some(k.offset + b1);
+                let end = k.offset + k.selection.end;
+                if let Ok(t2) = keep(audio, rate, (k.offset + b1 - 0.05, end), &o2, session) {
+                    if t2.bars + 1 == bars {
+                        return Ok(t2);
+                    }
+                }
+            }
+        }
+    }
     // Everything that was selected, as played, so it can be kept again another way.
     let played: Vec<f32> = {
         let a = (k.selection.start * rate as f64).max(0.0) as usize;

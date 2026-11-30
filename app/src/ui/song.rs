@@ -71,7 +71,8 @@ impl St {
         } else {
             let title = self.view.as_ref().map(|v| Self::section_title(v, id)).unwrap_or_else(|| id.to_string());
             self.select(Some(id.to_string()));
-            self.say(format!("Looping {title}. Click its name again to play on through."), false);
+            let hint = if self.playing { "Click its name again to play on through." } else { "Press Space to hear it." };
+            self.say(format!("Looping {title}. {hint}"), false);
         }
     }
 
@@ -180,36 +181,33 @@ impl St {
             let name = section_label(&view, &id);
             let i = song.order.iter().position(|x| *x == id).unwrap_or(0);
             let n = song.order.len();
-            let mut order: Option<(Vec<String>, String)> = None;
+            let mut order: Option<(Vec<String>, String, String)> = None;
+            let can = |how: Arrange| arrange(&song.order, i, how, &name);
+            let _ = n;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{name}:")).color(crate::widgets::BRAND));
+                ui.label(RichText::new(format!("{}:", cap_first(&name))).color(crate::widgets::BRAND));
                 let busy = self.busy();
-                let mut o = song.order.clone();
-                if ui.add_enabled(!busy, egui::Button::new("Repeat it").small()).on_hover_text("Plays this part twice in a row here.").clicked() {
-                    o.insert(i, id.clone());
-                    order = Some((o.clone(), format!("{name} now plays twice in a row here.")));
+                if ui.add_enabled(!busy, egui::Button::new("Repeat it").small()).on_hover_text("Plays this part once more, right after itself.").clicked() {
+                    order = can(Arrange::Repeat);
                 }
-                let mut o = song.order.clone();
-                if ui.add_enabled(!busy && i > 0, egui::Button::new("Move earlier").small()).clicked() {
-                    o.swap(i, i - 1);
-                    order = Some((o.clone(), format!("{name} now comes earlier.")));
+                let earlier = can(Arrange::Earlier);
+                if ui.add_enabled(!busy && earlier.is_some(), egui::Button::new("Move earlier").small()).clicked() {
+                    order = earlier;
                 }
-                let mut o = song.order.clone();
-                if ui.add_enabled(!busy && i + 1 < n, egui::Button::new("Move later").small()).clicked() {
-                    o.swap(i, i + 1);
-                    order = Some((o.clone(), format!("{name} now comes later.")));
+                let later = can(Arrange::Later);
+                if ui.add_enabled(!busy && later.is_some(), egui::Button::new("Move later").small()).clicked() {
+                    order = later;
                 }
-                let mut o = song.order.clone();
-                if ui.add_enabled(!busy && n > 1, egui::Button::new("Take out of the song").small()).on_hover_text("The part itself stays (in Jam); it just is not played here.").clicked() {
-                    o.remove(i);
-                    order = Some((o.clone(), format!("{name} is taken out of the song here. The part itself is still there.")));
+                let out = can(Arrange::Out);
+                if ui.add_enabled(!busy && out.is_some(), egui::Button::new("Take out of the song").small()).on_hover_text("The part itself stays (in Jam); it just is not played here.").clicked() {
+                    order = out;
                 }
                 if ui.add(egui::Button::new("Open it").small()).on_hover_text("Its own panel below: its notes, chords, sounds and takes.").clicked() {
                     self.open_section(&id);
                 }
             });
-            if let Some((o, say)) = order {
-                self.call_undo("set_song", json!({ "order": o }), say, None);
+            if let Some((o, say, label)) = order {
+                self.call_with("set_song", json!({ "order": o }), super::Pending { say: Some(say), undo: Some((label, None)) });
             }
         }
         ui.add_space(2.0);
@@ -633,7 +631,7 @@ impl St {
                             Some(s) => format!("before {}", section_label(view, &s.id)),
                             None => "to the end".to_string(),
                         };
-                        self.call_undo("set_song", json!({ "order": order }), format!("Moved {label} {where_}."), None);
+                        self.call_with("set_song", json!({ "order": order }), super::Pending { say: Some(format!("Moved {label} {where_}.")), undo: Some((format!("moving {label}"), None)) });
                     }
                     return;
                 }
@@ -711,26 +709,14 @@ impl St {
             ui.separator();
             let n = song.order.len();
             if let Some(i) = song.order.iter().position(|x| *x == id) {
-                let mut o = song.order.clone();
-                if i > 0 && ui.button("Move earlier").clicked() {
-                    o.swap(i, i - 1);
-                    act = Some(SecAct::Order(o.clone(), format!("{name} now comes earlier.")));
-                    ui.close();
-                }
-                if i + 1 < n && ui.button("Move later").clicked() {
-                    o.swap(i, i + 1);
-                    act = Some(SecAct::Order(o.clone(), format!("{name} now comes later.")));
-                    ui.close();
-                }
-                if ui.button("Play it twice here").clicked() {
-                    o.insert(i, id.clone());
-                    act = Some(SecAct::Order(o.clone(), format!("{name} now plays twice in a row here.")));
-                    ui.close();
-                }
-                if n > 1 && ui.button("Take out of the song").on_hover_text("The part itself stays (in Jam); it just is not played here.").clicked() {
-                    o.remove(i);
-                    act = Some(SecAct::Order(o.clone(), format!("{name} is taken out of the song here. The part itself is still there.")));
-                    ui.close();
+                let _ = n;
+                for (how, text) in [(Arrange::Earlier, "Move earlier"), (Arrange::Later, "Move later"), (Arrange::Repeat, "Repeat it"), (Arrange::Out, "Take out of the song")] {
+                    if let Some(change) = arrange(&song.order, i, how, &name) {
+                        if ui.button(text).clicked() {
+                            act = Some(SecAct::Order(change.0, change.1, change.2));
+                            ui.close();
+                        }
+                    }
                 }
             }
             let rest: Vec<String> = song.all.iter().filter(|x| !song.order.contains(x)).cloned().collect();
@@ -740,7 +726,8 @@ impl St {
                         if ui.button(section_label(view, x)).clicked() {
                             let mut o = song.order.clone();
                             o.push(x.clone());
-                            act = Some(SecAct::Order(o, format!("{} is added at the end of the song.", section_label(view, x))));
+                            let label = section_label(view, x);
+                            act = Some(SecAct::Order(o, format!("{} is added at the end of the song.", cap_first(&label)), format!("adding {label} at the end")));
                             ui.close();
                         }
                     }
@@ -750,7 +737,7 @@ impl St {
         match act {
             Some(SecAct::Loop(id)) => self.toggle_loop(&id),
             Some(SecAct::Open(id)) => self.open_section(&id),
-            Some(SecAct::Order(order, say)) => self.call_undo("set_song", json!({ "order": order }), say, None),
+            Some(SecAct::Order(order, say, label)) => self.call_with("set_song", json!({ "order": order }), super::Pending { say: Some(say), undo: Some((label, None)) }),
             None => {}
         }
     }
@@ -759,7 +746,82 @@ impl St {
 enum SecAct {
     Loop(String),
     Open(String),
-    Order(Vec<String>, String),
+    /// The new order, what to say and what Undo calls it.
+    Order(Vec<String>, String, String),
+}
+
+/// The arranging moves on one part of the order.
+#[derive(Clone, Copy)]
+pub(super) enum Arrange {
+    Repeat,
+    Earlier,
+    Later,
+    Out,
+}
+
+/// What an arranging move does to the order for the part at place `i`: the new order, what to say
+/// and what Undo calls it (None when it cannot be done there). A move goes past copies of the same
+/// part right beside it, so something on screen really changes.
+pub(super) fn arrange(order: &[String], i: usize, how: Arrange, name: &str) -> Option<(Vec<String>, String, String)> {
+    let id = order.get(i)?.clone();
+    let n = order.len();
+    let cap = cap_first(name);
+    let mut o = order.to_vec();
+    match how {
+        Arrange::Repeat => {
+            o.insert(i, id.clone());
+            let (mut a, mut b) = (i, i);
+            while a > 0 && o[a - 1] == id {
+                a -= 1;
+            }
+            while b + 1 < o.len() && o[b + 1] == id {
+                b += 1;
+            }
+            let c = b - a + 1;
+            let times = if c == 2 { "twice".to_string() } else { format!("{c} times") };
+            Some((o, format!("{cap} now plays {times} in a row here."), format!("repeating {name}")))
+        }
+        Arrange::Earlier => {
+            let mut j = i;
+            while j > 0 && order[j - 1] == id {
+                j -= 1;
+            }
+            if j == 0 {
+                return None;
+            }
+            let x = o.remove(i);
+            o.insert(j - 1, x);
+            Some((o, format!("{cap} now comes earlier."), format!("moving {name} earlier")))
+        }
+        Arrange::Later => {
+            let mut j = i;
+            while j + 1 < n && order[j + 1] == id {
+                j += 1;
+            }
+            if j + 1 >= n {
+                return None;
+            }
+            let x = o.remove(i);
+            o.insert(j + 1, x);
+            Some((o, format!("{cap} now comes later."), format!("moving {name} later")))
+        }
+        Arrange::Out => {
+            if n < 2 {
+                return None;
+            }
+            o.remove(i);
+            Some((o, format!("{cap} is taken out of the song here (the part itself stays, in Jam)."), format!("taking {name} out of the song")))
+        }
+    }
+}
+
+/// The text with its first letter a capital (for a name at the start of a sentence).
+pub(crate) fn cap_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
 }
 
 /// What a part is called on the timeline.
