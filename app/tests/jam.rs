@@ -216,7 +216,7 @@ fn a_phrase_becomes_an_idea_and_a_second_part_goes_on_top() {
     // Stop looping the idea (its Loop button in Jam): the song plays on through.
     h.state_mut().as_mut().unwrap().show(Tab::Jam);
     h.step();
-    h.get_by_label("Loop").click();
+    h.get_by_label("Looping").click();
     h.step();
     wait(&mut h, "the whole song", |a| a.st.view.as_ref().map(|v| v.whole && v.section.is_none()).unwrap_or(false));
     if !app(&h).st.playing {

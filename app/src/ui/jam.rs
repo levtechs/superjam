@@ -740,7 +740,7 @@ impl St {
             for (n, (lane, take_id, len)) in iv.takes.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let sung = lane == "voice";
-                    ui.label(RichText::new(if n == 0 { if sung { "You sang".to_string() } else { "You played".to_string() } } else { format!("On top, {}", n) }).weak());
+                    ui.label(RichText::new(if n == 0 { if sung { "You sang".to_string() } else { "You played".to_string() } } else { "On top".to_string() }).weak());
                     ui.label(RichText::new(if sung && n == 0 { "a voice line" } else { lane.as_str() }).color(crate::widgets::target_colour(lane)));
                     let bars = if (len - len.round()).abs() < 0.05 { format!("{:.0}", len) } else { format!("{:.1}", len) };
                     ui.label(RichText::new(format!("{} bar{}", bars, if (len - 1.0).abs() < 0.05 { "" } else { "s" })).weak().small());
@@ -854,7 +854,7 @@ impl St {
                         if ui.small_button("Open").on_hover_text("Opens this idea in its own tab, for finer work.").clicked() {
                             self.open_section(&id);
                         }
-                        if ui.add(egui::Button::new(RichText::new("Loop").small()).selected(looped)).on_hover_text(if looped { "Play goes round this idea. Click to play the song on through." } else { "Play goes round this idea, so you can play over it and keep a part on top." }).clicked() {
+                        if ui.add(egui::Button::new(if looped { "Looping" } else { "Loop" }).selected(looped)).on_hover_text(if looped { "Play goes round this idea. Click to play the song on through." } else { "Play goes round this idea, so you can play over it and keep a part on top." }).clicked() {
                             self.toggle_loop(&id);
                         }
                     });
