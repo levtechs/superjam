@@ -1266,6 +1266,24 @@ impl Builder {
         // idea's tempo, chords keep their own.
         let alone = job.lead_if_line && job.bar_line.is_none();
         let opts = jam::Options { genre: genre.clone(), known_bpm: if alone { None } else { job.known_bpm }, tighten: job.tighten, bar_line: job.bar_line, ..Default::default() };
+        // The check that the playing really was at the drummer's tempo needs only the audio: read it on
+        // another thread while the keep runs, so a keep over a loop costs about the same as one without.
+        let tempo_read = job.known_bpm.map(|known| {
+            let rate = render::RATE as f64;
+            let a = ((job.rough.0 - 0.3).max(0.0) * rate) as usize;
+            let b = (((job.rough.1 + 0.3) * rate) as usize).min(job.audio.len());
+            let clip: Vec<f32> = if b > a { job.audio[a..b].to_vec() } else { Vec::new() };
+            std::thread::spawn(move || -> Option<f64> {
+                if clip.len() <= render::RATE as usize * 2 {
+                    return None;
+                }
+                let read = analyze::analyze(&clip, render::RATE, &analyze::AnalyzeOptions::default());
+                let grid = read.grid?;
+                let fits = |bpm: f64| [0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
+                let top: Vec<f64> = grid.candidates.iter().take(3).map(|c| c.bpm).collect();
+                (!top.is_empty() && !top.iter().any(|c| fits(*c))).then(|| top[0].round())
+            })
+        });
         let mut take = jam::keep(&job.audio, render::RATE, job.rough, &opts, &dir)?;
         let mut job = job;
         let mut as_lead = false;
@@ -1305,22 +1323,8 @@ impl Builder {
             more = Self::to_bass(&dir, &mut take)?;
         }
         // Kept at the drummer's tempo: check that the playing really was at that tempo.
-        let mut own_tempo: Option<f64> = None;
-        if let Some(known) = job.known_bpm {
-            let rate = render::RATE as f64;
-            let a = ((job.rough.0 - 0.3).max(0.0) * rate) as usize;
-            let b = (((job.rough.1 + 0.3) * rate) as usize).min(job.audio.len());
-            if b > a + render::RATE as usize * 2 {
-                let read = analyze::analyze(&job.audio[a..b], render::RATE, &analyze::AnalyzeOptions::default());
-                if let Some(grid) = read.grid {
-                    let fits = |bpm: f64| [0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
-                    let top: Vec<f64> = grid.candidates.iter().take(3).map(|c| c.bpm).collect();
-                    if !top.is_empty() && !top.iter().any(|c| fits(*c)) {
-                        own_tempo = Some(top[0].round());
-                    }
-                }
-            }
-        }
+        let read_own = tempo_read.and_then(|h| h.join().ok()).flatten();
+        let mut own_tempo: Option<f64> = if job.known_bpm.is_some() { read_own } else { None };
         // A new idea played at its own tempo, not the drummer's: keep it at the tempo it was played
         // (squeezing it into the drummer's smears the chords over the bar lines), and let the
         // practice drummer follow it.
