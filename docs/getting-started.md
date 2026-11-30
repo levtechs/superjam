@@ -125,7 +125,9 @@ Then ask in plain words. Things that work now:
   The agent writes a **block**: one effect with one slider. It appears in the **Blocks** panel as a draft. Move
   the slider, switch **Hear** to **Without** to compare, then **Keep** or **Discard**.
 - "Write a song from idea A: intro, verse, chorus, a bridge, and an ending."
-  A banner says what changed (and warns when new chords go under playing you recorded). **Hear it: Before |
+  A banner says what changed. It warns when the agent's chords are in a key far from the rest of the song, and
+  when new chords go under playing you recorded: then **Play your guitar again over the new chords** loops that
+  part and your next K replaces the old take (Undo brings it back). **Hear it: Before |
   With the changes** plays the song as it was or as changed, from just before the first change, and the Song
   timeline shows the chords of the one you hear. Then **Keep song changes** or **Undo song changes**.
 - "Make a bass line from my guitar take." "Read this recording and tell me the chords."
@@ -192,7 +194,8 @@ They are on the start page under "Songs to open first", and an empty project off
 run the command twice.
 
 Give the song a shape in the Song tab's top row: "Add an intro or outro" puts 4 bars of the first part before
-everything (or of the last part after it), and "Ending" picks how it ends (the last chord rings out, it fades
+everything (an intro can be drums and bass only, or the whole band), or 4 bars of the last part after it, ending
+on the song's home chord. "Ending" picks how it ends (the last chord rings out, it fades
 out, or it stops dead). Click a part's name and use "Name it" to call it intro, verse, chorus, bridge, solo or
 outro (or your own word); an idea keeps its card in Jam under its new name. Undo takes back each of these.
 
@@ -200,7 +203,8 @@ When parts were kept on different days they may not match. The Song tab then say
 at another tempo gets a button that plays it at the song's tempo (recorded playing is stretched without
 changing its pitch, and Undo puts it back exactly), and a part whose chords are not in the song's key is named, with a button that
 moves it (band and recorded playing) by exactly the step that puts it in key. Keys that are the same notes or one
-step apart (E minor and G major, C and G) count as matching.
+step apart (E minor and G major, C and G) count as matching. A part's key is always read from its chords (a riff
+E5 | Am | B5 | E is in E minor), on the idea cards, in the keep line and on the Song tab.
 The **Key** menu in the Song tab's header sets the key the song is in (until then it shows the key most of your
 ideas share, with a question mark); every part is then judged against it. Choosing a key moves nothing.
 
