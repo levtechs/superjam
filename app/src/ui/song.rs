@@ -175,6 +175,43 @@ impl St {
                 ui.label(RichText::new("Pinch to zoom, swipe to scroll. Double-click a part's name to open it, drag it to move it, right-click it for more.").weak().small());
             });
         });
+        // The looping part's arranging moves in plain sight (they are also on its right-click menu).
+        if let Some(id) = view.section.clone().filter(|id| song.order.contains(id)) {
+            let name = section_label(&view, &id);
+            let i = song.order.iter().position(|x| *x == id).unwrap_or(0);
+            let n = song.order.len();
+            let mut order: Option<(Vec<String>, String)> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{name}:")).color(crate::widgets::BRAND));
+                let busy = self.busy();
+                let mut o = song.order.clone();
+                if ui.add_enabled(!busy, egui::Button::new("Repeat it").small()).on_hover_text("Plays this part twice in a row here.").clicked() {
+                    o.insert(i, id.clone());
+                    order = Some((o.clone(), format!("{name} now plays twice in a row here.")));
+                }
+                let mut o = song.order.clone();
+                if ui.add_enabled(!busy && i > 0, egui::Button::new("Move earlier").small()).clicked() {
+                    o.swap(i, i - 1);
+                    order = Some((o.clone(), format!("{name} now comes earlier.")));
+                }
+                let mut o = song.order.clone();
+                if ui.add_enabled(!busy && i + 1 < n, egui::Button::new("Move later").small()).clicked() {
+                    o.swap(i, i + 1);
+                    order = Some((o.clone(), format!("{name} now comes later.")));
+                }
+                let mut o = song.order.clone();
+                if ui.add_enabled(!busy && n > 1, egui::Button::new("Take out of the song").small()).on_hover_text("The part itself stays (in Jam); it just is not played here.").clicked() {
+                    o.remove(i);
+                    order = Some((o.clone(), format!("{name} is taken out of the song here. The part itself is still there.")));
+                }
+                if ui.add(egui::Button::new("Open it").small()).on_hover_text("Its own panel below: its notes, chords, sounds and takes.").clicked() {
+                    self.open_section(&id);
+                }
+            });
+            if let Some((o, say)) = order {
+                self.call_undo("set_song", json!({ "order": o }), say, None);
+            }
+        }
         ui.add_space(2.0);
         self.timeline(ui, &view, &song, None);
     }
@@ -373,7 +410,12 @@ impl St {
             if x1 < lanes.left() || x0 > lanes.right() {
                 continue;
             }
-            let looped = view.section.as_deref() == Some(s.id.as_str());
+            // Only the copy the loop really covers (a part that plays twice loops its first time).
+            let looped = view.section.as_deref() == Some(s.id.as_str())
+                && match view.range {
+                    Some((lo, _)) => ((s.start_s * view.rate as f64) as i64 - lo as i64).abs() < (view.rate as i64 / 10).max(1),
+                    None => true,
+                };
             let r = egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom()));
             if n % 2 == 1 {
                 lp.rect_filled(r, 0.0, Color32::from_white_alpha(5));
