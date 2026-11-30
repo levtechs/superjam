@@ -111,6 +111,12 @@ pub struct St {
     refused: Option<std::time::Instant>,
     /// The saved tape file put back on the tape at open; removed at the next save.
     pub(crate) restored: Option<PathBuf>,
+    /// The minute-by-minute save of unkept playing: when it last ran, how far the tape was, the one being
+    /// written, and this sitting's file.
+    autosave_at: Option<std::time::Instant>,
+    autosave_hi: u64,
+    autosave_rx: Option<std::sync::mpsc::Receiver<TapeOut>>,
+    autosaved: Option<PathBuf>,
     /// The last keep put a mark on the tape (a dropped file does not).
     kept_mark: bool,
     /// The newest request of an agent's `transport` tool that has been carried out.
@@ -381,6 +387,10 @@ impl App {
                 undo_asked: None,
                 refused: None,
             restored: None,
+            autosave_at: None,
+            autosave_hi: 0,
+            autosave_rx: None,
+            autosaved: None,
                 kept_mark: false,
                 seq_done: 0,
                 view_range: (None, false),
@@ -616,6 +626,7 @@ impl App {
         });
         // Drum clicks are sent and tapping ends even when the Drums tab is not shown.
         self.st.drums_after_frame(&ctx);
+        self.st.autosave_tick();
         self.st.playit_window(&ctx);
         self.st.take_window(&ctx);
         self.st.export_window(&ctx);
@@ -662,9 +673,97 @@ fn saved_tapes(project: &std::path::Path) -> Vec<(PathBuf, u128)> {
     v
 }
 
+/// What is written when the tape is saved.
+pub(crate) struct TapeSnap {
+    x: Vec<f32>,
+    /// Tape index of `x[0]`.
+    from: u64,
+    rate: u32,
+    /// Where the playing brought back from last time ends on the tape, while its file is still there.
+    restored_end: Option<u64>,
+    /// When last time's file was saved (its name).
+    old_ms: Option<u128>,
+    dir: PathBuf,
+}
+
+pub(crate) enum TapeOut {
+    /// Nothing worth keeping: an older saved file is not needed either.
+    Nothing,
+    /// Only last time's playing, untouched: its file stays as it is.
+    KeepOld,
+    Wrote(PathBuf),
+    Failed,
+}
+
+/// Writes the unkept playing, long silences shortened, as `<ms>.wav` in the project's tape folder.
+fn write_tape(snap: TapeSnap) -> TapeOut {
+    let TapeSnap { x, from, rate, restored_end, old_ms, dir } = snap;
+    let loud = |v: &f32| v.abs() >= 0.01;
+    let (Some(a), Some(b)) = (x.iter().position(loud), x.iter().rposition(loud)) else { return TapeOut::Nothing };
+    if b - a < rate as usize / 2 {
+        return TapeOut::Nothing;
+    }
+    // What is left is all from last time: leave its file as it is.
+    if restored_end.is_some_and(|e| from + (b as u64) <= e + rate as u64 / 2) {
+        return TapeOut::KeepOld;
+    }
+    let first_at = from + a as u64;
+    // Long silences between phrases are shortened to one second, so a long evening stays small.
+    let pad = rate as usize / 2;
+    let block = (rate / 100).max(1) as usize;
+    let (a, b) = (a.saturating_sub(pad), (b + pad).min(x.len()));
+    // Per 10 ms block: is there sound in it? Then: is there sound within half a second of it?
+    let blocks: Vec<bool> = x[a..b].chunks(block).map(|c| c.iter().any(loud)).collect();
+    let reach = pad / block + 1;
+    let mut sum = vec![0usize; blocks.len() + 1];
+    for (i, l) in blocks.iter().enumerate() {
+        sum[i + 1] = sum[i] + *l as usize;
+    }
+    let mut out: Vec<f32> = Vec::with_capacity(b - a);
+    let mut quiet = 0usize;
+    for (i, c) in x[a..b].chunks(block).enumerate() {
+        let near = sum[(i + reach + 1).min(blocks.len())] > sum[i.saturating_sub(reach)];
+        if near {
+            quiet = 0;
+            out.extend_from_slice(c);
+        } else {
+            quiet += c.len();
+            if quiet <= rate as usize {
+                out.extend_from_slice(c);
+            }
+        }
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return TapeOut::Failed;
+    }
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    // When it starts in last time's playing, it keeps last time's date.
+    let ms = match (restored_end, old_ms) {
+        (Some(e), Some(m)) if first_at < e => m,
+        _ => now_ms,
+    };
+    let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let path = dir.join(format!("{ms}.wav"));
+    let tmp = dir.join(format!("{ms}.wav.tmp"));
+    let ok = hound::WavWriter::create(&tmp, spec).ok().and_then(|mut w| {
+        for v in &out {
+            w.write_sample((v.clamp(-1.0, 1.0) * 32767.0) as i16).ok()?;
+        }
+        w.finalize().ok()
+    });
+    if ok.is_some() && std::fs::rename(&tmp, &path).is_ok() {
+        TapeOut::Wrote(path)
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        TapeOut::Failed
+    }
+}
+
 /// Puts the newest saved tape of a project back on the tape: how long it is and when it was saved.
 fn restore_tape(project: &std::path::Path, core: &mut Core, rate: u32) -> Option<(f64, u128, PathBuf)> {
-    let (file, ms) = saved_tapes(project).into_iter().next()?;
+    let all = saved_tapes(project);
+    let (file, ms) = all.first().cloned()?;
+
     let mut r = hound::WavReader::open(&file).ok()?;
     if r.spec().sample_rate != rate || r.spec().channels != 1 {
         return None;
@@ -679,6 +778,10 @@ fn restore_tape(project: &std::path::Path, core: &mut Core, rate: u32) -> Option
     let keep = (crate::engine::TAPE_SECONDS * rate as f64) as usize;
     let x = if x.len() > keep { &x[x.len() - keep..] } else { &x[..] };
     core.prefill_tape(x);
+    // Each sitting saves what it brought back, so the older files are already inside this one.
+    for (old, _) in all.iter().skip(1) {
+        let _ = std::fs::remove_file(old);
+    }
     Some((x.len() as f64 / rate as f64, ms, file))
 }
 
@@ -971,16 +1074,16 @@ impl St {
         self.say("Let go: that playing will not come back next time (it stays on the tape until you close the project).", false);
     }
 
-    /// True when the old saved playing (if any) is replaced or no longer needed.
-    fn save_tape_inner(&mut self) -> bool {
+    /// The unkept playing on the tape, ready to be written (what was kept already silenced). None: nothing.
+    fn tape_snapshot(&self) -> Option<TapeSnap> {
         let tape = &self.remote.tape;
         let rate = self.remote.rate;
         let (lo, hi) = tape.available();
         let from = lo.max(self.jam.forget_before.unwrap_or(0));
         if hi <= from + rate as u64 {
-            return true;
+            return None;
         }
-        let Some(mut x) = tape.read(from, hi) else { return true };
+        let mut x = tape.read(from, hi)?;
         // Everything on the tape that was not kept: what he kept is silenced here, the rest stays.
         // (A little before and the ring after go with it, so no scrap of a kept phrase comes back.)
         let (before, after) = (rate as u64 / 5, rate as u64 * 4 / 5);
@@ -992,77 +1095,74 @@ impl St {
                 *v = 0.0;
             }
         }
-        let loud = |v: &f32| v.abs() >= 0.01;
-        let (Some(a), Some(b)) = (x.iter().position(loud), x.iter().rposition(loud)) else { return true };
-        if b - a < rate as usize / 2 {
-            return true;
-        }
-        // What is left is all from last time: leave its file as it is.
         let restored_end = self.jam.restored_end.filter(|_| self.restored.is_some());
-        if restored_end.is_some_and(|e| from + (b as u64) <= e + rate as u64 / 2) {
-            return false;
-        }
-        let first_at = from + a as u64;
-        // Long silences between phrases are shortened to one second, so a long evening stays small.
-        let pad = rate as usize / 2;
-        let block = (rate / 100).max(1) as usize;
-        let (a, b) = (a.saturating_sub(pad), (b + pad).min(x.len()));
-        // Per 10 ms block: is there sound in it? Then: is there sound within half a second of it?
-        let blocks: Vec<bool> = x[a..b].chunks(block).map(|c| c.iter().any(loud)).collect();
-        let reach = pad / block + 1;
-        let mut sum = vec![0usize; blocks.len() + 1];
-        for (i, l) in blocks.iter().enumerate() {
-            sum[i + 1] = sum[i] + *l as usize;
-        }
-        let mut out: Vec<f32> = Vec::with_capacity(b - a);
-        let mut quiet = 0usize;
-        for (i, c) in x[a..b].chunks(block).enumerate() {
-            let near = sum[(i + reach + 1).min(blocks.len())] > sum[i.saturating_sub(reach)];
-            if near {
-                quiet = 0;
-                out.extend_from_slice(c);
-            } else {
-                quiet += c.len();
-                if quiet <= rate as usize {
-                    out.extend_from_slice(c);
-                }
-            }
-        }
-        let x = out;
-        let (a, b) = (0usize, x.len());
-        let dir = tape_dir(&self.project);
-        if std::fs::create_dir_all(&dir).is_err() {
-            return false;
-        }
-        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        // When it starts in last time's playing, it keeps last time's date.
         let old_ms = self.restored.as_ref().and_then(|f| f.file_stem()?.to_str()?.parse::<u128>().ok());
-        let ms = match (restored_end, old_ms) {
-            (Some(e), Some(m)) if first_at < e => m,
-            _ => now_ms,
-        };
-        let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-        let path = dir.join(format!("{ms}.wav"));
-        let tmp = dir.join(format!("{ms}.wav.tmp"));
-        let ok = hound::WavWriter::create(&tmp, spec).ok().and_then(|mut w| {
-            for v in &x[a..b] {
-                w.write_sample((v.clamp(-1.0, 1.0) * 32767.0) as i16).ok()?;
-            }
-            w.finalize().ok()
-        });
-        if ok.is_some() && std::fs::rename(&tmp, &path).is_ok() {
-            // The restored file may have the same name (same date): it was just replaced, not removed.
-            if self.restored.as_ref() == Some(&path) {
-                self.restored = None;
-            }
-            for (old, _) in saved_tapes(&self.project).into_iter().skip(3) {
+        Some(TapeSnap { x, from, rate, restored_end, old_ms, dir: tape_dir(&self.project) })
+    }
+
+    /// True when the old saved playing (if any) is replaced or no longer needed.
+    fn save_tape_inner(&mut self) -> bool {
+        let Some(snap) = self.tape_snapshot() else {
+            if let Some(old) = self.autosaved.take() {
                 let _ = std::fs::remove_file(old);
             }
-            true
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            false
+            return true;
+        };
+        match write_tape(snap) {
+            TapeOut::Nothing => {
+                if let Some(old) = self.autosaved.take() {
+                    let _ = std::fs::remove_file(old);
+                }
+                true
+            }
+            TapeOut::KeepOld | TapeOut::Failed => false,
+            TapeOut::Wrote(path) => {
+                // The restored file may have the same name (same date): it was just replaced, not removed.
+                if self.restored.as_ref() == Some(&path) {
+                    self.restored = None;
+                }
+                // This sitting's minute-by-minute copy is replaced by this one.
+                if let Some(old) = self.autosaved.take().filter(|p| *p != path) {
+                    let _ = std::fs::remove_file(old);
+                }
+                for (old, _) in saved_tapes(&self.project).into_iter().skip(3) {
+                    let _ = std::fs::remove_file(old);
+                }
+                true
+            }
         }
+    }
+
+    /// Every minute while there is new playing: the unkept playing is saved, so a crash or a power cut
+    /// does not lose it. Written on its own thread; the window does not wait for it.
+    pub(crate) fn autosave_tick(&mut self) {
+        if let Some(rx) = &self.autosave_rx {
+            match rx.try_recv() {
+                Ok(TapeOut::Wrote(path)) => {
+                    if let Some(old) = self.autosaved.replace(path.clone()).filter(|p| *p != path) {
+                        let _ = std::fs::remove_file(old);
+                    }
+                    self.autosave_rx = None;
+                }
+                Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.autosave_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        let rate = self.remote.rate as u64;
+        let hi = self.remote.tape.available().1;
+        let every = std::env::var("SJ_AUTOSAVE_S").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(60.0);
+        let due = self.autosave_at.is_none_or(|t| t.elapsed().as_secs_f32() >= every);
+        if !due || hi < self.autosave_hi + 2 * rate {
+            return;
+        }
+        self.autosave_at = Some(std::time::Instant::now());
+        self.autosave_hi = hi;
+        let Some(snap) = self.tape_snapshot() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.autosave_rx = Some(rx);
+        let _ = std::thread::Builder::new().name("superjam-tape-save".into()).spawn(move || {
+            let _ = tx.send(write_tape(snap));
+        });
     }
 
     pub fn toggle_play(&mut self) {

@@ -664,7 +664,8 @@ pub fn into_song(song: Option<song::Song>, sec: song::Section, take: &Take, styl
                 None => s.sections.push(sec),
             }
             if !s.order.contains(&id) {
-                s.order.push(id);
+                let at = closing_from(&s.order);
+                s.order.insert(at, id);
             }
             s
         }
@@ -677,6 +678,20 @@ pub fn into_song(song: Option<song::Song>, sec: song::Section, take: &Take, styl
             ..Default::default()
         },
     }
+}
+
+/// Where the song's closing parts begin in its order (an outro, an ending, a coda at the end): a new idea goes
+/// in before them. The end of the order when there are none.
+pub fn closing_from(order: &[String]) -> usize {
+    let closing = |id: &str| {
+        let id = id.to_lowercase();
+        ["outro", "ending", "end", "coda", "fade", "finale"].iter().any(|w| id == *w || id.starts_with(&format!("{w}-")) || id.starts_with(&format!("{w}_")))
+    };
+    let mut at = order.len();
+    while at > 0 && closing(&order[at - 1]) {
+        at -= 1;
+    }
+    at
 }
 
 /// Adds a take to a section that is already playing: a second guitar, a
@@ -740,6 +755,9 @@ pub struct Idea {
     /// Takes added on top later.
     #[serde(default)]
     pub layers: Vec<Take>,
+    /// The letter it got when kept ("a"), kept when it is renamed ("verse").
+    #[serde(default)]
+    pub letter: Option<String>,
 }
 
 /// The ideas kept in a session, oldest first (`ideas.json`).

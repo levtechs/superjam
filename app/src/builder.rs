@@ -1917,7 +1917,7 @@ impl Builder {
                 let id = {
                     // A letter once used (even by a discarded idea) is not used again.
                     let used = jam::load_ideas(&dir);
-                    let taken = |id: &str| cur.as_ref().map(|s| s.sections.iter().any(|x| x.id == id)).unwrap_or(false) || used.iter().any(|i| i.section == id);
+                    let taken = |id: &str| cur.as_ref().map(|s| s.sections.iter().any(|x| x.id == id)).unwrap_or(false) || used.iter().any(|i| i.section == id || i.letter.as_deref() == Some(id));
                     ('a'..='z').map(|c| c.to_string()).find(|id| !taken(id)).unwrap_or_else(|| jam::next_idea_id(cur.as_ref()))
                 };
                 // A sung or single-note line does not say what the chords are, and a guess
@@ -1991,7 +1991,7 @@ impl Builder {
                 }
                 let first = ideas.is_empty();
                 ideas.retain(|i| i.section != id);
-                ideas.push(jam::Idea { section: id.clone(), take, lane, genre, band, layers: vec![] });
+                ideas.push(jam::Idea { section: id.clone(), take, lane, genre, band, layers: vec![], letter: Some(id.clone()) });
                 jam::save_ideas(&dir, &ideas)?;
                 // The first idea becomes the loop, so the groove goes on with the band behind it.
                 // Later ones wait: what plays does not change under the person's hands.

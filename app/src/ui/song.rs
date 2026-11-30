@@ -373,6 +373,10 @@ impl St {
                 ui.menu_button(RichText::new("Name it  \u{23f7}").small(), |ui| {
                     ui.label(RichText::new("Call it:").weak());
                     for n in ["intro", "verse", "chorus", "bridge", "solo", "outro"] {
+                        if id == n {
+                            ui.add_enabled(false, egui::Button::new(format!("{n} (its name now)")));
+                            continue;
+                        }
                         let taken = song.all.iter().any(|x| x == n);
                         let pick = if taken { (2..10).map(|k| format!("{n}-{k}")).find(|c| !song.all.iter().any(|x| x == c)).unwrap_or_else(|| n.to_string()) } else { n.to_string() };
                         if ui.button(&pick).clicked() {
