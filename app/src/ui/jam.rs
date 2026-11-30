@@ -1273,7 +1273,7 @@ impl St {
             ui.add_space(10.0);
             // 1. Listen.
             if !live {
-                if ui.add(big("1.  Listen", true)).on_hover_text("SuperJam hears your guitar or microphone and remembers the last three minutes. macOS asks for microphone permission the first time.").clicked() {
+                if ui.add(big("1.  Listen", true)).on_hover_text("SuperJam hears your guitar or microphone and remembers the last ten minutes. macOS asks for microphone permission the first time.").clicked() {
                     self.listen_switch(true);
                 }
             } else if ui.add(big("1.  Listening", false).selected(true)).on_hover_text("Click to stop listening.").clicked() {
@@ -1296,7 +1296,7 @@ impl St {
                 self.keep_as(false);
             }
             ui.add_space(8.0);
-            ui.label(RichText::new("Everything you play is remembered for three minutes, so there is no record button: play, and keep what was good.").weak());
+            ui.label(RichText::new("Everything you play is remembered for ten minutes, so there is no record button: play, and keep what was good.").weak());
         });
     }
 

@@ -18,7 +18,7 @@ const BACKLOG: usize = 384;
 const CUSHION: usize = 64;
 const N: usize = SOURCES.len();
 /// How much playing the tape remembers.
-pub const TAPE_SECONDS: f64 = 180.0;
+pub const TAPE_SECONDS: f64 = 600.0;
 
 /// A change for the audio thread.
 pub enum Msg {

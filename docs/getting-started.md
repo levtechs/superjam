@@ -66,7 +66,7 @@ is the first thing to fix.
 
 ## 4. Keep what was good
 
-Everything you play is remembered for three minutes on the tape strip in the **Jam** tab. When something was
+Everything you play is remembered for ten minutes on the tape strip in the **Jam** tab. When something was
 good, press **K**. SuperJam finds the last phrase, works out its tempo, key and chords, tightens the timing a
 little, and turns it into **idea A**, looping with a drummer and a bass player.
 

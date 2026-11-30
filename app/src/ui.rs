@@ -1579,7 +1579,7 @@ impl St {
             ui.separator();
             // Catching ideas: Listen, and Keep.
             let live = self.listening();
-            if ui.add(egui::Button::new("Listen").selected(live)).on_hover_text("Hears your instrument through the blocks. Everything you play is remembered for three minutes, so a good phrase can be kept with K.\nIt stays on next time you open SuperJam.\nmacOS asks for microphone permission the first time. Use headphones.").clicked() {
+            if ui.add(egui::Button::new("Listen").selected(live)).on_hover_text("Hears your instrument through the blocks. Everything you play is remembered for ten minutes, so a good phrase can be kept with K.\nIt stays on next time you open SuperJam.\nmacOS asks for microphone permission the first time. Use headphones.").clicked() {
                 self.listen_switch(!live);
             }
             // The meter always takes its room, so switching Listen on does not push the buttons after it.
