@@ -85,7 +85,7 @@ On the idea's card:
   the idea its own tab.
 - Keeping never starts or switches the music by itself. Your first idea becomes the loop; later ones wait until
   you press **Loop** on their card.
-- **Undo** (top left, or Cmd+Z) takes back changes one by one (up to 60), **Redo** brings them back; each says what it took back. After a keep it also puts **Keep as** back, so pressing K again keeps the same phrase the same way.
+- **Undo** (top left, or Cmd+Z) takes back changes one by one (up to 60), **Redo** brings them back; each says what it took back. The history is kept in the project, so Undo still works after you close it and come back. After a keep it also puts **Keep as** back, so pressing K again keeps the same phrase the same way.
 
 ## 5. Shape the drums
 

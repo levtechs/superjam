@@ -215,6 +215,7 @@ pub enum Event {
 }
 
 /// What is needed to bring back what Undo just took away.
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Redo {
     Keep { k: KeepUndo, ideas: Vec<jam::Idea>, loop_after: Option<String> },
     Song { before: u64, rev: u64, loop_after: Option<String> },
@@ -222,6 +223,7 @@ enum Redo {
 }
 
 /// One thing Undo can take back.
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Step {
     Keep(KeepUndo),
     /// The song version before the change, and the draft record (accepted-song.json) before
@@ -231,12 +233,14 @@ enum Step {
     Chains(Vec<(String, Vec<Slot>, Vec<(String, u32)>)>),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Undoable {
     label: String,
     then_loop: Option<String>,
     step: Step,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Redoable {
     label: String,
     then_loop: Option<String>,
@@ -244,6 +248,7 @@ struct Redoable {
 }
 
 /// What is needed to take back a phrase that was just kept.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct KeepUndo {
     /// The song's version before and after the keep (0 before: there was no song).
     before: u64,
@@ -555,7 +560,8 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), kept_undo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        b.load_history();
         b.run(job_rx);
     })?;
     Ok(Handle { jobs, events, working, pulse })
@@ -620,6 +626,8 @@ struct Builder {
     /// What Undo can take back, newest last, each with its name; and what Redo can bring back.
     undos: Vec<Undoable>,
     redos: Vec<Redoable>,
+    /// The undo history as last written to the project folder.
+    history_saved: String,
     /// A keep's undo record, until the keep's answer gives it a name.
     kept_undo: Option<KeepUndo>,
     song_view: Option<(u64, Arc<SongView>)>,
@@ -646,6 +654,7 @@ impl Builder {
     fn run(&mut self, jobs: Receiver<Job>) {
         self.look();
         loop {
+            self.save_history();
             match jobs.recv_timeout(Duration::from_millis(120)) {
                 Ok(Job::Quit) | Err(RecvTimeoutError::Disconnected) => return,
                 // Each answer is sent after the window has the new picture, so
@@ -846,6 +855,48 @@ impl Builder {
             self.undos.remove(0);
         }
         self.send(Event::CanUndo(Some(label)));
+    }
+
+    /// Where the undo history is kept, so Undo still works after the project is closed and opened again.
+    fn history_path(&self) -> PathBuf {
+        self.ctx.session.dir.join("undo.json")
+    }
+
+    /// Writes the undo history to the project folder when it changed.
+    fn save_history(&mut self) {
+        let Ok(text) = serde_json::to_string(&json!({ "undos": &self.undos, "redos": &self.redos })) else {
+            return;
+        };
+        if text == self.history_saved {
+            return;
+        }
+        let path = self.history_path();
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            self.history_saved = text;
+        }
+    }
+
+    /// Reads the undo history the project was last closed with. Each step checks that the song is
+    /// as it left it before it takes anything back, so a change made since (by an agent, say)
+    /// is never undone by mistake.
+    fn load_history(&mut self) {
+        let Ok(text) = std::fs::read_to_string(self.history_path()) else {
+            return;
+        };
+        #[derive(serde::Deserialize)]
+        struct History {
+            #[serde(default)]
+            undos: Vec<Undoable>,
+            #[serde(default)]
+            redos: Vec<Redoable>,
+        }
+        if let Ok(h) = serde_json::from_str::<History>(&text) {
+            self.undos = h.undos;
+            self.redos = h.redos;
+            self.history_saved = text;
+            self.tell_undo_redo();
+        }
     }
 
     /// Tells the window what Undo and Redo would do next.
