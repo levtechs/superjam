@@ -63,6 +63,7 @@ pub fn defs() -> Vec<ToolDef> {
                     "chords": {"type": "string", "description": "One entry per bar separated by '|', e.g. 'E | C#m | A | B'. Several chords in a bar share it evenly ('A B'); '.' holds the previous chord for a beat share ('C#m . . B' = three beats C#m, one B); '%' repeats the previous bar; 'N.C.' is no chord. The bars repeat when the list is shorter than the section. Names: C, Cm, C7, Cmaj7, Cm7, C9, C6, Csus4, Cdim, C5 (power chord), C/G (bass note)..."},
                     "copy_from": {"type": "string", "description": "An existing section id to copy everything from first."},
                     "thin": {"type": "boolean", "description": "With copy_from on a new section: keep only the copy's drums and bass (a quiet intro)."},
+                    "takes_bars": {"type": "number", "description": "With copy_from on a new section: recorded takes play only up to this bar (an outro whose last bars change chords)."},
                     "rename": {"type": "string", "description": "A new id for this section (one word, like verse or chorus-2); the order, the ideas and the loop follow."},
                     "at": {"type": "integer", "description": "For a new section only: its place in the order, 1 for first (default: the end)."}
                 }),
@@ -774,6 +775,18 @@ fn set_section(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)>
             sec.parts.clear();
             sec.takes.clear();
             did.push("kept only its drums and bass".to_string());
+        }
+        // An outro whose last bars change: recorded playing stops before them.
+        if let Some(n) = a.get("takes_bars").and_then(|v| v.as_f64()).filter(|n| *n > 0.0) {
+            let n = n.min(sec.bars as f64);
+            for t in sec.takes.iter_mut().filter(|t| t.at_bar < n) {
+                let len = t.len_bars.unwrap_or(sec.bars as f64 - t.at_bar);
+                t.len_bars = Some(len.min(n - t.at_bar));
+            }
+            sec.takes.retain(|t| t.at_bar < n);
+            if !sec.takes.is_empty() {
+                did.push(format!("recorded playing plays only its first {n} bars"));
+            }
         }
         let copied = if s(a, "copy_from").is_some() { format!("; copied from '{}' ({}; tempo {} bpm kept, set tempo to change it)", s(a, "copy_from").unwrap_or_default(), copied_text(Some(&sec)).trim_start_matches(": "), bpm(sec.tempo)) } else { String::new() };
         song.sections.push(sec);

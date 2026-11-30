@@ -879,6 +879,12 @@ impl St {
         let looped = view.section.as_deref() == Some(id.as_str());
         let name = super::song::idea_title(&id);
         let then_loop = looped.then(|| id.clone());
+        // His playing now under chords in another key: say so here too, with the same two ways out.
+        if let Some(song) = view.song.as_ref() {
+            if let Some(c) = super::song::take_clashes(view, song).into_iter().find(|c| c.id == id) {
+                self.clash_line(ui, &c, 1);
+            }
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Chords").weak());
             if let Some(chords) = self.chords_field(ui, id.clone(), &id, &iv.chords, 310.0, true) {
