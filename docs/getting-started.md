@@ -85,6 +85,9 @@ On the idea's card:
   most with a recording made without the drummer playing, so jam along with the drummer when you can.
 - **Loop** on the card plays just that idea round and round; click it again to play on through. **Open** gives
   the idea its own tab.
+- With three ideas or more, the Jam panel lists them one per line, with the chosen one's card beside the list.
+  Click an idea's name to see its card; the list itself never moves.
+- More chords than the idea has bars: only the first ones play, and the message says how to make it longer.
 - Keeping never starts or switches the music by itself. Your first idea becomes the loop; later ones wait until
   you press **Loop** on their card.
 - **Undo** (top left, or Cmd+Z) takes back changes one by one (up to 60), **Redo** brings them back; each says what it took back. The history is kept in the project, so Undo still works after you close it and come back. After a keep it also puts **Keep as** back, so pressing K again keeps the same phrase the same way.
@@ -139,7 +142,8 @@ The **Song** tab shows the whole song on a timeline: every part, the drums, bass
   - drag on an empty spot to select several, then drag them together; Delete removes them, the arrow keys move
     them (Shift: an octave), Alt turns off the snapping;
   - **type a chord name** (G6, Am7, Bb/D ...) and press Enter: its notes come in at the orange line, selected.
-    Up and Down try other voicings. "G Em C D" puts in one chord per bar. Click an empty spot to move the line;
+    Up and Down try other voicings. "G Em C D" puts in one chord per bar; with bar lines, "C | G Am | F" puts two
+    chords in the second bar. Click an empty spot to move the line;
     typing a letter A to G over the roll starts a chord too. Typed chords also become the part's chords, so the
     bass and the other instruments follow them.
   Changing a note of a pattern writes that instrument out note by note; Undo goes back to the pattern.
@@ -179,7 +183,7 @@ run the command twice.
 
 The **Mixer** has one level for each instrument, plus **Drums** (the whole kit) and **Everything**, in dB: drag a
 level, or click it and type a number. **M** silences
-a row; **S** plays only that row.
+a row; **S** plays only that row. Every Mixer change says what it did, and Undo takes it back.
 
 ## When something is wrong
 
