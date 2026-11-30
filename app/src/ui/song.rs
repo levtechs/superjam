@@ -170,7 +170,7 @@ impl St {
                 if self.tl.px_per_s > 0.0 && ui.small_button("Fit").on_hover_text("Shows the whole song.").clicked() {
                     self.tl = Timeline::default();
                 }
-                ui.label(RichText::new("Pinch to zoom, swipe to scroll. Drag a part's name to move it; right-click it for more.").weak().small());
+                ui.label(RichText::new("Pinch to zoom, swipe to scroll. Double-click a part's name to open it, drag it to move it, right-click it for more.").weak().small());
             });
         });
         ui.add_space(2.0);
@@ -573,10 +573,18 @@ impl St {
                 return;
             }
         }
-        if resp.double_clicked() && in_lanes {
-            if let Some(id) = at.filter(|p| p.y < rect.top() + head).and_then(|p| sec_at(t_of(p.x))) {
-                self.open_section(&id);
-                return;
+        // A second click on the same part's name soon after the first opens it.
+        if resp.clicked() && in_lanes {
+            if let Some((p, id)) = at.filter(|p| p.y < rect.top() + head).and_then(|p| sec_at(t_of(p.x)).map(|id| (p, id))) {
+                let now = ui.input(|i| i.time);
+                let key = egui::Id::new("song-name-click");
+                let last: Option<(f64, egui::Pos2, String)> = ui.data(|d| d.get_temp(key));
+                if resp.double_clicked() || last.as_ref().is_some_and(|(t0, p0, i0)| now - t0 < 0.55 && p0.distance(p) < 8.0 && *i0 == id) {
+                    ui.data_mut(|d| d.remove::<(f64, egui::Pos2, String)>(key));
+                    self.open_section(&id);
+                    return;
+                }
+                ui.data_mut(|d| d.insert_temp(key, (now, p, id)));
             }
         }
         if resp.clicked() && in_lanes {
@@ -719,8 +727,18 @@ pub(super) fn chord_bars(chords: &str) -> Vec<String> {
 
 /// An instrument's name as a person says it.
 /// The instruments offered for a note part on `lane`: what suits the lane first, no bass sounds.
-pub(super) fn lane_instruments(lane: &str) -> Vec<(String, String)> {
+pub(super) fn lane_instruments(lane: &str, project: &std::path::Path) -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = inst::list().into_iter().filter(|(n, _)| n != "bass" && n != "synth-bass").collect();
+    // Sounds made for this project (by the agent, from a description) come first.
+    // New ones the person has not kept yet are offered too, marked as new.
+    let own: Vec<(String, String)> = inst::faust::entries(project)
+        .into_iter()
+        .map(|e| {
+            let m = &e.manifest;
+            let name = if e.draft() { format!("{} (new)", m.name) } else { m.name.clone() };
+            (format!("custom:{}", m.id), format!("{name}: {}", m.description))
+        })
+        .collect();
     all.push(("alto-sax".into(), "an alto saxophone: brighter and higher than the tenor (Db3 to Ab5)".into()));
     all.push(("flugelhorn".into(), "a flugelhorn: a softer, darker trumpet".into()));
     let first: &[&str] = match lane {
@@ -729,10 +747,24 @@ pub(super) fn lane_instruments(lane: &str) -> Vec<(String, String)> {
         _ => &["lead", "trumpet", "flugelhorn", "sax", "alto-sax", "voice"],
     };
     all.sort_by_key(|(n, _)| first.iter().position(|f| f == n).unwrap_or(first.len()));
-    all
+    own.into_iter().chain(all).collect()
+}
+
+/// The name to show for an instrument in a list: a made sound's own name, else the usual title.
+pub(super) fn sound_label(name: &str, about: &str) -> String {
+    if name.starts_with("custom:") {
+        about.split(':').next().unwrap_or(name).trim().to_string()
+    } else {
+        inst_title(name)
+    }
 }
 
 pub(crate) fn inst_title(name: &str) -> String {
+    if let Some(id) = name.strip_prefix("custom:") {
+        let n = id.replace(['-', '_'], " ");
+        let mut c = n.chars();
+        return c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+    }
     match name {
         "keys" => "Electric piano".into(),
         "lead" => "Synth lead".into(),

@@ -846,6 +846,7 @@ impl St {
                     let mut back_to_guitar = false;
                     if name == "keep" {
                         self.jam.keeping = false;
+                        self.jam.last_lead_auto = !is_error && text.contains("so it went on top as a lead");
                         // A lead, a voice or a bass is the exception: the next thing kept is guitar
                         // again unless the person says otherwise.
                         if !is_error && self.jam.lane != 0 && !playit::is_open(ctx) {
@@ -903,8 +904,13 @@ impl St {
                                                 self.jam.lane = lane;
                                                 more = format!(" \"Keep as\" is on {} again.", jam::LANES[lane].1);
                                             }
-                                            self.jam.again_other = !other;
-                                            more.push_str(" K now keeps it the other way.");
+                                            if std::mem::take(&mut self.jam.last_lead_auto) {
+                                                self.jam.again_new = true;
+                                                more.push_str(" K now keeps it as a new idea.");
+                                            } else {
+                                                self.jam.again_other = !other;
+                                                more.push_str(" K now keeps it the other way.");
+                                            }
                                         }
                                     }
                                     match w.strip_prefix("Discarded ").or_else(|| w.strip_prefix("discarded ")) {
@@ -1297,7 +1303,7 @@ impl St {
                 if v.whole {
                     let looping = v.section.as_ref().map(|id| song::section_label(v, id));
                     let (text, tip) = match &looping {
-                        Some(name) => (RichText::new(format!("Looping {name}")).color(BRAND).strong(), "Play goes round this part. Click to play the song on through instead."),
+                        Some(name) => (RichText::new(format!("Looping {}", name.strip_prefix("Idea ").map(|r| format!("idea {r}")).unwrap_or_else(|| name.clone()))).color(BRAND).strong(), "Play goes round this part. Click to play the song on through instead."),
                         None => (RichText::new("Song").weak(), "Play plays the song through. Click a part's name in Song (or Loop on an idea) to loop it."),
                     };
                     if ui.add(egui::Button::new(text).frame(false)).on_hover_text(tip).clicked() && looping.is_some() {

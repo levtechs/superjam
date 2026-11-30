@@ -5,6 +5,7 @@
 
 pub mod acoustic;
 pub mod bass;
+pub mod faust;
 pub mod guitar;
 pub mod keys;
 pub mod lead;
@@ -57,6 +58,22 @@ pub fn list() -> Vec<(String, String)> {
     LIST.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
 }
 
+pub use faust::{cache_key, project, set_project};
+
+/// The built-in instruments and the project's kept ones, for a Sound picker:
+/// ("custom:<id>", "<name>: <description>") after the built-in (name, description).
+/// A project instrument shows with the name and words of its last kept version.
+pub fn list_for(project: &std::path::Path) -> Vec<(String, String)> {
+    let mut v = list();
+    for e in faust::entries(project) {
+        if let Some(m) = e.kept_manifest(project) {
+            let about = if m.description.trim().is_empty() { m.name.clone() } else { format!("{}: {}", m.name, m.description) };
+            v.push((format!("{}{}", faust::PREFIX, m.id), about));
+        }
+    }
+    v
+}
+
 /// Where the sampled instruments live.
 pub fn instruments_dir() -> PathBuf {
     if let Ok(d) = std::env::var("SJ_DATA") {
@@ -71,6 +88,9 @@ pub fn instruments_dir() -> PathBuf {
 /// and "nylon-guitar" are sampled when their FreePats folders are installed
 /// and synthesized otherwise, under the same name.
 pub fn load(name: &str) -> Result<Box<dyn Instrument>> {
+    if let Some(id) = name.trim().to_lowercase().strip_prefix(faust::PREFIX) {
+        return Ok(Box::new(faust::load_named(id.trim())?));
+    }
     Ok(match name.trim().to_lowercase().as_str() {
         "bass" | "electric-bass" | "growlybass" => match bass::Sampled::open(&instruments_dir().join("growlybass")) {
             Ok(b) => Box::new(b),

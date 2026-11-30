@@ -4,6 +4,7 @@
 pub mod ctx;
 pub mod faustdoc;
 pub mod guide;
+pub mod inst_tools;
 pub mod mcp;
 pub mod session;
 pub mod jam_tools;

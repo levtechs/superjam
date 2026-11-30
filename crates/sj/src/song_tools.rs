@@ -108,7 +108,8 @@ pub fn defs() -> Vec<ToolDef> {
                     "octave_jumps": {"type": "boolean"},
                     "octave": {"type": "integer", "description": "Octaves up (1) or down (-1) from where the style sits (around E1 to E3); also moves written notes."},
                     "vel": {"type": "integer", "description": "How hard, 1 to 127 (default 90). Written notes are scaled by vel/90. Changes the tone more than the loudness; for loudness use level_db."},
-                    "level_db": level
+                    "level_db": level,
+                    "chords": {"type": "string", "description": "Optional: the part's chords, changed in the same step (as in set_section), e.g. when the notes now spell other chords."}
                 }),
                 &["section"],
             ),
@@ -125,6 +126,7 @@ pub fn defs() -> Vec<ToolDef> {
                     "notes": notes,
                     "vel": {"type": "integer", "description": "How hard, 1 to 127 (default 90). Written notes are scaled by vel/90. Changes the tone more than the loudness; for loudness use level_db."},
                     "level_db": level,
+                    "chords": {"type": "string", "description": "Optional: the part's chords, changed in the same step (as in set_section), e.g. when the notes now spell other chords."},
                     "octave": {"type": "integer", "description": "Moves the comping up or down by octaves (-2 to 2)."}
                 }),
                 &["section", "part"],
@@ -749,8 +751,22 @@ fn set_drums(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
     Ok((note, "get_song with this section shows the drums as a tab; set_bass so the bass locks to the kick".into()))
 }
 
+/// Optional `chords` given with a part: the part's chords change in the same step.
+fn chords_with(sec: &mut song::Section, a: &Value) -> Result<()> {
+    if let Some(c) = s(a, "chords") {
+        for w in c.split(|ch: char| ch.is_whitespace() || ch == '|') {
+            if !w.is_empty() && w != "%" && w != "-" && song::theory::parse_chord(w).is_err() {
+                bail!("'{w}' in chords is not a chord name");
+            }
+        }
+        sec.chords = c;
+    }
+    Ok(())
+}
+
 fn set_bass(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
     let sec = sec_mut(song, id)?;
+    chords_with(sec, a)?;
     let mut a = a.clone();
     if let Some(st) = s(&a, "style") {
         let styles = band::bass::builtin_styles();
@@ -905,9 +921,14 @@ fn set_part(song: &mut Song, id: &str, a: &Value) -> Result<(String, String)> {
         bail!("part is guitar, keys or lead (drums and bass have their own tools)");
     }
     let sec = sec_mut(song, id)?;
+    chords_with(sec, a)?;
     let mut a = a.clone();
     if let Some(i) = s(&a, "instrument") {
-        if !inst::list().iter().any(|(n, _)| *n == i) && inst::load(&i).is_err() {
+        if i.trim().to_lowercase().starts_with(inst::faust::PREFIX) {
+            if let Err(e) = inst::load(&i) {
+                bail!("{e:#}");
+            }
+        } else if !inst::list().iter().any(|(n, _)| *n == i) && inst::load(&i).is_err() {
             bail!("no instrument '{i}'. Instruments: {}", inst::list().iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
         }
     }

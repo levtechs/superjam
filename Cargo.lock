@@ -1931,6 +1931,9 @@ dependencies = [
  "claxon",
  "hound",
  "kit",
+ "pedal",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

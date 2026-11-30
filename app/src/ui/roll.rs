@@ -88,7 +88,15 @@ impl St {
             lanes.push("takes");
         }
         let lane_key = egui::Id::new(("part-lane", id.as_str()));
+        let want_key = egui::Id::new(("part-lane-want", id.as_str()));
         let mut pick: String = ui.data(|d| d.get_temp::<String>(lane_key)).unwrap_or_default();
+        // A part just added: show it as soon as it is there.
+        if let Some(w) = ui.data(|d| d.get_temp::<String>(want_key)) {
+            if lanes.contains(&w.as_str()) {
+                pick = w;
+                ui.data_mut(|d| d.remove::<String>(want_key));
+            }
+        }
         if !lanes.contains(&pick.as_str()) {
             pick = lanes.iter().find(|l| **l != "drums").or(lanes.first()).map(|s| s.to_string()).unwrap_or_default();
         }
@@ -123,7 +131,7 @@ impl St {
                                 _ => ("set_part", json!({"section": id, "part": "lead", "notes": [{"at": 0, "len": TPQ, "key": 64, "vel": 90}]}), format!("{name}: a lead part with one note to start from. Double-click on its roll to add more.")),
                             };
                             self.call_undo(tool, args, say, Some(id.clone()));
-                            ui.data_mut(|d| d.insert_temp(lane_key, l.to_string()));
+                            ui.data_mut(|d| d.insert_temp(want_key, l.to_string()));
                             ui.close();
                         }
                     }
@@ -219,16 +227,42 @@ impl St {
         ui.horizontal_wrapped(|ui| {
             if lane != "bass" {
                 ui.label(RichText::new("Sound").weak());
-                let list = super::song::lane_instruments(&lane);
-                egui::ComboBox::from_id_salt(("roll-sound", id.as_str(), lane.as_str())).selected_text(super::song::inst_title(&p.instrument)).height(1000.0).show_ui(ui, |ui| {
-                    for (n, about) in list {
-                        if ui.selectable_label(n == p.instrument, super::song::inst_title(&n)).on_hover_text(about).clicked() && n != p.instrument {
-                            let old = super::song::inst_title(&p.instrument);
-                            let new = super::song::inst_title(&n);
+                let list = super::song::lane_instruments(&lane, &self.project);
+                let label_of = |n: &str| list.iter().find(|(m, _)| m == n).map(|(m, a)| super::song::sound_label(m, a)).unwrap_or_else(|| super::song::inst_title(n));
+                let current = label_of(&p.instrument);
+                egui::ComboBox::from_id_salt(("roll-sound", id.as_str(), lane.as_str())).selected_text(current.clone()).height(1000.0).show_ui(ui, |ui| {
+                    let mut own_done = false;
+                    for (n, about) in &list {
+                        if !own_done && !n.starts_with("custom:") {
+                            own_done = true;
+                            if list.iter().any(|(m, _)| m.starts_with("custom:")) {
+                                ui.separator();
+                            }
+                        }
+                        let (n, about) = (n.clone(), about.clone());
+                        if ui.selectable_label(n == p.instrument, super::song::sound_label(&n, &about)).on_hover_text(about).clicked() && n != p.instrument {
+                            let old = current.clone();
+                            let new = label_of(&n);
                             self.call_with("set_part", json!({"section": id, "part": lane, "instrument": n}), super::Pending { say: Some(format!("{name}: the {lane} part is now played on {}.", new.to_lowercase())), undo: Some((format!("the sound of the {lane} in {name} (back to {})", old.to_lowercase()), then_loop.clone())) });
                         }
                     }
+                    ui.separator();
+                    ui.label(RichText::new(format!("A sound that is not here? Ask your agent, e.g.\n\"make a soft, bell-like {lane} sound for {name}\".\nIt shows up at the top of this list.")).weak().small());
                 });
+                // A sound made for this project that nobody has kept yet: keep it, or drop it.
+                if let Some(cid) = p.instrument.strip_prefix("custom:") {
+                    if let Some(e) = inst::faust::entry(&self.project, cid).filter(|e| e.draft()) {
+                        let sname = e.manifest.name.clone();
+                        if ui.add(egui::Button::new(RichText::new("Keep this sound").color(Color32::from_gray(20))).fill(BRAND)).on_hover_text("It is new. Keep it and it stays in this project's Sound lists.").clicked() {
+                            self.call_say("accept_instrument", json!({"id": cid}), format!("Kept the sound \"{sname}\". It is in every part's Sound list now."));
+                        }
+                        if ui.button("Discard it").on_hover_text("Throws the new sound away; this part goes back to its usual sound.").clicked() {
+                            let usual = match lane.as_str() { "guitar" => "guitar", "keys" => "keys", _ => "lead" };
+                            self.call_say("set_part", json!({"section": id, "part": lane, "instrument": usual}), format!("{name}: the {lane} is back on {}.", super::song::inst_title(usual).to_lowercase()));
+                            self.call_say("reject_instrument", json!({"id": cid}), format!("Discarded the sound \"{sname}\"."));
+                        }
+                    }
+                }
             }
             ui.label(RichText::new("Plays").weak());
             let written = !p.written.is_empty();
@@ -352,6 +386,8 @@ impl St {
         .response
         .on_hover_text("Type a chord name and press Enter: its notes come in at the orange line, selected, so you can drag them or stretch them. Several chords at once (\"G Em C D\") go in one per bar. Click an empty spot in the roll to move the line. Typing a letter A to G over the roll starts a chord too.");
         let mut chord_commit = false;
+        // Typed chords also become the part's chords (the band follows them).
+        let mut new_chords: Option<(String, String)> = None;
         if let Some(text) = typed {
             let names: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == '|' || c == ',').filter(|w| !w.is_empty()).collect();
             let mut chords = Vec::new();
@@ -389,6 +425,42 @@ impl St {
                 buf.place = Some(at.min(total_t.saturating_sub(SNAP)));
                 buf.fresh = chords.len() == 1;
                 chord_commit = true;
+                // The same names, bar by bar, into the part's chords.
+                let nbars = sec.bars.max(1) as usize;
+                let mut bars = super::song::chord_bars(&sec.chords);
+                bars.truncate(nbars);
+                let mut at = place;
+                let mut ok = true;
+                for w in names.iter().take(chords.len()) {
+                    if at >= total_t {
+                        break;
+                    }
+                    let bar = (at / bar_t) as usize;
+                    while bars.len() <= bar {
+                        bars.push(String::new());
+                    }
+                    if at % bar_t == 0 {
+                        bars[bar] = w.to_string();
+                    } else {
+                        let first = bars[bar].split_whitespace().next().unwrap_or("").to_string();
+                        if first.is_empty() { ok = false; } else { bars[bar] = format!("{first} {w}"); }
+                    }
+                    at = ((at / bar_t) + 1) * bar_t;
+                }
+                // Bars with nothing yet repeat the bar before; leading empty ones take the first chord.
+                let first_full = bars.iter().find(|b| !b.is_empty()).cloned();
+                if ok {
+                    if let Some(first) = first_full {
+                        let mut last = first;
+                        for b in bars.iter_mut() {
+                            if b.is_empty() { *b = last.clone(); } else { last = b.clone(); }
+                        }
+                        let text = bars.join(" | ");
+                        if text != sec.chords {
+                            new_chords = Some((text, names.join(" ")));
+                        }
+                    }
+                }
             }
         }
         if buf.fresh && (field_keys.0 || field_keys.1) {
@@ -692,9 +764,14 @@ impl St {
             buf.sel = order.iter().map(|x| x.1).collect();
             buf.sent = true;
             let notes: Vec<_> = buf.notes.iter().map(|n| json!({"at": n.at, "len": n.len, "key": n.key, "vel": n.vel})).collect();
-            let name = format!("\"{id}\"");
-            let say = if p.written.is_empty() { format!("{name}: the {lane} is now written out note by note, with your change. Undo goes back to the pattern.") } else { format!("{name}: {lane} notes changed.") };
-            let (tool, args) = if lane == "bass" { ("set_bass", json!({"section": id, "notes": notes})) } else { ("set_part", json!({"section": id, "part": lane, "notes": notes})) };
+            let label = super::song::section_label(view, &id);
+            let name = if label.starts_with("Idea ") { label } else { format!("\"{id}\"") };
+            let mut say = if p.written.is_empty() { format!("{name}: the {lane} now plays your notes. Undo goes back to its pattern.") } else { format!("{name}: {lane} notes changed.") };
+            let (tool, mut args) = if lane == "bass" { ("set_bass", json!({"section": id, "notes": notes})) } else { ("set_part", json!({"section": id, "part": lane, "notes": notes})) };
+            if let Some((chords, typed)) = new_chords.take() {
+                say = format!("{name}: {typed} put in on the {lane}. The part's chords are now {chords}, and the band follows them.");
+                args["chords"] = json!(chords);
+            }
             self.call_with(tool, args, super::Pending { say: Some(say), undo: Some((format!("the {lane} notes in {name}"), Some(id.clone()))) });
         }
         ui.data_mut(|d| d.insert_temp(bkey, buf));

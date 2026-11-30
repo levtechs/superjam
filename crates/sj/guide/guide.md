@@ -347,3 +347,112 @@ How to get a good match:
 What this cannot copy: the player's hands (vibrato, picking, palm muting), a particular guitar's pickups beyond
 what an equaliser can do, the room and microphone of a famous record, and effects (phaser, flanger, delay).
 Results and numbers: `docs/tone-results.md`.
+
+## Making instruments
+
+A project can have instruments of its own, written in Faust from the person's words ("a warm, breathy pad",
+"an 80s brass stab", "a muted funk guitar"). They play song parts like the built-in ones: a part names one
+`"custom:<id>"` (`set_part instrument "custom:soft-saw"`), and a kept one shows in the part's Sound picker.
+
+The contract:
+- One program is one voice. Every sounding note gets its own copy (16 at most; past that the note released
+  longest ago, or else the oldest, is taken over).
+- Controls: `freq = hslider("freq", 440, 20, 20000, 0.01);` (the note in Hz), `gain = hslider("gain", 0.8,
+  0, 1, 0.01);` (how hard it is played), `gate = button("gate");` (1 while the key is down, 0 after). `freq`
+  and `gate` are required, `gain` is recommended. Faust leaves out a control the sound does not use, so use
+  each one.
+- No input. One output (mono, played in the centre) or two (stereo).
+- The release is the program's job: after the gate falls the voice must fall to silence. A voice stops once
+  it stays under -80 dB for 50 ms, and is cut at 4 s.
+- Same notes, same sound: keep the program deterministic (Faust's `no.noise` is; do not seed from time).
+
+Tools: `create_instrument {name, description, code, range?}`, `revise_instrument {id, code?, name?,
+description?, range?}`, `audition_instrument {id, notes?}` (a WAV in `renders/`, measurements and a picture
+against plain tones of the same notes), `list_instruments`, `accept_instrument`, `reject_instrument`. A made
+or revised instrument is a draft until the person keeps it; discarding a revision goes back to the last kept
+version. Name and describe it in the person's words, never in Hz or dB.
+
+Checks before it is kept (failing ones answer with reasons, and nothing is kept):
+- it compiles and has the controls above;
+- it sounds at three pitches across its range (default C2 to C6), each within 25 cents of the asked note
+  (the fundamental is measured, so the strongest partial may be elsewhere);
+- no invalid samples (NaN), and a 4-note chord at full strength peaks under -0.5 dBFS. Aim for -12 to -6:
+  scale the output by about 0.2 for a sustained voice, more for a percussive one;
+- every note is silent within 4 s of its release;
+- one voice costs under 2% of real time.
+
+Workflow: start from the closest program below, change one thing at a time, `audition_instrument` after each
+change and read brightness, attack and sustain against what the words ask for, then let the person listen.
+Put it in a part only when the audition reads right.
+
+### A subtractive synth voice
+
+Two detuned saws through a lowpass that opens with the envelope and with how hard the note is played. Pads,
+basses, leads and brass come from here: a slower attack and longer release for a pad
+(`en.adsr(0.4, 0.5, 0.8, 1.2, gate)`), a fast filter sweep (`1.5 + 8 * env`) for brass, a square
+(`os.square`) and a low cutoff for a hollow tone.
+
+```faust
+import("stdfaust.lib");
+freq = hslider("freq", 440, 20, 20000, 0.01);
+gain = hslider("gain", 0.8, 0, 1, 0.01);
+gate = button("gate");
+env = en.adsr(0.01, 0.25, 0.7, 0.3, gate);
+saws = (os.sawtooth(freq) + os.sawtooth(freq * 1.004)) * 0.5;
+cutoff = min(16000, freq * (1.5 + 5 * env * gain));
+process = saws : fi.lowpass(2, cutoff) : *(env * gain * 0.2);
+```
+
+### A plucked string
+
+Karplus-Strong: a short noise burst through a delay line one period long, fed back through an averaging
+filter. The feedback drops when the key is let go, so the note is damped. A darker burst (lower lowpass) is a
+nylon or muted string; feedback nearer 0.999 rings longer; feedback about 0.97 while held is a palm-muted,
+funky string. The `- 1.5` corrects the pitch for the filter's own delay: keep it. Write the averaging filter
+as a named function (`avg(x) = (x + x') * 0.5;`): `(_ + _') * 0.5` inside `~` does not compile.
+
+```faust
+import("stdfaust.lib");
+freq = hslider("freq", 220, 20, 4000, 0.01);
+gain = hslider("gain", 0.8, 0, 1, 0.01);
+gate = button("gate");
+burst = no.noise * en.ar(0.0005, 0.006, gate) : fi.lowpass(1, 1500 + 8000 * gain);
+fb = select2(gate > 0, 0.9, 0.997) : si.smooth(0.995);
+avg(x) = (x + x') * 0.5;
+string = (+ : de.fdelay(4096, ma.SR / freq - 1.5)) ~ (avg : *(fb));
+process = burst * gain : string : *(0.6);
+```
+
+### An FM electric piano
+
+One sine modulating another at the same pitch gives the bell-like body; a short partial at seven times the
+pitch is the tine's knock. The modulation index falls as the note decays and rises with how hard it is
+played, so loud notes bark. A modulator at `freq * 2` and a slower index envelope gives a brassy FM sound.
+
+```faust
+import("stdfaust.lib");
+freq = hslider("freq", 440, 20, 20000, 0.01);
+gain = hslider("gain", 0.8, 0, 1, 0.01);
+gate = button("gate");
+amp = en.adsre(0.002, 4.0, 0.0, 0.4, gate);
+index = en.adsre(0.001, 0.8, 0.2, 0.4, gate) * (0.5 + 2.5 * gain);
+body = os.osc(freq + index * freq * os.osc(freq));
+tine = os.osc(freq * 7.0) * en.adsre(0.001, 0.08, 0.0, 0.05, gate) * 0.15 * gain;
+process = (body + tine) * amp * gain * 0.2;
+```
+
+### Words to sound
+
+The blocks' advice ("Words to signal") holds; for instruments:
+- warm, dark, mellow: a lower filter cutoff or less modulation; `centroid_hz` falls.
+- bright, brassy, cutting: open the filter, more modulation, a saw or square; `centroid_hz` rises.
+- breathy, airy: add filtered noise (`no.noise : fi.bandpass(1, freq, freq * 4)`) at a low level.
+- punchy, stab: fast attack, short decay, a filter that snaps shut; `attack_ms` small, `sustain_ms` short.
+- soft, pad, swell: slow attack (0.2 to 1 s) and long release; `attack_ms` large.
+- plucky, percussive: no sustain (`en.ar`, or decay to zero), strike brightness with `gain`.
+- fat, wide: more detuned oscillators; stereo by detuning left and right differently (two outputs). `width`
+  rises.
+- muted: a short release and a darker tone; on a string, lower feedback while held.
+- 80s: detuned saws or FM, a little filter envelope.
+- Licences: `en.adsr` is LGPL with an exception, `en.adsre` and `en.ar` are permissive; avoid the GPL
+  functions in `reverbs.lib` and `compressors.lib` (the checks warn).

@@ -159,6 +159,7 @@ pub fn defs() -> Vec<ToolDef> {
     defs.extend(crate::song_tools::defs());
     defs.extend(crate::jam_tools::defs());
     defs.extend(crate::tone_tools::defs());
+    defs.extend(crate::inst_tools::defs());
     defs
 }
 
@@ -314,6 +315,7 @@ fn dispatch(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
         other if crate::song_tools::has(other) => crate::song_tools::call_by(ctx, other, a, who),
         other if crate::jam_tools::has(other) => crate::jam_tools::call(ctx, other, a),
         other if crate::tone_tools::has(other) => crate::tone_tools::call(ctx, other, a),
+        other if crate::inst_tools::has(other) => crate::inst_tools::call(ctx, other, a, who),
         other => bail!("no tool named '{other}'. Tools: {}", defs().iter().map(|d| d.name).collect::<Vec<_>>().join(", ")),
     }
 }

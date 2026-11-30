@@ -89,6 +89,9 @@ pub struct KeepJob {
     pub loop_at: Option<(f64, f64)>,
     /// Set when the sound came from a file, not from the tape: the file's name.
     pub from_file: Option<String>,
+    /// Guitar played over a part that already has guitar: a single-note line goes
+    /// on top of `onto` as a lead, anything else becomes a new idea.
+    pub lead_if_line: bool,
 }
 
 /// "a", "a and b", "a, b and c".
@@ -704,6 +707,7 @@ impl Builder {
                             self.send(Event::Kept { section, from: a, to: b });
                             let what = self.undo_keep.as_ref().map(|k| match &k.new_idea {
                                 Some(id) => format!("the new idea {}", id.to_uppercase()),
+                                None if text.contains("so it went on top as a lead") => "the lead you just kept".to_string(),
                                 None => format!("the {kind} you just kept"),
                             });
                             self.send(Event::CanUndo(what));
@@ -1160,6 +1164,17 @@ impl Builder {
         let opts = jam::Options { genre: genre.clone(), known_bpm: job.known_bpm, tighten: job.tighten, bar_line: job.bar_line, ..Default::default() };
         let mut take = jam::keep(&job.audio, render::RATE, job.rough, &opts, &dir)?;
         let span = (take.from_s, take.to_s);
+        let mut job = job;
+        let mut as_lead = false;
+        if job.lead_if_line {
+            if take.single_line {
+                job.lane = "lead".into();
+                as_lead = true;
+            } else {
+                job.onto = None;
+                job.loop_at = None;
+            }
+        }
         let lane = job.lane.clone();
         // A take played over a loop may have started at any of its bars; turn
         // it so that it sits where it was played.
@@ -1174,6 +1189,9 @@ impl Builder {
         let mut more = String::new();
         if lane == "bass" {
             more = Self::to_bass(&dir, &mut take)?;
+        }
+        if as_lead {
+            more = format!("It was a single-note line, so it went on top as a lead. {more}");
         }
         // Kept at the drummer's tempo: check that the playing really was at that tempo.
         let mut own_tempo: Option<f64> = None;
@@ -1695,6 +1713,12 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
         "accept_song" => "kept the song changes".to_string(),
         "reject_song" => "undid the song changes".to_string(),
         "set_tempo" => "changed the tempo".to_string(),
+        "create_instrument" => "made a new sound: pick it at the top of a part's Sound list to try it, then keep it".to_string(),
+        "revise_instrument" => "changed a sound it made".to_string(),
+        "accept_instrument" => "kept a made sound".to_string(),
+        "reject_instrument" => "discarded a made sound".to_string(),
+        "audition_instrument" => "tried out a made sound".to_string(),
+        "list_instruments" => "looked through the sounds".to_string(),
         "read_recording" => "read a recording".to_string(),
         "keep_phrase" => "kept a phrase from a recording".to_string(),
         "bass_from_take" => "made a bass part from a guitar take".to_string(),

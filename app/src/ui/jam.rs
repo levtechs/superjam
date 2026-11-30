@@ -40,6 +40,10 @@ pub struct JamSt {
     pub last_keep: Option<(usize, bool)>,
     /// After such an Undo: the next keep goes the other way from the usual, as the undone one did.
     pub again_other: bool,
+    /// After Undo of a melody that went on top as a lead by itself: K makes it a new idea.
+    pub again_new: bool,
+    /// The last keep was a melody put on top as a lead by itself.
+    pub last_lead_auto: bool,
     /// The stretch of the tape that Undo just gave back: the flip is for that phrase only.
     pub again_for: Option<(u64, u64)>,
     pub lane: usize,
@@ -79,6 +83,8 @@ impl Default for JamSt {
             learning: None,
             last_keep: None,
             again_other: false,
+            again_new: false,
+            last_lead_auto: false,
             again_for: None,
             lane: 0,
             genre: 0,
@@ -239,6 +245,7 @@ impl St {
             return;
         }
         let flip = std::mem::take(&mut self.jam.again_other);
+        let force_new = std::mem::take(&mut self.jam.again_new);
         let flip_for = self.jam.again_for.take();
         let Some(view) = self.view.clone() else { return };
         let rate = self.remote.rate as f64;
@@ -269,6 +276,7 @@ impl St {
             (b.min(kb)).saturating_sub(a.max(ka)) * 2 > len
         });
         let other = other || (flip && same);
+        let force_new = force_new && same;
         self.jam.last_keep = Some((self.jam.lane, other));
         let a = a.max(lo);
         let from = a.saturating_sub((2.0 * rate) as u64).max(lo);
@@ -307,13 +315,21 @@ impl St {
         // On top of the looping part only when it fits there (see `keep_target`).
         let lane = LANES[self.jam.lane.min(LANES.len() - 1)].0;
         let fits = onto.as_ref().is_some_and(|s| lane != "guitar" || !section_has_take(&view, s, lane));
+        let mut lead_if_line = false;
         let (known_bpm, bar_line, onto, loop_at) = match (learning, other, onto.is_some(), view.section.clone()) {
+            // The melody that went on top by itself, taken back: now a new idea.
+            (None, _, true, _) if force_new => (known_bpm, bar_line, None, None),
             // Played along with the part: its tempo and bar lines are known.
             (Some(_), _, true, _) => (known_bpm, bar_line, onto, loop_at),
             // Played with the loop stopped: it still goes on the part, at the part's tempo, starting on its first note.
             (Some(part), _, false, _) => (Some(view.bpm), None, Some(part), None),
             // Played along: on top when it fits, else a new idea at the loop's tempo; `other` swaps the two.
-            (None, false, true, _) if !fits => (known_bpm, bar_line, None, None),
+            // Guitar over a part that already has guitar: a melody goes on top as a lead,
+            // chords become a new idea (decided once it has been read).
+            (None, false, true, _) if !fits => {
+                lead_if_line = true;
+                (known_bpm, bar_line, onto, loop_at)
+            }
             (None, true, true, _) if !fits => (known_bpm, bar_line, onto, loop_at),
             (None, true, true, _) => (known_bpm, bar_line, None, None),
             // A lead, voice or bass played alone while an idea is selected goes on that idea, at its
@@ -338,6 +354,7 @@ impl St {
             onto,
             loop_at,
             from_file: None,
+            lead_if_line,
         };
         if self.builder.jobs.send(Job::Keep(Box::new(job))).is_ok() {
             self.busy += 1;
@@ -380,6 +397,7 @@ impl St {
             onto: None,
             loop_at: None,
             from_file: Some(name.clone()),
+            lead_if_line: false,
         };
         if self.builder.jobs.send(Job::Keep(Box::new(job))).is_ok() {
             self.busy += 1;
@@ -439,20 +457,24 @@ impl St {
                 // After an Undo of a keep that went the other way, K goes that way again.
                 let flip = self.jam.again_other;
                 let target = if flip { if usual.is_some() { None } else { selected.clone() } } else { usual };
+                // Guitar over a looping part that already has guitar: decided once it is read.
+                let smart = !flip && lane == "guitar" && target.is_none() && self.playing && selected.is_some();
                 let label = match (self.jam.keeping, lane, &target) {
                     (true, _, _) => "Keeping…".to_string(),
+                    (false, "guitar", None) if smart => "Keep  (K)".to_string(),
                     (false, "guitar", Some(id)) => format!("Keep on {}  (K)", self.keep_name(id)),
                     (false, "guitar", None) => "Keep as new idea  (K)".to_string(),
                     (false, l, Some(id)) => format!("Keep {l} on {}  (K)", self.keep_name(id)),
                     (false, l, None) => format!("Keep {l} as new idea  (K)"),
                 };
                 let b = egui::Button::new(RichText::new(label).strong().color(Color32::from_gray(20))).fill(BRAND).min_size(vec2(96.0, 24.0));
-                let what = match (self.jam.select.is_some(), target.is_some()) {
+                let smart_what = selected.as_ref().map(|id| format!("Chords become a new idea. A single-note melody goes on top of {} as a lead.\nDrag on the tape to mark another stretch.", self.keep_name(id))).unwrap_or_default();
+                let what = if smart { smart_what.as_str() } else { match (self.jam.select.is_some(), target.is_some()) {
                     (true, true) => "Keeps the stretch you marked, on top of the idea that is looping.",
                     (true, false) => "Keeps the stretch you marked as an idea of its own.",
                     (false, true) => "Keeps the last phrase you played, on top of the idea that is looping.\nDrag on the tape to mark another stretch.",
                     (false, false) => "Keeps the last phrase you played as an idea of its own.\nDrag on the tape to mark another stretch. Play along with a looping idea to add to it.",
-                };
+                } };
                 if ui.add_enabled(!self.jam.keeping, b).on_hover_text(what).clicked() {
                     self.keep_now();
                 }

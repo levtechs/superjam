@@ -99,6 +99,8 @@ pub fn load_loops(spec: &LoopSpec) -> Result<Arc<Loops>> {
 
 impl Ctx {
     pub fn new(session: Session) -> Self {
+        // Song parts may name the project's own instruments ("custom:<id>").
+        inst::set_project(Some(session.dir.clone()));
         Self { session, loops: None, defs: HashMap::new() }
     }
 

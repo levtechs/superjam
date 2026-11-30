@@ -303,11 +303,13 @@ fn rel(t: f64, origin: f64) -> i64 {
 fn instrument(name: &str) -> Result<Arc<dyn inst::Instrument>> {
     static INSTS: OnceLock<std::sync::Mutex<BTreeMap<String, Arc<dyn inst::Instrument>>>> = OnceLock::new();
     let m = INSTS.get_or_init(Default::default);
-    if let Some(i) = m.lock().unwrap().get(name) {
+    // A project instrument ("custom:<id>") is keyed by its project and version too.
+    let key = inst::cache_key(name);
+    if let Some(i) = m.lock().unwrap().get(&key) {
         return Ok(i.clone());
     }
     let i: Arc<dyn inst::Instrument> = Arc::from(inst::load(name)?);
-    m.lock().unwrap().insert(name.to_string(), i.clone());
+    m.lock().unwrap().insert(key, i.clone());
     Ok(i)
 }
 
@@ -475,7 +477,7 @@ pub fn stems_cached_in(song: &Song, perf: &Performance, rate: u32, cache: &mut S
                 }
                 Job::Voice { voice, inst, notes } => {
                     // The lane decides the doubled guitar, the level comes with the voice.
-                    (lane_of(voice), voice_db(voice).to_bits(), inst).hash(&mut hs);
+                    (lane_of(voice), voice_db(voice).to_bits(), inst::cache_key(inst)).hash(&mut hs);
                     for nt in notes {
                         (nt.start_s.to_bits(), nt.dur_s.to_bits(), nt.key, nt.vel).hash(&mut hs);
                         end = end.max(nt.start_s + nt.dur_s);
