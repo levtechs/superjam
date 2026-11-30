@@ -550,6 +550,13 @@ impl App {
             return;
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.st.toolbar(ui));
+        if self.st.jam.replace_take.is_some() {
+            if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.st.cancel_record_again();
+            } else {
+                egui::Panel::top("record-again").show(ui, |ui| self.st.record_again_bar(ui));
+            }
+        }
         if self.st.view.as_ref().is_some_and(|v| v.song_draft.is_some()) {
             egui::Panel::top("song-draft").show(ui, |ui| self.st.draft_bar(ui));
         }
@@ -1117,6 +1124,27 @@ impl St {
     }
 
     /// A strip under the toolbar while an agent's song changes wait for a decision.
+    /// Shown while "Record it again" waits for the new take: what K will do, and a way out.
+    fn record_again_bar(&mut self, ui: &mut Ui) {
+        let Some((sec, _)) = self.jam.replace_take.clone() else { return };
+        let lane = jam::LANES[self.jam.lane.min(jam::LANES.len() - 1)].0;
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(" RECORDING AGAIN ").strong().color(Color32::from_gray(20)).background_color(BRAND));
+            ui.label(format!("Play your {lane} for {} and press K: it replaces the old take.", self.keep_name(&sec)));
+            if ui.button("Cancel  (Esc)").on_hover_text("Stop waiting for a new take. The old one stays.").clicked() {
+                self.cancel_record_again();
+            }
+        });
+        ui.add_space(2.0);
+    }
+
+    pub(crate) fn cancel_record_again(&mut self) {
+        if self.jam.replace_take.take().is_some() {
+            self.say("Not recording it again: the old take stays.", false);
+        }
+    }
+
     fn draft_bar(&mut self, ui: &mut Ui) {
         let Some(d) = self.view.as_ref().and_then(|v| v.song_draft.clone()) else { return };
         ui.add_space(3.0);

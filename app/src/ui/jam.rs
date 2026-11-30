@@ -297,7 +297,7 @@ impl St {
         let other = other || (flip && same);
         let force_new = force_new && same;
         self.jam.last_keep = Some((self.jam.lane, other));
-        self.jam.keep_explicit = other || force_new || self.jam.replace_take.is_some();
+        self.jam.keep_explicit = other || force_new || (self.jam.replace_take.is_some() && !other);
         self.jam.keep_over = if self.playing { view.section.clone() } else { None };
         let a = a.max(lo);
         let from = a.saturating_sub((2.0 * rate) as u64).max(lo);
@@ -333,6 +333,10 @@ impl St {
         };
         // While a part is being learned ("Play a part myself"), what is kept is a take on that part.
         // Recording a take again works like learning that part: what is kept goes on it.
+        // A press of an other-place button (or Shift+K) means "not as the new take": the old take stays.
+        if other || force_new {
+            self.jam.replace_take = None;
+        }
         let replacing = self.jam.replace_take.clone().filter(|(s, _)| view.section.as_deref() == Some(s.as_str()));
         let learning = self.jam.learning.clone().or_else(|| replacing.as_ref().map(|r| r.0.clone())).filter(|p| view.section.as_deref() == Some(p.as_str()));
         // On top of the looping part only when it fits there (see `keep_target`).
@@ -441,7 +445,7 @@ impl St {
     }
 
     /// What a part is called on the Keep buttons: "idea A", or a written part's own name.
-    fn keep_name(&self, id: &str) -> String {
+    pub(super) fn keep_name(&self, id: &str) -> String {
         match &self.view {
             Some(v) => Self::section_title(v, id),
             None => format!("idea {}", id.to_uppercase()),
@@ -493,8 +497,10 @@ impl St {
                 let target = if flip { if usual.is_some() { None } else { selected.clone() } } else { usual };
                 // Guitar over a looping part that already has guitar: decided once it is read.
                 let smart = !flip && lane == "guitar" && target.is_none() && selected.as_ref().is_some_and(|id| self.playing || self.view.as_ref().is_some_and(|v| section_has_take(v, id, "guitar")));
+                let again = self.jam.replace_take.is_some();
                 let label = match (self.jam.keeping, lane, &target) {
                     (true, _, _) => "Keeping…".to_string(),
+                    (false, _, _) if again => "Keep as the new take  (K)".to_string(),
                     (false, "guitar", None) if smart => "Keep  (K)".to_string(),
                     (false, "guitar", Some(id)) => format!("Keep on {}  (K)", self.keep_name(id)),
                     (false, "guitar", None) => "Keep as new idea  (K)".to_string(),
@@ -521,7 +527,7 @@ impl St {
         let flip = self.jam.again_other;
         let target = if flip { if usual.is_some() { None } else { selected.clone() } } else { usual };
         let smart = !flip && lane == "guitar" && target.is_none() && selected.as_ref().is_some_and(|id| self.playing || self.view.as_ref().is_some_and(|v| section_has_take(v, id, "guitar")));
-        let has_options = target.is_some() || selected.is_some() || self.jam.select.is_some();
+        let has_options = (target.is_some() || selected.is_some() || self.jam.select.is_some()) && self.jam.replace_take.is_none();
         if has_options {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Offer the other place.

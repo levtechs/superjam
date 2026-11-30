@@ -177,38 +177,41 @@ impl St {
             });
         });
         // The looping part's arranging moves in plain sight (they are also on its right-click menu).
-        if let Some(id) = view.section.clone().filter(|id| song.order.contains(id)) {
+        // The row always takes the same room, so the part names never jump down under the pointer.
+        let looping = view.section.clone().filter(|id| song.order.contains(id));
+        let mut order: Option<(Vec<String>, String, String)> = None;
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_height(22.0);
+            let Some(id) = looping.clone() else {
+                ui.label(RichText::new("Click a part's name to loop it: Repeat, Move and Take out then show here.").weak().small());
+                return;
+            };
             let name = section_label(&view, &id);
             let i = song.order.iter().position(|x| *x == id).unwrap_or(0);
-            let n = song.order.len();
-            let mut order: Option<(Vec<String>, String, String)> = None;
             let can = |how: Arrange| arrange(&song.order, i, how, &name);
-            let _ = n;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{}:", cap_first(&name))).color(crate::widgets::BRAND));
-                let busy = self.busy();
-                if ui.add_enabled(!busy, egui::Button::new("Repeat it").small()).on_hover_text("Plays this part once more, right after itself.").clicked() {
-                    order = can(Arrange::Repeat);
-                }
-                let earlier = can(Arrange::Earlier);
-                if ui.add_enabled(!busy && earlier.is_some(), egui::Button::new("Move earlier").small()).clicked() {
-                    order = earlier;
-                }
-                let later = can(Arrange::Later);
-                if ui.add_enabled(!busy && later.is_some(), egui::Button::new("Move later").small()).clicked() {
-                    order = later;
-                }
-                let out = can(Arrange::Out);
-                if ui.add_enabled(!busy && out.is_some(), egui::Button::new("Take out of the song").small()).on_hover_text("The part itself stays (in Jam); it just is not played here.").clicked() {
-                    order = out;
-                }
-                if ui.add(egui::Button::new("Open it").small()).on_hover_text("Its own panel below: its notes, chords, sounds and takes.").clicked() {
-                    self.open_section(&id);
-                }
-            });
-            if let Some((o, say, label)) = order {
-                self.call_with("set_song", json!({ "order": o }), super::Pending { say: Some(say), undo: Some((label, None)) });
+            ui.label(RichText::new(format!("{}:", cap_first(&name))).color(crate::widgets::BRAND));
+            let busy = self.busy();
+            if ui.add_enabled(!busy, egui::Button::new("Repeat it").small()).on_hover_text("Plays this part once more, right after itself.").clicked() {
+                order = can(Arrange::Repeat);
             }
+            let earlier = can(Arrange::Earlier);
+            if ui.add_enabled(!busy && earlier.is_some(), egui::Button::new("Move earlier").small()).clicked() {
+                order = earlier;
+            }
+            let later = can(Arrange::Later);
+            if ui.add_enabled(!busy && later.is_some(), egui::Button::new("Move later").small()).clicked() {
+                order = later;
+            }
+            let out = can(Arrange::Out);
+            if ui.add_enabled(!busy && out.is_some(), egui::Button::new("Take out of the song").small()).on_hover_text("The part itself stays (in Jam); it just is not played here.").clicked() {
+                order = out;
+            }
+            if ui.add(egui::Button::new("Open it").small()).on_hover_text("Its own panel below: its notes, chords, sounds and takes.").clicked() {
+                self.open_section(&id);
+            }
+        });
+        if let Some((o, say, label)) = order {
+            self.call_with("set_song", json!({ "order": o }), super::Pending { say: Some(say), undo: Some((label, None)) });
         }
         ui.add_space(2.0);
         self.timeline(ui, &view, &song, None);
@@ -402,7 +405,10 @@ impl St {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 4.0, v.extreme_bg_color);
         let lp = ui.painter_at(lanes);
-        let row_h = ((rect.height() - head) / ROWS.len() as f32).max(8.0);
+        // The voice row only when someone sings in this song: an empty row costs height everywhere.
+        let has_voice = song.takes.iter().any(|t| t.0 == "voice") || song.lanes.iter().any(|(l, e)| l == "voice" && !e.is_empty());
+        let rows: Vec<(&str, &[&str])> = ROWS.iter().copied().filter(|(l, _)| *l != "voice" || has_voice).collect();
+        let row_h = ((rect.height() - head) / rows.len() as f32).max(8.0);
         for (n, s) in song.sections.iter().enumerate() {
             let (x0, x1) = (x_of(s.start_s), x_of(s.start_s + s.dur_s));
             if x1 < lanes.left() || x0 > lanes.right() {
@@ -478,7 +484,7 @@ impl St {
         }
         let mut take_rects: Vec<(egui::Rect, usize)> = Vec::new();
         let mut row_hit: Option<(&str, bool)> = None;
-        for (i, (label, sub_lanes)) in ROWS.iter().enumerate() {
+        for (i, (label, sub_lanes)) in rows.iter().enumerate() {
             let top = rect.top() + head + row_h * i as f32;
             let colour = target_colour(label);
             p.line_segment([egui::pos2(rect.left(), top), egui::pos2(rect.right(), top)], Stroke::new(1.0, v.faint_bg_color));
