@@ -96,6 +96,9 @@ pub struct Take {
     pub chord_bars: Vec<chords::Bar>,
     /// Other tempos the playing could be read at, most likely first.
     pub other_tempos: Vec<f64>,
+    /// The loop's tempo when this was played over a loop but kept at its own tempo: the card offers it apart.
+    #[serde(default)]
+    pub loop_bpm: Option<f64>,
     /// A melody or riff of single notes, as opposed to chords.
     pub single_line: bool,
     /// 0 straight to 1 fully swung.
@@ -556,6 +559,7 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
         chords_sure,
         chord_bars: reading.bars,
         other_tempos,
+        loop_bpm: None,
         single_line: k.analysis.single_line,
         swing: shape.swing,
         density: shape.density,

@@ -1646,6 +1646,9 @@ impl Builder {
                     // First, so the card offers the drummer's tempo as a one-click fix.
                     take.other_tempos.retain(|t| (t - known).abs() >= 1.5);
                     take.other_tempos.insert(0, known);
+                    if !own_practice {
+                        take.loop_bpm = Some(known);
+                    }
                 }
                 if let Some(own) = own_tempo {
                     if !take.other_tempos.iter().any(|t| (t - own).abs() < 1.5) {

@@ -932,17 +932,26 @@ impl St {
                         others.push(t);
                     }
                 }
+                // The loop's tempo (kept at the player's own tempo over a loop) is offered apart, below.
+                let loop_bpm = take.loop_bpm.filter(|l| (l / now - 1.0).abs() > 0.04);
                 if let Some(first) = take.other_tempos.first().copied() {
-                    if (first / now - 1.0).abs() > 0.04 && (40.0..=240.0).contains(&first) && others.iter().all(|o| (o / first - 1.0).abs() > 0.04) {
+                    if (first / now - 1.0).abs() > 0.04 && (40.0..=240.0).contains(&first) && others.iter().all(|o| (o / first - 1.0).abs() > 0.04) && loop_bpm.is_none_or(|l| (l / first - 1.0).abs() > 0.04) {
                         others.push(first);
                     }
                 }
+                others.retain(|o| loop_bpm.is_none_or(|l| (l / o - 1.0).abs() > 0.04));
                 if !others.is_empty() {
                     ui.label(RichText::new("maybe").weak().small());
                     for t in others {
                         if ui.small_button(format!("{t:.0} bpm")).on_hover_text(format!("Keeps the same playing again at {t:.0} bpm. Your chords, drummer and bass stay.")).clicked() {
                             pick = Some(t);
                         }
+                    }
+                }
+                if let Some(l) = loop_bpm {
+                    ui.separator();
+                    if ui.small_button(format!("Match the loop: {l:.0}")).on_hover_text(format!("Keeps the same playing again at the loop's {l:.0} bpm. Your chords, drummer and bass stay.")).clicked() {
+                        pick = Some(l);
                     }
                 }
                 if let Some(t) = pick {

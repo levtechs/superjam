@@ -986,7 +986,7 @@ impl St {
                         let auto = name == "keep" && !is_error && !self.jam.keep_explicit;
                         let first = if auto && (first.starts_with("Added on top of") || first.starts_with("Kept your") || first.starts_with("Your melody went on top")) {
                             format!("{first} Meant a new idea? Undo, then K.")
-                        } else if let (true, true, Some(over)) = (auto, first.starts_with("New idea"), self.jam.keep_over.clone()) {
+                        } else if let (true, true, Some(over)) = (auto, first.starts_with("New idea") && !first.contains("your own tempo"), self.jam.keep_over.clone()) {
                             let title = self.view.as_ref().map(|v| Self::section_title(v, &over)).unwrap_or_else(|| over.clone());
                             format!("{first} Meant it on top of {title}? Undo, then K.")
                         } else {
