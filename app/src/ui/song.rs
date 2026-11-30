@@ -426,9 +426,15 @@ impl St {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 4.0, v.extreme_bg_color);
         let lp = ui.painter_at(lanes);
-        // The voice row only when someone sings in this song: an empty row costs height everywhere.
-        let has_voice = song.takes.iter().any(|t| t.0 == "voice") || song.lanes.iter().any(|(l, e)| l == "voice" && !e.is_empty());
-        let rows: Vec<(&str, &[&str])> = ROWS.iter().copied().filter(|(l, _)| *l != "voice" || has_voice).collect();
+        // Only rows that have something in them: an empty row costs height everywhere, and the panel is
+        // often short (a part open below it). A row comes back as soon as something plays in it.
+        let used = |row: &str, srcs: &[&str]| {
+            song.takes.iter().any(|t| t.0 == row) || song.lanes.iter().any(|(l, e)| srcs.contains(&l.as_str()) && !e.is_empty())
+        };
+        let mut rows: Vec<(&str, &[&str])> = ROWS.iter().copied().filter(|(l, srcs)| used(l, srcs)).collect();
+        if rows.is_empty() {
+            rows = ROWS[..3].to_vec();
+        }
         let row_h = ((rect.height() - head) / rows.len() as f32).max(8.0);
         for (n, s) in song.sections.iter().enumerate() {
             let (x0, x1) = (x_of(s.start_s), x_of(s.start_s + s.dur_s));
