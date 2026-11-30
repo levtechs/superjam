@@ -85,7 +85,7 @@ On the idea's card:
   the idea its own tab.
 - Keeping never starts or switches the music by itself. Your first idea becomes the loop; later ones wait until
   you press **Loop** on their card.
-- **Undo** (top left, or Cmd+Z) takes back the last change, **Redo** brings it back. After a keep it also puts **Keep as** back, so pressing K again keeps the same phrase the same way.
+- **Undo** (top left, or Cmd+Z) takes back changes one by one (up to 60), **Redo** brings them back; each says what it took back. After a keep it also puts **Keep as** back, so pressing K again keeps the same phrase the same way.
 
 ## 5. Shape the drums
 
@@ -154,6 +154,9 @@ The **Song** tab shows the whole song on a timeline: every part, the drums, bass
   It can silence the built-in player while you play along, and then use your take in its place.
 
 Every change in this tab can be taken back with **Undo** (top left, or Cmd+Z).
+
+To play a recorded take again, click it on the Song timeline and press **Record it again**: the part loops,
+you play, press K, and the new take replaces the old one (Undo brings the old one back).
 
 ### Songs to open first
 
