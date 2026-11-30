@@ -589,7 +589,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, before: false, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, before: false, before_song: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.load_history();
         b.run(job_rx);
     })?;
@@ -666,6 +666,8 @@ struct Builder {
     whole_loops: Option<(u64, Arc<Loops>)>,
     /// Playing the accepted song instead of the agent's waiting change.
     before: bool,
+    /// The song heard while `before` is on (the one before the agent's changes).
+    before_song: Option<song::Song>,
     /// The takes' waveforms for the loops they were drawn from (by the loops' address).
     env_cache: Option<(usize, Arc<Vec<(String, Vec<f32>)>>)>,
     /// An answer to send once the screen shows the change (see `look_then`).
@@ -1372,6 +1374,8 @@ impl Builder {
         if earlier.is_none() {
             self.before = false;
         }
+        // While the earlier song plays, its parts and chords are what the timeline shows.
+        self.before_song = earlier.clone();
         let played_rev = earlier.as_ref().or(song.as_ref()).map(|s| s.rev).unwrap_or(0);
         let key = if self.whole { format!("{}|song {}", blocks_key(&st), played_rev) } else { structure_key(&st) };
         let same = key == self.key;
@@ -1519,7 +1523,9 @@ impl Builder {
         // The file runs on past the last bar while the final notes ring out: say so, or the length looks wrong.
         if let Ok(perf) = song::perform(&song) {
             let tail = secs - perf.end_s;
-            if tail >= 1.5 {
+            if song.ending == "fade" {
+                text.push_str(" It fades out at the end, as you set.");
+            } else if tail >= 1.5 {
                 text.push_str(&format!(" (The last chord rings for {tail:.0} s after the final bar.)"));
             }
         }
@@ -1641,7 +1647,9 @@ impl Builder {
                 return Some(v.clone());
             }
         }
-        let out = sj::tools::call(&mut self.ctx, "get_song_events", &json!({}), Some("window".to_string()));
+        // The earlier song (heard with "Before") is read from its own version file.
+        let args = if self.before_song.as_ref().is_some_and(|b| b.rev == song.rev) { json!({ "version": song.rev }) } else { json!({}) };
+        let out = sj::tools::call(&mut self.ctx, "get_song_events", &args, Some("window".to_string()));
         let bad = out.is_error;
         let Some(d) = out.data.filter(|_| !bad) else {
             // The notes could not be worked out. Still draw the parts, and say why.
@@ -1900,7 +1908,7 @@ impl Builder {
                 jam::save_ideas(&dir, &ideas)?;
                 let shown = if tail_only { had } else { take.bars };
                 let said = if replaced {
-                    let place = if is_idea { idea_or_part(&id) } else { format!("\"{id}\"") };
+                    let place = { let _ = is_idea; part_title(&id) };
                     more = more.replace("It replaces your earlier take (Undo brings that one back). ", "");
                     format!("Recorded your {lane} in {place} again: {}. Undo brings the old take back.", bars(shown))
                 } else if as_lead && is_idea {
@@ -1908,7 +1916,7 @@ impl Builder {
                 } else if is_idea {
                     format!("Added on top of idea {}: {} of {lane}.", id.to_uppercase(), bars(shown))
                 } else {
-                    format!("Kept your {lane} take on \"{id}\": {}.", bars(shown))
+                    format!("Kept your {lane} take on {}: {}.", part_title(&id), bars(shown))
                 };
                 (id.clone(), said)
             }
@@ -1985,7 +1993,7 @@ impl Builder {
                     let mine = key_sig(&take.key);
                     let mut keys: Vec<&str> = ideas.iter().filter(|i| i.section != id).map(|i| i.take.key.as_str()).collect();
                     keys.sort();
-                    if let Some(k) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]).filter(|k| mine.is_some() && !keys_close(k, &take.key)) {
+                    if let Some(k) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]).filter(|k| mine.is_some() && !sits_with(&take.chords, &take.key, k)) {
                         says.push_str(&format!(" It is in {}; your other ideas are in {k}, so the key changes where they meet.", take.key));
                     }
                 }
@@ -2115,7 +2123,8 @@ impl Builder {
                 });
             }
         }
-        let song_view = song.and_then(|s| self.song_view(s));
+        let shown: Option<song::Song> = if self.before { self.before_song.clone() } else { None };
+        let song_view = shown.as_ref().or(song).and_then(|s| self.song_view(s));
         // The selected section, where it first plays in the song.
         let sel: Option<SecView> = match (&song_view, &st.loop_cfg.section) {
             (Some(sv), Some(id)) if self.whole => sv.sections.iter().find(|x| &x.id == id).cloned(),
@@ -2314,9 +2323,7 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
     }
     let named = |id: &str| names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| id.to_string());
     // Ideas are named by one letter; written parts by a word.
-    let sec_name = v["section"].as_str().map(|s| {
-        if s.len() == 1 && s.chars().all(|c| c.is_ascii_lowercase()) { format!("idea {}", s.to_uppercase()) } else { format!("\"{s}\"") }
-    });
+    let sec_name = v["section"].as_str().map(part_title);
     let sec = sec_name.as_ref().map(|s| format!(" of {s}")).unwrap_or_default();
     let blk = v["block"].as_str().map(|s| format!(" \"{}\"", named(s))).unwrap_or_default();
     if let Some(tool) = v["tool"].as_str() {
@@ -2402,7 +2409,7 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
 
 /// What an agent changed in the song, in words a guitarist would use.
 pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String]) -> Vec<String> {
-    let name = |id: &str| if ideas.iter().any(|i| i == id) { idea_or_part(id) } else { format!("\"{id}\"") };
+    let name = |id: &str| { let _ = ideas; part_title(id) };
     let mut out = vec![];
     let Some(old) = old else {
         let mut plays = vec![];
@@ -2464,7 +2471,10 @@ pub fn draft_words(old: Option<&song::Song>, new: &song::Song, ideas: &[String])
             what.push(format!("now {:.0} bpm", s.tempo));
         }
         if o.chords != s.chords {
-            what.push("new chords".into());
+            match s.takes.iter().find(|t| t.lane != "voice" && t.lane != "lead") {
+                Some(t) => what.push(format!("new chords, but your recorded {} was played over the old ones (they may clash)", if t.lane == "bass" { "bass" } else { t.lane.as_str() })),
+                None => what.push("new chords".into()),
+            }
         }
         if !same(&v(&o.drums), &v(&s.drums)) {
             what.push(if s.drums.is_none() { "drums taken out".into() } else if o.drums.is_none() { "drums added".into() } else { "different drums".into() });
@@ -2521,7 +2531,21 @@ mod erased {
 
 /// "idea A" for an idea kept under a letter; a named one (renamed to verse, say) by its name in quotes.
 pub fn idea_or_part(id: &str) -> String {
-    if id.chars().count() == 1 && id.chars().all(|c| c.is_ascii_lowercase()) { format!("idea {}", id.to_uppercase()) } else { format!("\"{id}\"") }
+    part_title(id)
+}
+
+/// The one name a part goes by everywhere: "Idea A" for a kept idea's letter, else its own name with a capital
+/// and spaces ("trumpet-solo" is "Trumpet solo").
+pub fn part_title(id: &str) -> String {
+    if id.chars().count() == 1 && id.chars().all(|c| c.is_ascii_lowercase()) {
+        return format!("Idea {}", id.to_uppercase());
+    }
+    let words = id.replace(['-', '_'], " ");
+    let mut c = words.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
 }
 
 /// A key's signature (0 to 11 sharps around the circle, as a pitch class of its major): E minor and G major are one.
@@ -2532,6 +2556,88 @@ pub fn keys_close(a: &str, b: &str) -> bool {
         (Some(x), Some(y)) => matches!((x as i32 - y as i32).rem_euclid(12), 0 | 5 | 7),
         _ => true,
     }
+}
+
+/// How an idea's chords sit in another key.
+pub struct KeyFit {
+    /// They sit in it well enough that going from one to the other is no key change to the ear.
+    pub fits: bool,
+    /// Semitones to move the idea by so its chords sit best (0: moving does not help).
+    pub shift: i32,
+    /// Chords that still have notes outside the key after that move ("F#" in G major).
+    pub outside: Vec<String>,
+}
+
+/// The share of a chord list's notes (each bar's chords counted) that are in a major scale on `sig`,
+/// with the chords moved by `shift` semitones.
+fn chords_in_scale(chords: &[song::theory::Chord], sig: u8, shift: i32) -> f32 {
+    let scale = [0, 2, 4, 5, 7, 9, 11];
+    let (mut inn, mut all) = (0usize, 0usize);
+    for c in chords {
+        for pc in c.pcs() {
+            let p = (pc as i32 + shift).rem_euclid(12);
+            all += 1;
+            if scale.contains(&((p - sig as i32).rem_euclid(12))) {
+                inn += 1;
+            }
+        }
+    }
+    if all == 0 { 1.0 } else { inn as f32 / all as f32 }
+}
+
+/// Whether `chords` sit in `key`, and if not, how far to move them. None when either cannot be read.
+pub fn key_fit(chords: &str, key: &str) -> Option<KeyFit> {
+    let sig = key_sig(key)?;
+    let list: Vec<song::theory::Chord> =
+        chords.split(|c: char| c.is_whitespace() || c == '|').filter(|w| !matches!(*w, "" | "%" | "." | "-" | "/")).filter_map(|w| song::theory::parse_chord(w).ok()).collect();
+    if list.is_empty() {
+        return None;
+    }
+    let here = chords_in_scale(&list, sig, 0);
+    // Most of the notes in the key (a borrowed chord or two is ordinary): no key change to the ear.
+    if here >= 0.85 {
+        return Some(KeyFit { fits: true, shift: 0, outside: vec![] });
+    }
+    let mut best = (here, 0i32);
+    for s in [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6] {
+        let f = chords_in_scale(&list, sig, s);
+        if f > best.0 + 0.04 {
+            best = (f, s);
+        }
+    }
+    let flats = song::theory::sig_flats(sig);
+    let outside = list
+        .iter()
+        .filter(|c| c.pcs().iter().any(|pc| ![0, 2, 4, 5, 7, 9, 11].contains(&((*pc as i32 + best.1 - sig as i32).rem_euclid(12)))))
+        .map(|c| song::theory::move_name(&c.name, best.1, flats))
+        .fold(Vec::<String>::new(), |mut v, n| {
+            if !v.contains(&n) {
+                v.push(n);
+            }
+            v
+        });
+    Some(KeyFit { fits: false, shift: best.1, outside })
+}
+
+/// " (The E chord still stands out.)" / "" when every chord sits in the key.
+pub fn outside_words(outside: &[String]) -> String {
+    match outside {
+        [] => String::new(),
+        [one] => format!(" (The {one} chord still stands out.)"),
+        more => format!(" (The {} chords still stand out.)", more.join(", ")),
+    }
+}
+
+/// "moved 2 semitones down" / "moved a semitone up".
+pub fn shift_words(s: i32) -> String {
+    let n = s.abs();
+    let way = if s > 0 { "up" } else { "down" };
+    if n == 1 { format!("moved a semitone {way}") } else { format!("moved {n} semitones {way}") }
+}
+
+/// Whether two ideas sound like they are in one key: their keys are close, or the chords of one sit in the other's key.
+pub fn sits_with(chords: &str, key: &str, other_key: &str) -> bool {
+    keys_close(key, other_key) || key_fit(chords, other_key).is_some_and(|f| f.fits)
 }
 
 pub fn key_sig(key: &str) -> Option<u8> {

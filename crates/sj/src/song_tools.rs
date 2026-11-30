@@ -1775,7 +1775,18 @@ fn part_for_playing(ctx: &mut Ctx, a: &Value) -> Result<Out> {
 
 fn events(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let t0 = std::time::Instant::now();
-    let song = need(ctx)?;
+    // An earlier version (the window shows it while it plays the song from before an agent's changes).
+    let song = match a.get("version").and_then(|v| v.as_u64()) {
+        Some(rev) => {
+            let dir = ctx.session.dir.clone();
+            let text = std::fs::read_to_string(song::store::version_path(&dir, rev)).with_context(|| format!("no song version {rev}"))?;
+            let mut s: song::Song = serde_json::from_str(&text)?;
+            s.dir = Some(dir);
+            s.fill_played_bpm();
+            s
+        }
+        None => need(ctx)?,
+    };
     if song.order.is_empty() {
         bail!("the order is empty. Set it with set_song order");
     }

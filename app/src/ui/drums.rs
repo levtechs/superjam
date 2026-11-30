@@ -393,11 +393,8 @@ impl St {
     }
 
     fn section_name(&self, view: &View, id: &str) -> String {
-        if view.ideas.iter().any(|i| i.idea.section == id) {
-            crate::builder::idea_or_part(id)
-        } else {
-            format!("\"{id}\"")
-        }
+        let _ = view;
+        crate::builder::part_title(id)
     }
 
     /// Sends the clicks once they have settled; forgets what was sent once the song has it.

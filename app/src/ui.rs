@@ -115,6 +115,8 @@ pub struct St {
     /// written, and this sitting's file.
     autosave_at: Option<std::time::Instant>,
     autosave_hi: u64,
+    /// The tape position of the last sound he made (for saving soon after a phrase).
+    autosave_loud: u64,
     autosave_rx: Option<std::sync::mpsc::Receiver<TapeOut>>,
     autosaved: Option<PathBuf>,
     /// The last keep put a mark on the tape (a dropped file does not).
@@ -389,6 +391,7 @@ impl App {
             restored: None,
             autosave_at: None,
             autosave_hi: 0,
+            autosave_loud: 0,
             autosave_rx: None,
             autosaved: None,
                 kept_mark: false,
@@ -880,7 +883,7 @@ impl St {
     /// ("Undone: Idea A: the bass now plays Half-time" reads as if it plays half-time now).
     fn undo_words(&self, name: &str, args: &serde_json::Value) -> Option<String> {
         let sec = args.get("section").and_then(|v| v.as_str())?;
-        let part = self.view.as_ref().map(|v| Self::section_title(v, sec)).unwrap_or_else(|| format!("\"{sec}\""));
+        let part = self.view.as_ref().map(|v| Self::section_title(v, sec)).unwrap_or_else(|| crate::builder::part_title(sec));
         let has = |k: &str| args.get(k).is_some();
         Some(match name {
             "set_bass" if has("notes") && !has("style") && !has("follow_kick") => format!("the bass notes in {part}"),
@@ -1015,7 +1018,8 @@ impl St {
 
     /// What a section of the song is called on screen.
     pub(crate) fn section_title(view: &View, id: &str) -> String {
-        if view.ideas.iter().any(|i| i.idea.section == id) { crate::builder::idea_or_part(id) } else { format!("\"{id}\"") }
+        let _ = view;
+        crate::builder::part_title(id)
     }
 
     /// What is still being done for the person, if anything.
@@ -1133,8 +1137,8 @@ impl St {
         }
     }
 
-    /// Every minute while there is new playing: the unkept playing is saved, so a crash or a power cut
-    /// does not lose it. Written on its own thread; the window does not wait for it.
+    /// Soon after each phrase, and every minute during long playing: the unkept playing is saved, so a
+    /// crash or a power cut does not lose it. Written on its own thread; the window does not wait for it.
     pub(crate) fn autosave_tick(&mut self) {
         if let Some(rx) = &self.autosave_rx {
             match rx.try_recv() {
@@ -1150,9 +1154,19 @@ impl St {
         }
         let rate = self.remote.rate as u64;
         let hi = self.remote.tape.available().1;
+        // Where on the tape he last made a sound.
+        if self.listening() && self.input_level() > 0.02 {
+            self.autosave_loud = hi;
+        }
+        // Nothing played since the last save: nothing to do.
+        if self.autosave_loud <= self.autosave_hi {
+            return;
+        }
+        // Saved soon after each phrase (when he stops for a moment), and every minute while he keeps playing.
         let every = std::env::var("SJ_AUTOSAVE_S").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(60.0);
-        let due = self.autosave_at.is_none_or(|t| t.elapsed().as_secs_f32() >= every);
-        if !due || hi < self.autosave_hi + 2 * rate {
+        let paused = hi >= self.autosave_loud + rate * 3 / 2 && hi >= self.autosave_hi + 3 * rate;
+        let long = self.autosave_at.is_none_or(|t| t.elapsed().as_secs_f32() >= every);
+        if !(paused || long) {
             return;
         }
         self.autosave_at = Some(std::time::Instant::now());
@@ -1510,7 +1524,7 @@ impl St {
         let Some(d) = self.view.as_ref().and_then(|v| v.song_draft.clone()) else { return };
         ui.add_space(3.0);
         let who = if d.by == "agent" || d.by.is_empty() { "Your agent".to_string() } else { d.by.clone() };
-        let shown: Vec<&str> = d.changes.iter().take(6).map(|s| s.as_str()).collect();
+        let shown: Vec<String> = d.changes.iter().take(6).map(|s| crate::ui::song::cap_first(s)).collect();
         let more = d.changes.len().saturating_sub(shown.len());
         let what = match (shown.is_empty(), more) {
             (true, _) => "changed the song".to_string(),
@@ -1520,7 +1534,14 @@ impl St {
         // A long list would be cut off beside the buttons: it gets a line of its own.
         let long = what.chars().count() > 70;
         let below = long.then(|| what.clone());
-        let what = if long { format!("{} changes to the song", d.changes.len()) } else { what };
+        let what = if long {
+            match d.changes.len() {
+                1 => "a change to the song".to_string(),
+                n => format!("{n} changes to the song"),
+            }
+        } else {
+            what
+        };
         ui.horizontal(|ui| {
             widgets::tag(ui, "SONG DRAFT", DRAFT);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1534,20 +1555,32 @@ impl St {
                     self.call("accept_song", json!({}));
                 }
                 let before = self.view.as_ref().is_some_and(|v| v.hearing_before);
-                let mut hear = |st: &mut Self, want_before: bool| {
+                // From two bars before the first part that changed, so the comparison comes at once.
+                let from = self
+                    .view
+                    .as_ref()
+                    .and_then(|v| {
+                        let song = v.song.as_ref()?;
+                        let sec = song.sections.iter().find(|s| d.sections.contains(&s.id))?;
+                        let prev = song.sections.iter().take_while(|s| s.start_s < sec.start_s).last();
+                        let back = prev.map(|b| (b.dur_s / b.bars.max(1) as f64 * 2.0).min(sec.start_s - b.start_s)).unwrap_or(0.0);
+                        Some(((sec.start_s - back).max(0.0) * v.rate as f64) as usize)
+                    })
+                    .unwrap_or(0);
+                let hear = |st: &mut Self, want_before: bool| {
                     st.select(None);
                     if want_before != before && st.builder.jobs.send(crate::builder::Job::HearBefore(want_before)).is_ok() {
                         st.busy += 1;
                     }
-                    let _ = st.remote.send(Msg::Seek(0));
+                    let _ = st.remote.send(Msg::Seek(from));
                     if !st.playing {
                         st.toggle_play();
                     }
                 };
-                if ui.selectable_label(!before, "With the changes").on_hover_text("Plays the changed song from the start, so you can judge it.").clicked() {
+                if ui.selectable_label(!before, "With the changes").on_hover_text("Plays the changed song from just before the first change, so you can judge it.").clicked() {
                     hear(self, false);
                 }
-                if ui.selectable_label(before, "Before").on_hover_text("Plays the song as it was before your agent's changes, from the start, to compare.").clicked() {
+                if ui.selectable_label(before, "Before").on_hover_text("Plays the song as it was before your agent's changes, from just before the first change, to compare.").clicked() {
                     hear(self, true);
                 }
                 ui.label(RichText::new("Hear it:").weak());

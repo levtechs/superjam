@@ -184,19 +184,19 @@ impl St {
         // Keys: of the ideas in the song (written parts follow the song's own key).
         // In song order, so a tie goes to the key the song starts in. E minor and G major count as one key
         // (the same notes).
-        let mut keyed: Vec<(String, String, u8)> = Vec::new();
+        let mut keyed: Vec<(String, String, u8, String)> = Vec::new();
         for id in &song.order {
             if keyed.iter().any(|k| &k.0 == id) {
                 continue;
             }
             if let Some(i) = view.ideas.iter().find(|i| &i.idea.section == id) {
                 if let Some(sig) = crate::builder::key_sig(&i.idea.take.key) {
-                    keyed.push((id.clone(), i.idea.take.key.clone(), sig));
+                    keyed.push((id.clone(), i.idea.take.key.clone(), sig, i.chords.clone()));
                 }
             }
         }
         let mut kc: Vec<(u8, String, usize)> = Vec::new();
-        for (_, k, sig) in &keyed {
+        for (_, k, sig, _) in &keyed {
             match kc.iter_mut().find(|e| e.0 == *sig) {
                 Some(e) => e.2 += 1,
                 None => kc.push((*sig, k.clone(), 1)),
@@ -204,7 +204,7 @@ impl St {
         }
         let main_key = kc.iter().fold(None::<&(u8, String, usize)>, |best, e| if best.is_none_or(|b| e.2 > b.2) { Some(e) } else { best }).map(|e| (e.0, e.1.clone()));
         let odd_key: Vec<(String, String)> = match &main_key {
-            Some((_, mk)) if kc.len() > 1 => keyed.iter().filter(|k| !crate::builder::keys_close(&k.1, mk)).map(|k| (k.0.clone(), k.1.clone())).collect(),
+            Some((_, mk)) if kc.len() > 1 => keyed.iter().filter(|k| !crate::builder::sits_with(&k.3, &k.1, mk)).map(|k| (k.0.clone(), k.1.clone())).collect(),
             _ => Vec::new(),
         };
         if odd.is_empty() && odd_key.is_empty() {
@@ -236,13 +236,22 @@ impl St {
                 if ui.small_button("Hear the change").on_hover_text("Plays the song from just before that part.").clicked() {
                     self.hear_from(&id);
                 }
-                let label = format!("Move {name} to {m}");
-                if ui
-                    .add_enabled(!busy, egui::Button::new(label).small())
-                    .on_hover_text("Moves its chords, written notes and your recorded playing up or down to that key (the timing stays). Undo puts it back.")
-                    .clicked()
-                {
-                    self.call_undo("set_key", json!({ "section": id, "key": m }), format!("{name} now plays in {m}. Your recorded playing in it was moved to match; its timing is unchanged."), None);
+                let chords = view.ideas.iter().find(|i| i.idea.section == id).map(|i| i.chords.clone()).unwrap_or_default();
+                if let Some(f) = crate::builder::key_fit(&chords, m).filter(|f| f.shift != 0) {
+                    let label = format!("Move {name} to {m}");
+                    let out = if f.outside.is_empty() { String::new() } else { crate::builder::outside_words(&f.outside) };
+                    let hint = format!(
+                        "Moves its chords, written notes and your recorded playing {} (the timing stays), so it sits in {m}.{out} Undo puts it back.",
+                        crate::builder::shift_words(f.shift).trim_start_matches("moved ")
+                    );
+                    if ui.add_enabled(!busy, egui::Button::new(label).small()).on_hover_text(hint).clicked() {
+                        self.call_undo(
+                            "set_key",
+                            json!({ "section": id, "semitones": f.shift }),
+                            format!("{name} {} to sit in {m}, your recorded playing with it; its timing is unchanged.{out}", crate::builder::shift_words(f.shift)),
+                            None,
+                        );
+                    }
                 }
                 ui.label(RichText::new("Or leave it, if you like the change.").weak().small());
             });
@@ -1096,7 +1105,8 @@ pub(crate) fn cap_first(s: &str) -> String {
 
 /// What a part is called on the timeline.
 pub(crate) fn section_label(view: &View, id: &str) -> String {
-    if view.ideas.iter().any(|i| i.idea.section == id) { idea_title(id) } else { id.to_string() }
+    let _ = view;
+    crate::builder::part_title(id)
 }
 
 impl St {
@@ -1121,7 +1131,7 @@ impl St {
 
 /// An idea's title: "Idea A" for a letter, else its own name ("Verse").
 pub(crate) fn idea_title(id: &str) -> String {
-    if id.chars().count() == 1 { format!("Idea {}", id.to_uppercase()) } else { cap_first(id) }
+    crate::builder::part_title(id)
 }
 
 /// "7 parts", or "7 parts, 11 in the order" when some are played more than once.

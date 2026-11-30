@@ -122,7 +122,7 @@ fn a_take_can_be_changed_copied_and_taken_off() {
     h.get_by_label("Copy to another part").click();
     h.step();
     h.step();
-    h.query_all_by_label("outro").last().expect("the outro in the menu").click();
+    h.query_all_by_label("Outro").last().expect("the outro in the menu").click();
     until(&mut h, &session, "the copy in the outro", |s| takes(s, "outro").len() == 1);
     let stored = song::store::load(&session).unwrap().unwrap();
     let copy = &stored.section("outro").unwrap().takes[0];

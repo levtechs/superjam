@@ -73,7 +73,7 @@ impl St {
                 let t = Self::section_title(v, id);
                 if let Some(rest) = t.strip_prefix("idea ") { format!("Idea {rest}") } else { t }
             }
-            None => format!("\"{id}\""),
+            None => crate::builder::part_title(id),
         }
     }
 
@@ -925,7 +925,7 @@ let current = sec.chords.clone();
             buf.sent = true;
             let notes: Vec<_> = buf.notes.iter().map(|n| json!({"at": n.at, "len": n.len, "key": n.key, "vel": n.vel})).collect();
             let label = super::song::section_label(view, &id);
-            let name = if label.starts_with("Idea ") { label } else { format!("\"{id}\"") };
+            let name = label;
             let mut say = if p.written.is_empty() { format!("{name}: the {lane} now {} your notes. Undo goes back to its pattern.", plays(&lane)) } else { format!("{name}: {lane} notes changed.") };
             let (tool, mut args) = if lane == "bass" { ("set_bass", json!({"section": id, "notes": notes})) } else { ("set_part", json!({"section": id, "part": lane, "notes": notes})) };
             if let Some((chords, typed)) = new_chords.take() {

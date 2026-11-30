@@ -108,7 +108,7 @@ impl St {
                 let at = self.remote.shared.pos.load(Relaxed) as f64 / self.view.as_ref().map(|v| v.rate.max(1) as f64).unwrap_or(1.0);
                 let sec = self.view.as_ref().and_then(|v| v.song.as_ref()).and_then(|s| s.sections.iter().find(|x| at >= x.start_s && at < x.start_s + x.dur_s)).map(|x| x.id.clone());
                 if let Some(sec) = sec {
-                    did.push(format!("looped \"{sec}\""));
+                    did.push(format!("looped {}", crate::builder::part_title(&sec)));
                     self.select(Some(sec));
                 }
             }
