@@ -1632,8 +1632,11 @@ impl Builder {
         const TARGET: [(&str, f32, &str); 5] = [("bass", -5.0, "bass"), ("guitar", 0.0, "guitar"), ("keys", -6.0, "keys"), ("lead", 1.0, "lead"), ("voice", 2.0, "voice")];
         let dir = self.ctx.session.dir.clone();
         let st = self.ctx.session.load()?;
-        let loops = match song::store::load(&dir)? {
-            Some(song) if !song.order.is_empty() => self.whole_song(&song)?,
+        let saved = song::store::load(&dir)?;
+        // Lanes that hold the person's own playing: those lead the mix.
+        let own: std::collections::BTreeSet<String> = saved.as_ref().map(|s| s.sections.iter().flat_map(|x| x.takes.iter().map(|t| t.lane.clone())).collect()).unwrap_or_default();
+        let loops = match &saved {
+            Some(song) if !song.order.is_empty() => self.whole_song(song)?,
             _ => self.ctx.loops(&st)?,
         };
         let rate = loops.rate;
@@ -1658,6 +1661,7 @@ impl Builder {
             let Some(i) = at(s) else { continue };
             let raw = render::measure::lufs(&loops.tracks[i], rate);
             if raw.is_finite() && raw > -60.0 {
+                let t = if own.contains(s) { t.max(1.5) } else { t };
                 level.push((s, t, raw, gain(s)));
             }
         }
@@ -1669,9 +1673,21 @@ impl Builder {
         let mut quieter = vec![];
         let mut right = vec![];
         let mut new_gains = st.gains_db.clone();
-        for (s, t, raw, g) in &level {
-            // One press moves a part by 6 dB at most: a nudge toward a band balance, not a new mix.
-            let want = (anchor + t - raw).clamp(g - 6.0, g + 6.0).clamp(-24.0, 6.0);
+        // One press moves a part by 6 dB at most: a nudge toward a band balance, not a new mix.
+        let mut wants: Vec<f32> = level.iter().map(|(_, t, raw, g)| (anchor + t - raw).clamp(g - 6.0, g + 6.0).clamp(-24.0, 6.0)).collect();
+        // The person's own playing ends up at least 1 LU above every other part.
+        for i in 0..level.len() {
+            if !own.contains(level[i].0) {
+                continue;
+            }
+            let top = (0..level.len()).filter(|&j| !own.contains(level[j].0)).map(|j| level[j].2 + wants[j]).fold(f32::MIN, f32::max);
+            let need = top + 1.0 - level[i].2;
+            if need > wants[i] {
+                wants[i] = need.clamp(level[i].3 - 6.0, level[i].3 + 6.0).clamp(-24.0, 6.0);
+            }
+        }
+        for (k, (s, _t, _raw, g)) in level.iter().enumerate() {
+            let want = wants[k];
             let name = crate::widgets::target_title(s).to_lowercase();
             if (want - g).abs() < 0.75 {
                 right.push(name);
@@ -1705,7 +1721,11 @@ impl Builder {
         if !right.is_empty() {
             text.push_str(&format!(" The {} already sat well.", list(&right)));
         }
-        text.push_str(" Undo puts the levels back.");
+        let heard: Vec<String> = level.iter().enumerate().filter(|(_, l)| own.contains(l.0)).map(|(_, l)| crate::widgets::target_title(l.0).to_lowercase()).collect();
+        if !heard.is_empty() {
+            text.push_str(&format!(" Your {} now leads, above the band.", list(&heard)));
+        }
+        text.push_str(" (The numbers are how far each part is turned from how it came in, not how loud it sounds.) Undo puts the levels back.");
         Ok(text)
     }
 
