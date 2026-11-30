@@ -105,6 +105,10 @@ pub struct Take {
     /// Missing in older songs: it is then the section's tempo (filled in on load).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played_bpm: Option<f64>,
+    /// How far the take is moved from how it was played, in semitones (2 = a whole step up).
+    /// The take is pitch-shifted from the original file (tempo kept); 0 plays it as recorded.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub semitones: f32,
 }
 
 pub const TAKE_LANES: [&str; 5] = ["guitar", "lead", "bass", "keys", "voice"];
@@ -317,9 +321,56 @@ impl Section {
             if t.played_bpm.is_some_and(|b| !(20.0..=400.0).contains(&b)) {
                 bail!("section '{}': take '{}' was played at {:?} bpm; give a tempo from 20 to 400", self.id, t.id, t.played_bpm);
             }
+            if !t.semitones.is_finite() || t.semitones.abs() > 24.0 {
+                bail!("section '{}': take '{}' is moved {} semitones; at most 24 up or down", self.id, t.id, t.semitones);
+            }
             if !ids.insert(&t.id) {
                 bail!("section '{}': two takes are called '{}'", self.id, t.id);
             }
+        }
+        Ok(())
+    }
+    /// Moves the section by `semis` semitones: its chords (spelled with flats when `flats`, else
+    /// sharps), the written notes of the bass and the note parts, and every recorded take (pitch-
+    /// shifted when played, from the original file). Drums do not change. Nothing changes when a
+    /// written note or a take would go out of range.
+    pub fn move_key(&mut self, semis: i32, flats: bool) -> Result<()> {
+        if semis == 0 {
+            return Ok(());
+        }
+        let mv = |n: &WNote| -> Result<WNote> {
+            let k = n.key as i32 + semis;
+            if !(0..=127).contains(&k) {
+                bail!("section '{}': the written note {} would go out of range", self.id, key_name(n.key));
+            }
+            Ok(WNote { key: k as u8, ..*n })
+        };
+        let bass: Option<Vec<WNote>> = self.bass.as_ref().map(|b| b.notes.iter().map(mv).collect()).transpose()?;
+        let mut parts: BTreeMap<String, Vec<WNote>> = BTreeMap::new();
+        for (k, p) in &self.parts {
+            parts.insert(k.clone(), p.notes.iter().map(mv).collect::<Result<_>>()?);
+        }
+        let mut takes = vec![];
+        for t in &self.takes {
+            // Added in whole steps of the scale, so moving back gives back exactly 0.
+            let s = (t.semitones as f64 + semis as f64) as f32;
+            if s.abs() > 24.0 {
+                bail!("section '{}': the take '{}' would be moved more than 24 semitones from how it was played", self.id, t.id);
+            }
+            takes.push(s);
+        }
+        let chords = crate::theory::move_chords(&self.chords, semis, flats);
+        self.chords = chords;
+        if let (Some(b), Some(n)) = (self.bass.as_mut(), bass) {
+            b.notes = n;
+        }
+        for (k, n) in parts {
+            if let Some(p) = self.parts.get_mut(&k) {
+                p.notes = n;
+            }
+        }
+        for (t, s) in self.takes.iter_mut().zip(takes) {
+            t.semitones = s;
         }
         Ok(())
     }

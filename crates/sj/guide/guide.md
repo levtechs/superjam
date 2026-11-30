@@ -297,6 +297,11 @@ and the others keep their ratio to it; `set_tempo {section, bpm}` sets one secti
 new tempo, recorded takes are stretched, and nothing is lost: going 5 faster then 5 slower gives back exactly
 the same song and the same sound. `undo_song` undoes it like any song change.
 
+Changing the key: `set_key {section, key: "E minor"}` moves one part the shortest way (at most 6 semitones) to
+that key (E minor and G major count as one), or `set_key {section, semitones: -2}`; with no section the whole
+song moves. Chords, written notes and the bass follow, drums stay, recorded takes are pitch-shifted (timing
+kept), a kept idea's key follows, and moving back gives back exactly what was there.
+
 Reading the render:
 - Choruses 2 to 4 LU louder than verses. Less: raise chorus intensity and comping velocity or lower the
   verse ones. More: the verse is too thin.

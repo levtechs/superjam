@@ -486,7 +486,7 @@ pub fn stems_cached_in(song: &Song, perf: &Performance, rate: u32, cache: &mut S
                 Job::Take(t) => {
                     let meta = std::fs::metadata(&t.path).ok();
                     ("take", &t.lane, &t.path, meta.as_ref().map(|m| m.len()), meta.and_then(|m| m.modified().ok())).hash(&mut hs);
-                    (t.dur_s.to_bits(), t.src_start_s.to_bits(), t.loop_s.map(f64::to_bits), t.gain.to_bits(), t.stretch.to_bits()).hash(&mut hs);
+                    (t.dur_s.to_bits(), t.src_start_s.to_bits(), t.loop_s.map(f64::to_bits), t.gain.to_bits(), t.stretch.to_bits(), t.semitones.to_bits()).hash(&mut hs);
                     end = t.dur_s;
                 }
             }

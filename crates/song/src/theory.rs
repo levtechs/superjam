@@ -307,9 +307,147 @@ pub fn key_name(k: u8) -> String {
     format!("{}{}", N[(k % 12) as usize], k as i32 / 12 - 1)
 }
 
+const SHARPS: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const FLATS: [&str; 12] = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
+
+/// A pitch class spelled with sharps or flats.
+pub fn note_name(pc: u8, flats: bool) -> &'static str {
+    if flats { FLATS[(pc % 12) as usize] } else { SHARPS[(pc % 12) as usize] }
+}
+
+/// A key's tonic and whether it is minor: "E minor", "Em", "E min", "A major", "A", "F#m".
+pub fn key_tonic(key: &str) -> Option<(u8, bool)> {
+    let key = key.trim();
+    let (pc, used) = pitch_class(key)?;
+    let rest = key[used..].trim().to_lowercase();
+    let minor = rest.starts_with("min") || rest == "m" || rest.starts_with("m ") || rest.starts_with("m:") || rest.starts_with(":min");
+    Some((pc, minor))
+}
+
+/// The key signature as the pitch class of the major key that shares it: E minor and G major
+/// are both 7 (the same notes).
+pub fn key_sig(key: &str) -> Option<u8> {
+    key_tonic(key).map(|(pc, minor)| (pc + if minor { 3 } else { 0 }) % 12)
+}
+
+/// Whether a key signature (see `key_sig`) is written with flats: F, Bb, Eb, Ab, Db and
+/// their minors. The others, F# major / D# minor included, use sharps.
+pub fn sig_flats(sig: u8) -> bool {
+    matches!(sig % 12, 5 | 10 | 3 | 8 | 1)
+}
+
+/// The smallest move (-6..=6 semitones, -6 rather than +6) from one key signature to another.
+pub fn shift_between(from_sig: u8, to_sig: u8) -> i32 {
+    let d = (to_sig as i32 - from_sig as i32).rem_euclid(12);
+    if d >= 6 { d - 12 } else { d }
+}
+
+/// A note name or a chord name moved by `semis`, the root and a slash bass respelled; the rest
+/// is kept as written ("C#m7" up 1 is "Dm7", "G/B" up 2 is "A/C#", "E:min" up 2 is "F#:min").
+/// Text that does not start with a note letter comes back unchanged.
+pub fn move_name(name: &str, semis: i32, flats: bool) -> String {
+    let Some((pc, used)) = pitch_class(name) else { return name.to_string() };
+    let root = note_name((pc as i32 + semis).rem_euclid(12) as u8, flats);
+    let rest = &name[used..];
+    match rest.rsplit_once('/') {
+        Some((q, b)) if pitch_class(b).is_some_and(|(_, n)| n == b.len()) => {
+            let (bp, _) = pitch_class(b).unwrap();
+            format!("{root}{q}/{}", note_name((bp as i32 + semis).rem_euclid(12) as u8, flats))
+        }
+        _ => format!("{root}{rest}"),
+    }
+}
+
+/// A chord line ("Em | C . G | % | D") moved by `semis`; bar lines, holds and spacing are kept.
+pub fn move_chords(text: &str, semis: i32, flats: bool) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut word = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() || c == '|' {
+            if !word.is_empty() {
+                out.push_str(&move_name(&word, semis, flats));
+                word.clear();
+            }
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    if !word.is_empty() {
+        out.push_str(&move_name(&word, semis, flats));
+    }
+    out
+}
+
+/// A key name moved by `semis`, written as it was ("E minor" up 2 is "F# minor", "Am" up 1
+/// is "Bbm"), spelled the way the new key is written.
+pub fn move_key_name(key: &str, semis: i32) -> String {
+    let Some(sig) = key_sig(key) else { return key.to_string() };
+    let flats = sig_flats((sig as i32 + semis).rem_euclid(12) as u8);
+    let key = key.trim();
+    let Some((pc, used)) = pitch_class(key) else { return key.to_string() };
+    format!("{}{}", note_name((pc as i32 + semis).rem_euclid(12) as u8, flats), &key[used..])
+}
+
+/// The key signature that fits a chord line best (see `key_sig`): the major scale holding the
+/// most chord roots as chords of the key (a minor chord on its 2nd, 3rd or 6th, a major chord
+/// on its 1st, 4th or 5th), the first and last chords as home breaking ties. None without chords.
+pub fn chords_sig(text: &str) -> Option<u8> {
+    let chords: Vec<Chord> = text.split(|c: char| c.is_whitespace() || c == '|').filter_map(|w| parse_chord(w).ok()).collect();
+    if chords.is_empty() {
+        return None;
+    }
+    let mut best = (f64::MIN, 0u8);
+    for sig in 0..12u8 {
+        let mut score = 0.0;
+        for c in &chords {
+            let d = (c.root as i32 - sig as i32).rem_euclid(12);
+            let minor = c.third() == Some(3);
+            let major = c.third() == Some(4);
+            score += match d {
+                0 | 5 | 7 if major => 1.0,
+                2 | 4 | 9 if minor => 1.0,
+                11 if minor && c.fifth() == Some(6) => 1.0,
+                0 | 2 | 4 | 5 | 7 | 9 | 11 if !minor && !major => 0.8,
+                0 | 2 | 4 | 5 | 7 | 9 | 11 => 0.3,
+                _ => 0.0,
+            };
+        }
+        for c in [chords.first(), chords.last()].into_iter().flatten() {
+            let d = (c.root as i32 - sig as i32).rem_euclid(12);
+            if (d == 0 && c.third() != Some(3)) || (d == 9 && c.third() != Some(4)) {
+                score += 0.25;
+            }
+        }
+        if score > best.0 {
+            best = (score, sig);
+        }
+    }
+    Some(best.1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moving_keys() {
+        assert_eq!(move_chords("Em | C | G | D", 2, false), "F#m | D | A | E");
+        assert_eq!(move_chords("F#m | D | A | E", -2, false), "Em | C | G | D");
+        assert_eq!(move_chords("Am7 . G/B | % |C", 1, true), "Bbm7 . Ab/C | % |Db");
+        assert_eq!(move_name("E:min", 2, false), "F#:min");
+        assert_eq!(move_key_name("E minor", 2), "F# minor");
+        assert_eq!(move_key_name("Am", 1), "Bbm");
+        assert_eq!(move_key_name("G major", -2), "F major");
+        assert_eq!(key_sig("E minor"), key_sig("G major"));
+        assert_eq!(key_sig("Em"), Some(7));
+        assert_eq!(key_sig("A major"), Some(9));
+        assert_eq!(shift_between(7, 0), 5);
+        assert_eq!(shift_between(9, 7), -2);
+        assert_eq!(shift_between(0, 6), -6);
+        assert_eq!(chords_sig("Em | C | G | D"), Some(7));
+        assert_eq!(chords_sig("A | D | E | A"), Some(9));
+        assert_eq!(chords_sig("Am | F | C | G"), Some(0));
+    }
     #[test]
     fn chords() {
         assert_eq!(parse_chord("Am").unwrap().ivals, vec![0, 3, 7]);

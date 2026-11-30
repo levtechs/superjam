@@ -207,16 +207,87 @@ fn wsola(ch: &[Vec<f32>], out_len: usize, rate: f64) -> Vec<Vec<f32>> {
     out.into_iter().map(|v| v[n..n + out_len].to_vec()).collect()
 }
 
-/// A stretched file kept in memory, by file, its size and time, and the factor.
-type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>, u64);
+/// Moves `ch` by `semis` semitones and plays it at `k` seconds per second, in one go: a stretch
+/// by `k` times the pitch ratio (pitch kept, attacks in place), then read back faster or slower
+/// by the pitch ratio, which moves the pitch and brings the length to `round(len * k)`.
+/// At `semis` 0 this is `stretch` itself.
+pub fn shift(ch: &[Vec<f32>], k: f64, semis: f64, rate: f64) -> Vec<Vec<f32>> {
+    if semis == 0.0 {
+        return stretch(ch, k, rate);
+    }
+    let len = ch.first().map(|c| c.len()).unwrap_or(0);
+    let r = 2f64.powf(semis / 12.0);
+    let long = stretch(ch, k * r, rate);
+    resample(&long, r, (len as f64 * k).round() as usize)
+}
+
+/// Reads `ch` every `step` samples (step > 1 is faster, so higher), `out_len` samples, with a
+/// windowed-sinc filter that keeps the result below the new half sample rate (no aliasing when
+/// going up). Kernel taps come from a table, so this is quick.
+pub fn resample(ch: &[Vec<f32>], step: f64, out_len: usize) -> Vec<Vec<f32>> {
+    const ZC: f64 = 16.0; // zero crossings on each side
+    const OS: usize = 256; // table steps per input sample
+    let fc = (1.0 / step).min(1.0) * 0.95;
+    let half = ZC / fc; // kernel half-width in input samples
+    let n_tab = (half * OS as f64).ceil() as usize + 2;
+    let tab: Vec<f32> = (0..n_tab)
+        .map(|i| {
+            let x = i as f64 / OS as f64;
+            if x >= half {
+                return 0.0;
+            }
+            let s = if x == 0.0 { 1.0 } else { (std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * fc * x) };
+            // Blackman window over -half..half.
+            let w = 0.42 + 0.5 * (std::f64::consts::PI * x / half).cos() + 0.08 * (2.0 * std::f64::consts::PI * x / half).cos();
+            (fc * s * w) as f32
+        })
+        .collect();
+    let kern = |d: f64| -> f32 {
+        let p = d.abs() * OS as f64;
+        let i = p as usize;
+        if i + 1 >= n_tab {
+            return 0.0;
+        }
+        let f = (p - i as f64) as f32;
+        tab[i] + (tab[i + 1] - tab[i]) * f
+    };
+    let len = ch.first().map(|c| c.len()).unwrap_or(0) as i64;
+    let reach = half.ceil() as i64;
+    let mut out: Vec<Vec<f32>> = vec![vec![0f32; out_len]; ch.len()];
+    let mut w: Vec<f32> = Vec::with_capacity(2 * reach as usize + 2);
+    for o in 0..out_len {
+        let pos = o as f64 * step;
+        let c0 = pos.floor() as i64;
+        let lo = (c0 - reach + 1).max(0);
+        let hi = (c0 + reach).min(len - 1);
+        if hi < lo {
+            continue;
+        }
+        w.clear();
+        w.extend((lo..=hi).map(|j| kern(pos - j as f64)));
+        for (c, src) in ch.iter().enumerate() {
+            let s = &src[lo as usize..=hi as usize];
+            out[c][o] = s.iter().zip(&w).map(|(a, b)| a * b).sum();
+        }
+    }
+    out
+}
+
+/// A stretched file kept in memory, by file, its size and time, the factor and the semitones.
+type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>, u64, u64);
 
 static CACHE: Mutex<Vec<(Key, Arc<Vec<Vec<f32>>>)>> = Mutex::new(Vec::new());
 const KEEP: usize = 12;
 
 /// The stretched audio for a file, from the cache or made now (`make` reads and stretches).
 pub fn cached(path: &std::path::Path, k: f64, make: impl FnOnce() -> anyhow::Result<Vec<Vec<f32>>>) -> anyhow::Result<Arc<Vec<Vec<f32>>>> {
+    cached_moved(path, k, 0.0, make)
+}
+
+/// Like `cached`, for audio stretched by `k` and moved by `semis` semitones.
+pub fn cached_moved(path: &std::path::Path, k: f64, semis: f64, make: impl FnOnce() -> anyhow::Result<Vec<Vec<f32>>>) -> anyhow::Result<Arc<Vec<Vec<f32>>>> {
     let meta = std::fs::metadata(path).ok();
-    let key: Key = (path.to_path_buf(), meta.as_ref().map(|m| m.len()).unwrap_or(0), meta.and_then(|m| m.modified().ok()), k.to_bits());
+    let key: Key = (path.to_path_buf(), meta.as_ref().map(|m| m.len()).unwrap_or(0), meta.and_then(|m| m.modified().ok()), k.to_bits(), semis.to_bits());
     if let Some((_, a)) = CACHE.lock().unwrap().iter().find(|(x, _)| *x == key) {
         return Ok(a.clone());
     }

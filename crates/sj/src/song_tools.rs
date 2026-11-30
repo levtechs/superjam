@@ -13,8 +13,8 @@ use song::model::{self, COMPS, NOTE_PARTS, TPQ};
 use std::collections::BTreeMap;
 use song::{BassPart, DrumPart, NotePart, Section, Song, Take, store};
 
-const NAMES: [&str; 19] =
-    ["set_tempo", "part_for_playing", "accept_song", "reject_song", "set_take", "get_song_events", "export_song_wav", "get_song", "set_song", "set_section", "find_grooves", "set_drums", "set_bass", "set_part", "remove_from_song", "undo_song", "render_song", "set_song_loop", "get_song_options"];
+const NAMES: [&str; 20] =
+    ["set_tempo", "set_key", "part_for_playing", "accept_song", "reject_song", "set_take", "get_song_events", "export_song_wav", "get_song", "set_song", "set_section", "find_grooves", "set_drums", "set_bass", "set_part", "remove_from_song", "undo_song", "render_song", "set_song_loop", "get_song_options"];
 
 pub fn has(name: &str) -> bool {
     NAMES.contains(&name)
@@ -159,6 +159,11 @@ pub fn defs() -> Vec<ToolDef> {
             schema: schema(json!({"bpm": {"type": "number", "description": "Quarter notes per minute, 40 to 260."}, "section": {"type": "string", "description": "Only this section (optional)."}}), &["bpm"]),
         },
         ToolDef {
+            name: "set_key",
+            description: "Moves one section (`section`), or the whole song (no section), to another key. Give `semitones` (-12 to 12; 2 is a whole step up) or `key` (\"E minor\", \"G major\", ...): with `key` the part moves the smallest way (at most 6 semitones) to that key signature (E minor and G major count as one). The chords are respelled for the new key, written notes of the bass and the note parts move with them, drums stay, and recorded takes are pitch-shifted from the original recording with their tempo unchanged, so moving back gives back exactly what was there. A section that is a kept idea gets its idea's key updated. One song version; undo_song goes back.",
+            schema: schema(json!({"section": {"type": "string", "description": "Only this section (optional; default the whole song)."}, "semitones": {"type": "integer", "description": "How far to move, -12 to 12 (negative is down)."}, "key": {"type": "string", "description": "Or the key to move to, e.g. \"E minor\" or \"A major\"."}}), &[]),
+        },
+        ToolDef {
             name: "remove_from_song",
             description: "Removes a part from a section (`part`: drums, bass, guitar, keys or lead), a recorded take (`take`: its id), or the whole section (neither), which also takes it out of the order.",
             schema: schema(json!({"section": sec, "part": {"type": "string"}, "take": {"type": "string"}}), &["section"]),
@@ -222,13 +227,27 @@ pub fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
 
 /// A song tool run for `who` ("human" changes move the accepted version along).
 pub fn call_by(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
-    let before = store::load(&ctx.session.dir).ok().flatten().map(|s| s.rev).unwrap_or(0);
+    let old = store::load(&ctx.session.dir).ok().flatten();
+    let before = old.as_ref().map(|s| s.rev).unwrap_or(0);
     let mut out = match name {
         "accept_song" => return accept_song(ctx, who),
-        "reject_song" => return reject_song(ctx),
+        "reject_song" => {
+            let out = reject_song(ctx)?;
+            if let (Some(o), Some(n)) = (&old, store::load(&ctx.session.dir).ok().flatten()) {
+                sync_idea_keys(&ctx.session.dir, o, &n);
+            }
+            return Ok(out);
+        }
         _ => call_inner(ctx, name, a)?,
     };
-    let after = store::load(&ctx.session.dir).ok().flatten().map(|s| s.rev).unwrap_or(0);
+    let new = store::load(&ctx.session.dir).ok().flatten();
+    let after = new.as_ref().map(|s| s.rev).unwrap_or(0);
+    // An idea's key follows its section (set_key, and an undo of one).
+    if let (Some(o), Some(n)) = (&old, &new) {
+        if after != before {
+            sync_idea_keys(&ctx.session.dir, o, n);
+        }
+    }
     if after != before {
         song::draft::after_change(&ctx.session.dir, before, after, who)?;
     }
@@ -388,7 +407,7 @@ fn change(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
         None => return Err(need(ctx).unwrap_err()),
     };
     let id = s(a, "section").unwrap_or_default();
-    if !matches!(name, "set_song" | "set_tempo") && id.is_empty() {
+    if !matches!(name, "set_song" | "set_tempo" | "set_key") && id.is_empty() {
         bail!("give `section`, the name of the section to make or change (for example \"verse\")");
     }
     check_level(a)?;
@@ -396,6 +415,7 @@ fn change(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
         "set_song" => set_song(&mut song, a)?,
         "set_section" => set_section(&mut song, &id, a)?,
         "set_tempo" => set_tempo(&mut song, a)?,
+        "set_key" => set_key(&mut song, a, &ctx.session.dir)?,
         "set_drums" => set_drums(&mut song, &id, a)?,
         "set_bass" => set_bass(&mut song, &id, a)?,
         "set_part" => set_part(&mut song, &id, a)?,
@@ -431,7 +451,7 @@ fn change(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Out> {
         _ => song_line(&song),
     };
     let mut text = format!("{note} (song version {}).\n{body}", song.rev);
-    if matches!(name, "set_section" | "set_song" | "set_tempo") {
+    if matches!(name, "set_section" | "set_song" | "set_tempo" | "set_key") {
         text.push_str(&check_text(&song));
     }
     if !next.is_empty() {
@@ -451,6 +471,134 @@ fn set_tempo(song: &mut Song, a: &Value) -> Result<(String, String)> {
     let list: Vec<String> = did.iter().map(|(id, a, b)| format!("'{id}' {} to {} bpm", bpm(*a), bpm(*b))).collect();
     let stretched = if takes > 0 { format!("; {takes} recorded take{} stretched to fit, pitch unchanged", if takes == 1 { "" } else { "s" }) } else { String::new() };
     Ok((format!("Tempo changed: {}{stretched}", list.join(", ")), "render_song to hear it; undo_song or set_tempo back gives back exactly what was there".into()))
+}
+
+/// A section's key signature (`theory::key_sig`) and its name: the key its idea was heard in,
+/// else the key its chords fit best, else the song's key.
+fn section_key(sec: &Section, song: &Song, ideas: &[jam::Idea]) -> Option<(u8, String)> {
+    use song::theory::{chords_sig, key_sig, note_name, sig_flats};
+    if let Some(i) = ideas.iter().find(|i| i.section == sec.id) {
+        if let Some(s) = key_sig(&i.take.key) {
+            return Some((s, i.take.key.clone()));
+        }
+    }
+    if let Some(s) = chords_sig(&sec.chords) {
+        // Named minor when the first chord is the minor home chord of that signature.
+        let first = sec.chords.split(|c: char| c.is_whitespace() || c == '|').find_map(|w| song::theory::parse_chord(w).ok());
+        let minor = first.is_some_and(|c| c.third() == Some(3) && c.root == (s + 9) % 12);
+        let name = if minor { format!("{} minor", note_name((s + 9) % 12, sig_flats(s))) } else { format!("{} major", note_name(s, sig_flats(s))) };
+        return Some((s, name));
+    }
+    key_sig(&song.key).map(|s| (s, key_words(&song.key)))
+}
+
+/// "Em" as "E minor", "A" as "A major"; names already in words are kept.
+fn key_words(k: &str) -> String {
+    let k = k.trim();
+    match (song::theory::key_tonic(k), song::theory::pitch_class(k)) {
+        (Some((_, minor)), Some((_, used))) if !k.contains(' ') => format!("{} {}", &k[..used], if minor { "minor" } else { "major" }),
+        _ => k.to_string(),
+    }
+}
+
+fn set_key(song: &mut Song, a: &Value, dir: &std::path::Path) -> Result<(String, String)> {
+    use song::theory::{key_sig, key_tonic, move_key_name, shift_between, sig_flats};
+    let only = s(a, "section").filter(|x| !x.is_empty());
+    let ideas = jam::load_ideas(dir);
+    let want = s(a, "key").filter(|x| !x.is_empty());
+    let semis_arg = a.get("semitones").filter(|v| !v.is_null());
+    if want.is_some() && semis_arg.is_some() {
+        bail!("give `semitones` or `key`, not both");
+    }
+    let whom = only.as_deref().map(|x| format!("\"{x}\"")).unwrap_or_else(|| "the song".into());
+    // The key the part is in now, and the sections that move.
+    let (from_sig, from_name, moved): (Option<u8>, String, Vec<String>) = match &only {
+        Some(id) => {
+            let sec = song.section(id).ok_or_else(|| anyhow!("there is no section '{id}'. Sections: {}", ids(song)))?;
+            let k = section_key(sec, song, &ideas);
+            (k.as_ref().map(|x| x.0), k.map(|x| x.1).unwrap_or_default(), vec![id.clone()])
+        }
+        None => {
+            if song.sections.is_empty() {
+                bail!("the song has no sections yet; nothing to move");
+            }
+            let k = key_sig(&song.key).map(|s| (s, key_words(&song.key))).or_else(|| song.lead_section().and_then(|x| section_key(x, song, &ideas)));
+            (k.as_ref().map(|x| x.0), k.map(|x| x.1).unwrap_or_default(), song.sections.iter().map(|x| x.id.clone()).collect())
+        }
+    };
+    let semis: i32 = match (&want, semis_arg) {
+        (Some(k), _) => {
+            let to = key_sig(k).filter(|_| key_tonic(k).is_some()).ok_or_else(|| anyhow!("'{k}' is not a key; write it like E minor, G major, F# minor, Bb major"))?;
+            let from = from_sig.ok_or_else(|| anyhow!("cannot tell what key {whom} is in now (no chords and no key); give `semitones` instead"))?;
+            let d = shift_between(from, to);
+            if d == 0 {
+                bail!("{whom} is already in {from_name}, which has the same notes as {k}; nothing changed");
+            }
+            d
+        }
+        (None, Some(v)) => {
+            let n = v.as_f64().filter(|x| x.fract() == 0.0 && (-12.0..=12.0).contains(x)).ok_or_else(|| anyhow!("`semitones` is a whole number from -12 to 12 (2 is a whole step up)"))? as i32;
+            if n == 0 {
+                bail!("`semitones` is 0; nothing to move");
+            }
+            n
+        }
+        (None, None) => bail!("give `semitones` (-12 to 12) or `key` (like \"E minor\")"),
+    };
+    let mut takes = 0usize;
+    for id in &moved {
+        let sig = section_key(song.section(id).unwrap(), song, &ideas).map(|k| k.0).or(from_sig).unwrap_or(0);
+        let flats = sig_flats((sig as i32 + semis).rem_euclid(12) as u8);
+        let sec = song.section_mut(id).unwrap();
+        sec.move_key(semis, flats)?;
+        takes += sec.takes.len();
+    }
+    if only.is_none() {
+        song.key = move_key_name(&song.key, semis);
+    }
+    let what = match &only {
+        Some(id) => format!("Moved \"{id}\""),
+        None => "Moved the whole song".to_string(),
+    };
+    let by = format!("{} semitone{} {}", semis.abs(), if semis.abs() == 1 { "" } else { "s" }, if semis > 0 { "up" } else { "down" });
+    let keys = if from_name.is_empty() { String::new() } else { format!(", from {from_name} to {}", move_key_name(&from_name, semis)) };
+    let rec = match takes {
+        0 => String::new(),
+        1 => ". The recorded playing was pitch-shifted to match, its timing unchanged".to_string(),
+        n => format!(". The {n} recorded takes were pitch-shifted to match, their timing unchanged"),
+    };
+    Ok((format!("{what} {by}{keys}{rec}"), "render_song to hear it; set_key back (or undo_song) gives back exactly what was there".into()))
+}
+
+/// Keeps each idea's key (in ideas.json) in step with its section after a song change: when the
+/// section's recorded take was moved by some semitones (set_key, or an undo of one), the idea's
+/// key and chords move by as much.
+fn sync_idea_keys(dir: &std::path::Path, before: &Song, after: &Song) {
+    use song::theory::{key_sig, move_chords, move_key_name, move_name, sig_flats};
+    let mut ideas = jam::load_ideas(dir);
+    let mut changed = false;
+    for i in &mut ideas {
+        let (Some(b), Some(a)) = (before.section(&i.section), after.section(&i.section)) else { continue };
+        let Some(d) = a.takes.iter().find_map(|t| b.takes.iter().find(|x| x.id == t.id).map(|x| t.semitones - x.semitones)) else { continue };
+        if d == 0.0 || d.fract() != 0.0 {
+            continue;
+        }
+        let d = d as i32;
+        let flats = key_sig(&i.take.key).map(|s| sig_flats((s as i32 + d).rem_euclid(12) as u8)).unwrap_or(false);
+        for t in std::iter::once(&mut i.take).chain(i.layers.iter_mut()) {
+            t.key = move_key_name(&t.key, d);
+            t.chords = move_chords(&t.chords, d, flats);
+            for bar in &mut t.chord_bars {
+                for (_, c) in &mut bar.chords {
+                    *c = move_name(c, d, flats);
+                }
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        let _ = jam::save_ideas(dir, &ideas);
+    }
 }
 
 fn set_song(song: &mut Song, a: &Value) -> Result<(String, String)> {

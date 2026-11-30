@@ -28,6 +28,8 @@ pub struct PlacedTake {
     /// Seconds played for each second of the file (1 = as recorded; 1.04 = 4% slower).
     /// `src_start_s` and `loop_s` are in the stretched file's seconds.
     pub stretch: f64,
+    /// Semitones the take is moved from how it was played (0 = as played).
+    pub semitones: f32,
 }
 
 /// Seconds a take plays for each second of its file in this section: its played tempo
@@ -105,6 +107,7 @@ pub fn place(sec: &Section, nth: usize, t0: f64, dir: Option<&Path>) -> Result<V
             loop_s,
             gain: 10f32.powf(t.gain_db / 20.0),
             stretch: k,
+            semitones: t.semitones,
         });
     }
     Ok(out)
@@ -146,18 +149,30 @@ pub fn audio_at(path: &Path, k: f64) -> Result<std::sync::Arc<Vec<Vec<f32>>>> {
     })
 }
 
+/// The file's audio played at `k` seconds per second and moved by `semis` semitones, made from
+/// the untouched original in one pass (`stretch::shift`) and kept in memory like `audio_at`.
+pub fn audio_moved(path: &Path, k: f64, semis: f32) -> Result<std::sync::Arc<Vec<Vec<f32>>>> {
+    if semis == 0.0 {
+        return audio_at(path, k);
+    }
+    crate::stretch::cached_moved(path, k, semis as f64, || {
+        let a = read(path)?;
+        Ok(crate::stretch::shift(&a.ch, k, semis as f64, a.rate))
+    })
+}
+
 /// Sample rate of a WAV (header only).
 pub fn wav_rate(path: &Path) -> Result<f64> {
     Ok(hound::WavReader::open(path).with_context(|| format!("cannot open {}", path.display()))?.spec().sample_rate as f64)
 }
 
 pub fn render_into(tracks: &mut BTreeMap<String, Stem>, takes: &[PlacedTake], rate: u32, frames: usize) -> Result<()> {
-    let mut files: BTreeMap<(PathBuf, u64), Audio> = BTreeMap::new();
+    let mut files: BTreeMap<(PathBuf, u64, u32), Audio> = BTreeMap::new();
     let r = rate as f64;
     for t in takes {
-        let key = (t.path.clone(), t.stretch.to_bits());
+        let key = (t.path.clone(), t.stretch.to_bits(), t.semitones.to_bits());
         if !files.contains_key(&key) {
-            let a = if t.stretch == 1.0 { read(&t.path)? } else { Audio { rate: wav_rate(&t.path)?, ch: audio_at(&t.path, t.stretch)? } };
+            let a = if t.stretch == 1.0 && t.semitones == 0.0 { read(&t.path)? } else { Audio { rate: wav_rate(&t.path)?, ch: audio_moved(&t.path, t.stretch, t.semitones)? } };
             files.insert(key.clone(), a);
         }
         let a = &files[&key];
