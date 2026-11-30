@@ -465,6 +465,27 @@ impl St {
                     take_rects.push((r, n));
                     lp.rect_filled(r, 2.0, dim(colour, if quiet { 0.12 } else { 0.28 }));
                     lp.rect_stroke(r, 2.0, Stroke::new(1.0, dim(colour, 0.5)), egui::StrokeKind::Inside);
+                    // The take's own waveform, as it plays (stretched, repeated, cut), so a take can be
+                    // told apart at a glance.
+                    if let Some(env) = view.take_env.as_ref().and_then(|e| e.iter().find(|(l, _)| l == lane)).map(|(_, e)| e) {
+                        let peak = env.iter().fold(0.0f32, |m, v| m.max(*v)).max(1e-4);
+                        let mid = r.center().y;
+                        let half = (r.height() / 2.0 - 3.0).max(2.0);
+                        let (x0, x1) = (r.left().max(lanes.left()), r.right().min(lanes.right()));
+                        let hz = crate::builder::ENV_HZ as f64;
+                        let mut x = x0;
+                        while x < x1 {
+                            let t = tl.left_s + ((x - lanes.left()) / pps) as f64;
+                            let t2 = tl.left_s + ((x + 1.0 - lanes.left()) / pps) as f64;
+                            let (a, b) = ((t * hz).max(0.0) as usize, ((t2 * hz).max(0.0) as usize).max((t * hz).max(0.0) as usize + 1));
+                            let v = env.get(a..b.min(env.len())).map(|w| w.iter().fold(0.0f32, |m, v| m.max(*v))).unwrap_or(0.0);
+                            let h = (v / peak).sqrt() * half;
+                            if h > 0.5 {
+                                lp.line_segment([egui::pos2(x, mid - h), egui::pos2(x, mid + h)], Stroke::new(1.0, dim(colour, if quiet { 0.35 } else { 0.8 })));
+                            }
+                            x += 1.0;
+                        }
+                    }
                     lp.with_clip_rect(r).text(r.left_top() + vec2(3.0, 0.0), egui::Align2::LEFT_TOP, if lane == "voice" { "your singing" } else { "your playing" }, egui::FontId::proportional(9.0), colour);
                 }
             }

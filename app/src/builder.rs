@@ -411,6 +411,9 @@ pub struct DraftView {
     pub can_go_back: bool,
 }
 
+/// Values a second in `View::take_env`.
+pub const ENV_HZ: u32 = 60;
+
 #[derive(Clone)]
 pub struct View {
     pub rev: u64,
@@ -441,6 +444,9 @@ pub struct View {
     pub whole: bool,
     /// Shown before its sound is ready (a project just opened): Play waits for it.
     pub preparing: bool,
+    /// How loud each lane with recorded takes is over the song, `ENV_HZ` values a second, for drawing
+    /// the takes' waveforms on the timeline.
+    pub take_env: Option<Arc<Vec<(String, Vec<f32>)>>>,
     pub song_draft: Option<DraftView>,
     /// The style asked of the practice drummer, if one was.
     pub practice_style: Option<String>,
@@ -508,7 +514,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_draft: None, undo_keep: None, redo: None, song_view: None, whole_loops: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_draft: None, undo_keep: None, redo: None, song_view: None, whole_loops: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.run(job_rx);
     })?;
     Ok(Handle { jobs, events, working, pulse })
@@ -580,6 +586,8 @@ struct Builder {
     redo: Option<Redo>,
     song_view: Option<(u64, Arc<SongView>)>,
     whole_loops: Option<(u64, Arc<Loops>)>,
+    /// The takes' waveforms for the loops they were drawn from (by the loops' address).
+    env_cache: Option<(usize, Arc<Vec<(String, Vec<f32>)>>)>,
     /// An answer to send once the screen shows the change (see `look_then`).
     answer: Option<Event>,
     /// Rendered pieces of the song, so a change re-renders only the parts it touched.
@@ -1025,7 +1033,8 @@ impl Builder {
             Err(e) => return self.problem(format!("{e:#}")),
         };
         match self.view(&st, &loops, song.as_ref(), &key) {
-            Ok(view) => {
+            Ok(mut view) => {
+                view.take_env = self.take_env(&loops, view.song.as_deref());
                 if std::env::var_os("SJ_TRACE").is_some() {
                     eprintln!("look: view ok, draft {}, sections {:?}", view.song_draft.is_some(), view.song.as_ref().map(|s| s.sections.len()));
                 }
@@ -1049,6 +1058,39 @@ impl Builder {
             }
             Err(e) => self.problem(format!("{e:#}")),
         }
+    }
+
+    /// The loudness over time of each lane that has a recorded take, from the song's own sound (so a
+    /// take shows exactly as it plays: stretched, repeated, cut).
+    fn take_env(&mut self, loops: &Arc<Loops>, song: Option<&SongView>) -> Option<Arc<Vec<(String, Vec<f32>)>>> {
+        let song = song.filter(|s| !s.takes.is_empty())?;
+        let at = Arc::as_ptr(loops) as usize;
+        if let Some((p, e)) = &self.env_cache {
+            if *p == at {
+                return Some(e.clone());
+            }
+        }
+        let rate = loops.rate as f64;
+        let step = (rate / ENV_HZ as f64).max(1.0) as usize;
+        let mut lanes: Vec<String> = song.takes.iter().map(|t| t.0.clone()).collect();
+        lanes.sort();
+        lanes.dedup();
+        let mut out = Vec::new();
+        for lane in lanes {
+            let Some(i) = render::sources::source_index(&lane) else { continue };
+            let Some(stem) = loops.tracks.get(i) else { continue };
+            let n = stem.l.len().min(stem.r.len());
+            let env: Vec<f32> = (0..n.div_ceil(step))
+                .map(|b| {
+                    let (a, z) = (b * step, ((b + 1) * step).min(n));
+                    (a..z).fold(0.0f32, |m, k| m.max(stem.l[k].abs().max(stem.r[k].abs())))
+                })
+                .collect();
+            out.push((lane, env));
+        }
+        let e = Arc::new(out);
+        self.env_cache = Some((at, e.clone()));
+        Some(e)
     }
 
     /// Writes the song through its blocks to a sound file, at a steady loudness.
@@ -1564,6 +1606,7 @@ impl Builder {
             song: song_view,
             whole: self.whole,
             preparing: false,
+            take_env: None,
             practice_style: st.loop_cfg.style.clone(),
             song_draft,
             // The selected part's drums, else the first part in the order that has a drummer.
