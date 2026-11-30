@@ -499,7 +499,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         std::thread::Builder::new().name("superjam-pulse".into()).spawn(move || pulse_thread(weak, dir, tx, wake))?;
     }
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_draft: None, undo_keep: None, redo: None, song_view: None, whole_loops: None, stems: song::render::StemCache::default(), working: flag };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_draft: None, undo_keep: None, redo: None, song_view: None, whole_loops: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.run(job_rx);
     })?;
     Ok(Handle { jobs, events, working, pulse })
@@ -571,6 +571,8 @@ struct Builder {
     redo: Option<Redo>,
     song_view: Option<(u64, Arc<SongView>)>,
     whole_loops: Option<(u64, Arc<Loops>)>,
+    /// An answer to send once the screen shows the change (see `look_then`).
+    answer: Option<Event>,
     /// Rendered pieces of the song, so a change re-renders only the parts it touched.
     stems: song::render::StemCache,
     working: Arc<std::sync::atomic::AtomicBool>,
@@ -646,8 +648,7 @@ impl Builder {
                             });
                         }
                     }
-                    self.look();
-                    self.send(Event::Called { name, text: out.text, is_error: out.is_error });
+                    self.look_then(Event::Called { name, text: out.text, is_error: out.is_error });
                 }
                 Ok(Job::PutPart { section, lane }) => {
                     if self.redo.take().is_some() {
@@ -656,32 +657,29 @@ impl Builder {
                     let r = self.put_part(&section, &lane);
                     self.undo_keep = None;
                     self.undo_song = None;
-                    self.look();
                     let (text, is_error) = match r {
                         Ok(()) => (format!("The built-in {lane} plays in this part again. Your take is still there, on top of it."), false),
                         Err(e) => (format!("Could not bring the built-in {lane} back: {e:#}."), true),
                     };
-                    self.send(Event::Called { name: "put_part".into(), text, is_error });
+                    self.look_then(Event::Called { name: "put_part".into(), text, is_error });
                 }
                 Ok(Job::Undo { then_loop }) => {
                     let r = self.undo(then_loop);
-                    self.look();
                     let (text, is_error) = match r {
                         Ok(()) => ("Undone.".to_string(), false),
                         Err(e) => (format!("Could not undo: {e:#}."), true),
                     };
                     self.send(Event::CanRedo(self.redo.as_ref().map(|_| "what you undid".to_string())));
-                    self.send(Event::Called { name: "undo".into(), text, is_error });
+                    self.look_then(Event::Called { name: "undo".into(), text, is_error });
                 }
                 Ok(Job::Redo) => {
                     let r = self.redo();
-                    self.look();
                     let (text, is_error) = match r {
                         Ok(what) => (format!("Redone: {what}."), false),
                         Err(e) => (format!("Could not redo: {e:#}."), true),
                     };
                     self.send(Event::CanRedo(None));
-                    self.send(Event::Called { name: "redo".into(), text, is_error });
+                    self.look_then(Event::Called { name: "redo".into(), text, is_error });
                 }
                 Ok(Job::Export { path, everything }) => {
                     let (text, is_error) = match self.export(&path, everything) {
@@ -904,6 +902,16 @@ impl Builder {
         }
     }
 
+    /// Runs `look` and sends `answer` as soon as the screen shows the change:
+    /// before a long render when one is needed, else after the view is sent.
+    fn look_then(&mut self, answer: Event) {
+        self.answer = Some(answer);
+        self.look();
+        if let Some(a) = self.answer.take() {
+            self.send(a);
+        }
+    }
+
     fn look_inner(&mut self) {
         self.activity();
         let mut st = match self.ctx.session.load() {
@@ -984,6 +992,17 @@ impl Builder {
                         view.preparing = true;
                         view.range = view.section.as_ref().and_then(|id| sv.sections.iter().find(|x| &x.id == id)).map(|x| ((x.start_s * r) as usize, (((x.start_s + x.dur_s) * r) as usize).min(frames)));
                         self.send(Event::Updated { view });
+                    }
+                }
+            }
+        }
+        if let (true, Some(s), false) = (self.whole, &song, self.key.is_empty()) {
+            let stale = self.whole_loops.as_ref().filter(|w| w.0 != s.rev).map(|w| w.1.clone());
+            if let Some(old) = stale {
+                if let Ok(view) = self.view(&st, &old, song.as_ref(), "updating") {
+                    self.send(Event::Updated { view });
+                    if let Some(a) = self.answer.take() {
+                        self.send(a);
                     }
                 }
             }

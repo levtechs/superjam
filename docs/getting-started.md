@@ -71,6 +71,8 @@ little, and turns it into **idea A**, looping with a drummer and a bass player.
 - To keep a different stretch, drag across it on the tape first, then press K.
 - **Keep as** chooses what it is: guitar, lead, bass made from your guitar, or voice.
 - While an idea loops, K puts the next phrase **on top of it**. The Keep button always says where it will go.
+  If the idea already has your guitar chords and you play a melody over it, the melody goes on top as a lead;
+  new chords become a new idea. Undo, then K, keeps it the other way.
 - You can also drop a sound file (WAV, a voice memo, mp3, AIFF or FLAC) on the window. It becomes a new idea.
 
 On the idea's card:
@@ -136,8 +138,12 @@ The **Song** tab shows the whole song on a timeline: every part, the drums, bass
     them (Shift: an octave), Alt turns off the snapping;
   - **type a chord name** (G6, Am7, Bb/D ...) and press Enter: its notes come in at the orange line, selected.
     Up and Down try other voicings. "G Em C D" puts in one chord per bar. Click an empty spot to move the line;
-    typing a letter A to G over the roll starts a chord too.
+    typing a letter A to G over the roll starts a chord too. Typed chords also become the part's chords, so the
+    bass and the other instruments follow them.
   Changing a note of a pattern writes that instrument out note by note; Undo goes back to the pattern.
+- **A sound that is not in the list**: ask your agent in words ("make a soft, bell-like keys sound for the
+  chorus"). It builds the sound and it appears at the top of each part's Sound list, marked "(new)". Pick it,
+  listen, then **Keep this sound** or **Discard it** (the part goes back to its usual sound).
 - **Tempo**: change a part's tempo at the top of its panel. Your recorded takes are stretched to fit without
   changing their pitch, from the untouched original, so going back to the old tempo gives exactly the old sound.
 - **Right-click a part** to move it earlier or later, play it twice, take it out of the song, or add a part.
