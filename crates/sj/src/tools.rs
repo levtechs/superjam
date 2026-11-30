@@ -274,7 +274,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value, default_as: Option<String>)
     };
     // One line per call, so a session can be replayed and timed afterwards.
     ctx.session.log(&json!({"t": now_ms() as u64, "call": name, "by": who, "error": out.is_error, "ms": t0.elapsed().as_millis() as u64,
-        "query": args.get("query").or(args.get("name")).or(args.get("topic")).or(args.get("block")).cloned().unwrap_or(Value::Null),
+        "query": args.get("query").or(args.get("name")).or(args.get("topic")).or(args.get("block")).or(args.get("id")).cloned().unwrap_or(Value::Null),
         "block": args.get("block").cloned().unwrap_or(Value::Null), "section": args.get("section").cloned().unwrap_or(Value::Null)}));
     if let Ok(st) = ctx.session.load() {
         let _ = std::fs::write(seen_path(ctx, &who), serde_json::to_string(&st).unwrap_or_default());

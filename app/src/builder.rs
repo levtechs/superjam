@@ -279,7 +279,9 @@ pub fn groove_words(grooves: &[jam::GrooveChoice]) -> Vec<(String, String)> {
         let pick = feats[i].iter().find(|w| feats.iter().enumerate().all(|(j, o)| j == i || !o.contains(w))).or(feats[i].first()).copied().unwrap_or("steady");
         let mut name = format!("{}, {pick}", style(g));
         if out.iter().any(|(n, _)| n == &name) {
-            name = format!("{name} {}", i + 1);
+            // Same words as a chip before it: add another of its features, else its recorded tempo.
+            let more = feats[i].iter().filter(|w| **w != pick).map(|w| format!("{name}, {w}")).find(|n| !out.iter().any(|(o, _)| o == n));
+            name = more.unwrap_or_else(|| format!("{name}, {:.0} bpm take", g.bpm));
         }
         let all = feats[i].join(", ");
         out.push((name, format!("A real drummer's take ({}), recorded at {:.0} bpm: {all}. It plays at your idea's tempo.", style(g), g.bpm)));
@@ -1657,6 +1659,19 @@ fn overview(loops: &render::sources::Loops, cols: usize) -> (Vec<[f32; 2]>, Vec<
 
 /// One line of the session log as a sentence, or `None` for lines that only
 /// repeat another (every build is also logged as a call).
+/// The made sound a log line is about, as " \"Warm pad\"" (its name, or its id made readable).
+fn sound_name(v: &Value) -> String {
+    match v["query"].as_str().filter(|q| !q.is_empty()) {
+        Some(q) => {
+            let q = q.strip_prefix("custom:").unwrap_or(q).replace('-', " ");
+            let mut c = q.chars();
+            let q = match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str(), None => q };
+            format!(" \"{q}\"")
+        }
+        None => String::new(),
+    }
+}
+
 fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Option<LogLine> {
     let t_ms = v["t"].as_u64().unwrap_or(0) as u128;
     let by = v["by"].as_str().unwrap_or("agent").to_string();
@@ -1738,11 +1753,11 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
         "accept_song" => "kept the song changes".to_string(),
         "reject_song" => "undid the song changes".to_string(),
         "set_tempo" => "changed the tempo".to_string(),
-        "create_instrument" => "made a new sound: pick it at the top of a part's Sound list to try it, then keep it".to_string(),
-        "revise_instrument" => "changed a sound it made".to_string(),
-        "accept_instrument" => "kept a made sound".to_string(),
-        "reject_instrument" => "discarded a made sound".to_string(),
-        "audition_instrument" => "tried out a made sound".to_string(),
+        "create_instrument" => format!("made a new sound{}: pick it at the top of a part's Sound list to try it, then keep it", sound_name(v)),
+        "revise_instrument" => format!("changed the sound{}", sound_name(v)),
+        "accept_instrument" => format!("kept the sound{}", sound_name(v)),
+        "reject_instrument" => format!("discarded the sound{}", sound_name(v)),
+        "audition_instrument" => format!("tried out the sound{}", sound_name(v)),
         "list_instruments" => "looked through the sounds".to_string(),
         "read_recording" => "read a recording".to_string(),
         "keep_phrase" => "kept a phrase from a recording".to_string(),

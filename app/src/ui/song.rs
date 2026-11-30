@@ -79,6 +79,8 @@ impl St {
     pub(crate) fn open_section(&mut self, id: &str) {
         self.select(Some(id.to_string()));
         self.want_panel = Some(Tab::Section(id.to_string()));
+        let name = self.part_name(id);
+        self.say(format!("Opened {name} in its own panel below, looping. Edit its notes, chords and sounds there; \"Back to the song\" closes it."), false);
     }
 
     /// Mutes or brings back sources (instant; remembered in the project).

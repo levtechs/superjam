@@ -265,7 +265,9 @@ impl St {
                     if let Some(e) = inst::faust::entry(&self.project, cid).filter(|e| e.draft()) {
                         let sname = e.manifest.name.clone();
                         if ui.add(egui::Button::new(RichText::new("Keep this sound").color(Color32::from_gray(20))).fill(BRAND)).on_hover_text("It is new. Keep it and it stays in this project's Sound lists.").clicked() {
-                            self.call_say("accept_instrument", json!({"id": cid}), format!("Kept the sound \"{sname}\". It is in every part's Sound list now."));
+                            let draft = self.view.as_ref().is_some_and(|v| v.song_draft.is_some());
+                            let extra = if draft { " The song change that put it on this part is still a draft: \"Keep song changes\" at the top keeps that too." } else { "" };
+                            self.call_say("accept_instrument", json!({"id": cid}), format!("Kept the sound \"{sname}\". It is in every part's Sound list now.{extra}"));
                         }
                         if ui.button("Discard it").on_hover_text("Throws the new sound away; this part goes back to its usual sound.").clicked() {
                             let usual = match lane.as_str() { "guitar" => "guitar", "keys" => "keys", _ => "lead" };

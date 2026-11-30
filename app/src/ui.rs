@@ -103,6 +103,8 @@ pub struct St {
     pending: VecDeque<Pending>,
     /// What Undo would take back: how to name it, and the section to loop again afterwards.
     pub undo: Option<(String, Option<String>)>,
+    /// When Undo last asked before reaching back into an earlier sitting.
+    undo_asked: Option<std::time::Instant>,
     /// The last keep put a mark on the tape (a dropped file does not).
     kept_mark: bool,
     /// The newest request of an agent's `transport` tool that has been carried out.
@@ -336,6 +338,7 @@ impl App {
                 rewind: false,
                 pending: VecDeque::new(),
                 undo: None,
+                undo_asked: None,
                 kept_mark: false,
                 seq_done: 0,
                 view_range: (None, false),
@@ -737,6 +740,17 @@ impl St {
             self.say("Nothing to undo.", false);
             return;
         };
+        // A change from an earlier sitting: say what it is first, and do it on the second press.
+        if what.contains("before you opened it") {
+            let asked = self.undo_asked.is_some_and(|t| t.elapsed().as_secs_f32() < 15.0);
+            if !asked {
+                self.undo_asked = Some(std::time::Instant::now());
+                self.undo = Some((what, then_loop));
+                self.say("Undo now would take back the last change from before you opened this project. Press Undo again to do that.", false);
+                return;
+            }
+        }
+        self.undo_asked = None;
         if self.builder.jobs.send(Job::Undo { then_loop }).is_ok() {
             self.undid = Some(what.trim_end_matches('.').to_string());
             self.say(format!("Taking back: {what}…"), false);
