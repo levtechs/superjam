@@ -442,7 +442,9 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
     // Played along with the band (a known bar line): a phrase of 4 bars whose last note rings
     // into a fifth bar is a 4-bar phrase. When the last bar holds only a note or two, or a few in
     // its first half, keep it again without that bar.
-    if opts.bar_line.is_some() && !opts.exact {
+    // The same holds for a phrase played alone (round 38: a 4-bar arpeggio kept as 5): the
+    // shorter keep then uses the tempo and bar line just read, so only the length changes.
+    if !opts.exact {
         let bars = k.selection.bars.unwrap_or(0);
         if let (true, Some(start), Some(g)) = (bars >= 3 && bars % 2 == 1, k.selection.bar_start, k.analysis.grid.as_ref()) {
             let bpb = opts.beats_per_bar.max(1) as f64;
@@ -455,6 +457,10 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
                 let mut o2 = opts.clone();
                 o2.exact = true;
                 o2.best_pass = false;
+                if o2.bar_line.is_none() {
+                    o2.known_bpm = Some(60.0 / g.period);
+                    o2.bar_line = Some(k.offset + g.time_of(start as f64 * bpb));
+                }
                 let from = (k.offset + k.selection.start - 0.05).max(0.0);
                 if let Ok(t2) = keep(audio, rate, (from, k.offset + last - 0.01), &o2, session) {
                     if t2.bars + 1 == bars {

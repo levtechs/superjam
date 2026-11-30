@@ -1015,7 +1015,7 @@ impl Builder {
             });
         }
         if lifted {
-            what.push(if step > 0.0 { "the rest 2 dB louder" } else { "the rest 2 dB quieter" });
+            what.push(if step > 0.0 { "the rest a little louder" } else { "the rest a little quieter" });
         }
         anyhow::ensure!(!what.is_empty(), "this part has no drums or bass style to change");
         let word = ENERGY[level.min(2) as usize];
@@ -1429,7 +1429,8 @@ impl Builder {
             Err(e) => return self.problem(format!("the song cannot be read: {e:#}")),
         };
         // With a song, the song is what plays, always; a selected section is only a loop range.
-        self.whole = song.as_ref().is_some_and(|s| !s.order.is_empty());
+        let outside = st.loop_cfg.section.as_ref().is_some_and(|id| song.as_ref().is_some_and(|s| !s.order.contains(id) && s.section(id).is_some()));
+        self.whole = song.as_ref().is_some_and(|s| !s.order.is_empty()) && !outside;
         // A song of several parts opens playing through, not stuck in the loop it was left on.
         if self.key.is_empty() && st.loop_cfg.section.is_some() && song.as_ref().is_some_and(|s| s.order.len() > 1) {
             let _ = self.ctx.session.update(|s| {
@@ -2070,7 +2071,11 @@ impl Builder {
                     sec.chords = r.clone();
                 }
                 let before = cur.as_ref().map(|s| s.rev).unwrap_or(0);
-                let song = jam::into_song(cur, sec, &take, genre.as_deref().unwrap_or("rock"));
+                let shaped = cur.as_ref().is_some_and(song_shaped);
+                let mut song = jam::into_song(cur, sec, &take, genre.as_deref().unwrap_or("rock"));
+                if shaped {
+                    song.order.retain(|x| x != &id);
+                }
                 let saved = song::store::save(&dir, song, &format!("the human kept idea {id}"))?;
                 song::draft::after_change(&dir, before, saved.rev, "human")?;
                 self.kept_undo = Some(KeepUndo { before, after: saved.rev, ideas: ideas_before.clone(), new_idea: Some(id.clone()), loop_before: loop_before.clone() });
@@ -2088,6 +2093,9 @@ impl Builder {
                     says.push('.');
                 }
                 says = says.replacen("Kept ", &format!("New idea {}: kept ", id.to_uppercase()), 1);
+                if shaped {
+                    says.push_str(" It is not in the song (the song already has its shape): \"Put it in the song\" on its card adds it.");
+                }
                 // Fast single notes are often read at twice the speed they were played.
                 if take.single_line && job.known_bpm.is_none() && take.bpm > 125.0 {
                     if let Some(half) = take.other_tempos.iter().find(|t| (**t * 2.0 - take.bpm).abs() < take.bpm * 0.04) {
@@ -2861,10 +2869,15 @@ pub fn outside_words(outside: &[String]) -> String {
 }
 
 /// "moved 2 semitones down" / "moved a semitone up".
+/// A song that has been given a shape (a named part, an intro or outro, a part played twice): a new idea no longer
+/// goes into it by itself.
+pub fn song_shaped(s: &song::Song) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    s.order.iter().any(|id| !seen.insert(id.clone()) || !(id.len() == 1 && id.chars().all(|c| c.is_ascii_lowercase())))
+}
+
 pub fn shift_words(s: i32) -> String {
-    let n = s.abs();
-    let way = if s > 0 { "up" } else { "down" };
-    if n == 1 { format!("moved a semitone {way}") } else { format!("moved {n} semitones {way}") }
+    if s > 0 { "moved up".to_string() } else { "moved down".to_string() }
 }
 
 /// The keys of a song's parts other than `but`, read from their chords (one entry per part that has chords).

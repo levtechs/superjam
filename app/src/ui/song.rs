@@ -371,8 +371,20 @@ impl St {
             ui.label(RichText::new(&title).strong());
             let (_, main_key, judge) = song_key_parts(&view, &song);
             let _ = judge;
-            let key_text = match main_key {
-                Some((_, k)) => format!("in {k} · "),
+            let (keyed, _, _) = song_key_parts(&view, &song);
+            let heard = {
+                let mut n: Vec<(String, usize)> = Vec::new();
+                for k in &keyed {
+                    match n.iter_mut().find(|x| x.0 == k.1) {
+                        Some(e) => e.1 += 1,
+                        None => n.push((k.1.clone(), 1)),
+                    }
+                }
+                n.into_iter().max_by_key(|x| x.1).map(|x| x.0)
+            };
+            let key_text = match (main_key, heard) {
+                (Some((_, k)), Some(h)) if song.key_set && crate::builder::key_sig(&k) != crate::builder::key_sig(&h) => format!("in {h} (you picked {k}) · "),
+                (Some((_, k)), _) => format!("in {k} · "),
                 _ => String::new(),
             };
             ui.label(RichText::new(format!("{key_text}{}:{:02} · {}", total / 60, total % 60, parts_text(&song))).weak());
@@ -440,24 +452,26 @@ impl St {
                                 b.push(h.clone());
                             }
                             let mut out: Vec<String> = (0..bars).map(|i| b[i % b.len()].clone()).collect();
-                            let n = out.len();
-                            if let Some(l) = out.last_mut() {
-                                *l = h.clone();
-                            }
-                            if n >= 3 {
-                                if let Some(v) = &lead_in {
-                                    out[n - 2] = v.clone();
+                            match &lead_in {
+                                Some(v) => {
+                                    out.push(v.clone());
+                                    out.push(h.clone());
+                                }
+                                None => {
+                                    if let Some(l) = out.last_mut() {
+                                        *l = h.clone();
+                                    }
                                 }
                             }
                             out.join(" | ")
                         });
                         let key_words = main_key.clone().unwrap_or_default();
                         let text = match (&ending, &lead_in) {
-                            (Some(_), Some(v)) if bars >= 3 => format!("An outro: {bars} bars of {l}, then {v} leads home to {key_words}"),
+                            (Some(_), Some(v)) => format!("An outro: {bars} bars of {l}, then two bars of {v} leading home to {key_words}"),
                             (Some(_), _) => format!("An outro: {bars} bars of {l}, ending in {key_words}"),
                             _ => format!("An outro: {bars} bars of {l}"),
                         };
-                        items.push(("outro", Some(src), song.order.len() + 1, text, false, ending, "The end of the song: the band plays that part, then its last two bars lead home to the song's key (your recorded playing stops before them). Open it to change it; Undo takes it away."));
+                        items.push(("outro", Some(src), song.order.len() + 1, text, false, ending, "The end of the song: the band and your playing go through that part once more, then two more bars lead home to the song's key. Open it to change it; Undo takes it away."));
                     }
                     for (name, src, at, text, thin, chords, hint) in items {
                         let Some(src) = src else { continue };
@@ -489,7 +503,7 @@ impl St {
                 });
             });
             if let Some((name, src, at, srcl, thin, chords)) = add {
-                let bars = song.sections.iter().find(|x| x.id == src).map(|x| x.bars).unwrap_or(4).min(4);
+                let bars = chords.as_ref().map(|c| c.split('|').count() as u32).unwrap_or_else(|| song.sections.iter().find(|x| x.id == src).map(|x| x.bars).unwrap_or(4).min(4));
                 let how = if thin { ", drums and bass only" } else { "" };
                 let end_key = song_key_parts(&view, &song).1.map(|m| m.1).unwrap_or_default();
                 let tail: Vec<String> = chords.as_ref().map(|c| c.split('|').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
@@ -498,11 +512,12 @@ impl St {
                     [.., h] => format!(", ending on {h} ({end_key})"),
                     _ => String::new(),
                 };
-                let say = format!("Added an {name}: {bars} bars of {srcl}{how}{ends}, {}. Click its name to hear it; open it to change it.", if name == "intro" { "before everything" } else { "after everything" });
+                let shown = if name == "outro" && lead_in.is_some() && bars >= 3 && tail.len() >= 2 { bars - 2 } else { bars };
+                let say = format!("Added an {name}: {shown} bars of {srcl}{how}{ends}, {}. Click its name to hear it; open it to change it.", if name == "intro" { "before everything" } else { "after everything" });
                 let mut args = json!({ "section": name, "copy_from": src, "bars": bars, "at": at, "thin": thin });
                 if let Some(c) = chords {
                     args["chords"] = json!(c);
-                    if name == "outro" && bars >= 3 {
+                    if name == "outro" && lead_in.is_some() && bars >= 3 {
                         args["takes_bars"] = json!(bars - 2);
                     }
                 }

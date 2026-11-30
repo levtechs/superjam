@@ -483,7 +483,7 @@ impl St {
     }
 
     fn drums_tap(&mut self, ui: &mut Ui, view: &View, dv: &DrumsView) {
-        if !self.drums.tap || ui.ctx().egui_wants_keyboard_input() || view.frames == 0 {
+        if !self.drums.tap || super::typing_now(ui.ctx()) || view.frames == 0 {
             return;
         }
         self.drums.tap_heard |= self.playing;

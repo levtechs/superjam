@@ -294,6 +294,11 @@ impl St {
     /// anything else becomes a new idea; `other` asks for the opposite.
     pub fn keep_as(&mut self, other: bool) {
         if self.jam.keeping {
+            self.say("Still keeping the last phrase. K works again as soon as it is done.", false);
+            return;
+        }
+        if self.view.is_none() {
+            self.say("The project is still opening. Press K again in a moment: your playing stays on the tape.", false);
             return;
         }
         let flip = std::mem::take(&mut self.jam.again_other);
@@ -879,6 +884,22 @@ impl St {
         let looped = view.section.as_deref() == Some(id.as_str());
         let name = super::song::idea_title(&id);
         let then_loop = looped.then(|| id.clone());
+        if let Some(song) = view.song.as_ref().filter(|s| !s.order.is_empty() && !s.order.contains(&id)) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{name} is not in the song yet.")).weak().small());
+                let mut order = song.order.clone();
+                let at = jam::closing_from(&order);
+                let before = order.get(at).map(|x| super::song::section_label(view, x));
+                order.insert(at, id.clone());
+                let say = match &before {
+                    Some(b) => format!("{name} is in the song now, before {b}. Drag it on the Song tab to move it; Undo takes it out."),
+                    None => format!("{name} is in the song now, at the end. Drag it on the Song tab to move it; Undo takes it out."),
+                };
+                if ui.add_enabled(self.busy == 0, egui::Button::new("Put it in the song").small()).clicked() {
+                    self.call_with("set_song", json!({ "order": order }), super::Pending { say: Some(say), undo: Some((format!("putting {name} in the song"), None)) });
+                }
+            });
+        }
         // His playing now under chords in another key: say so here too, with the same two ways out.
         let clash = view.song.as_ref().and_then(|song| super::song::take_clashes(view, song).into_iter().find(|c| c.id == id));
         match clash {
@@ -1035,7 +1056,7 @@ impl St {
                         ui.label(RichText::new("Or set it:").weak().small());
                         let r = ui.add(egui::DragValue::new(&mut typed).update_while_editing(false).range(40.0..=240.0).speed(0.4).fixed_decimals(0).suffix(" bpm"));
                         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, "My tempo"));
-                        if ui.button("Keep at this tempo").clicked() && (typed - now).abs() >= 0.5 {
+                        if ui.button("Keep at this tempo").clicked() {
                             pick = Some(typed);
                             ui.close();
                         }
@@ -1373,7 +1394,9 @@ impl St {
         let mut bad: Option<String> = ui.data(|d| d.get_temp(bad_key));
         let refused: Option<String> = ui.data(|d| d.get_temp(refused_key));
         let mut sent: Option<String> = ui.data(|d| d.get_temp(sent_key));
-        if sent.as_deref().is_some_and(|s| s.trim() == current.trim()) {
+        let spelled = crate::widgets::spell_out(current);
+        let current = spelled.as_str();
+        if sent.as_deref().is_some_and(|s| crate::widgets::spell_out(s) == current) {
             ui.data_mut(|d| d.remove::<String>(sent_key));
             sent = None;
         }
@@ -1399,7 +1422,7 @@ impl St {
         if r.lost_focus() {
             let edited: bool = ui.data_mut(|d| d.remove_temp::<bool>(edited_key)).unwrap_or(false);
             text = crate::widgets::chords_by_bar(&text);
-            if text.trim() == current.trim() {
+            if crate::widgets::spell_out(&text) == current {
                 if bad.take().is_some() {
                     self.say("The chords stay as they were.", false);
                 } else if edited {

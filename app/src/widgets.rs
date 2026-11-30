@@ -260,3 +260,24 @@ pub fn chords_by_bar(text: &str) -> String {
     }
     t.split_whitespace().collect::<Vec<_>>().join(" | ")
 }
+
+/// "E | % | Am | %" as he reads it: "E | E | Am | Am" (a bar of "%" plays the bar before it).
+pub fn spell_out(chords: &str) -> String {
+    if !chords.contains('%') {
+        return chords.trim().to_string();
+    }
+    let mut last = String::new();
+    let bars: Vec<String> = chords
+        .split('|')
+        .map(|b| {
+            let b = b.trim();
+            if b == "%" && !last.is_empty() {
+                last.clone()
+            } else {
+                last = b.to_string();
+                b.to_string()
+            }
+        })
+        .collect();
+    bars.join(" | ")
+}

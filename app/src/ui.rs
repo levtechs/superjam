@@ -564,15 +564,19 @@ impl App {
         let ctx = ui.ctx().clone();
         self.st.open_tabs = self.dock.iter_all_tabs().map(|(_, t)| t.clone()).collect();
         self.st.jam.learning = playit::open_section(&ctx);
-        if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+        // Shortcuts work unless he is typing. A clicked button keeps egui's focus, so "is any widget
+        // focused" would swallow K and Space after every click, and Space would press that button again:
+        // take Space before any widget sees it.
+        let typing = typing_now(&ctx);
+        if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
             self.st.toggle_play();
         }
-        if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::K)) {
+        if !typing && ctx.input(|i| i.key_pressed(egui::Key::K)) {
             // Shift+K keeps the other way: as a new idea when K would add on top, and the reverse.
             let other = ctx.input(|i| i.modifiers.shift);
             self.st.keep_as(other);
         }
-        if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+        if !typing && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
             if ctx.input(|i| i.modifiers.shift) {
                 self.st.redo_now();
             } else {
@@ -610,7 +614,7 @@ impl App {
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.st.toolbar(ui));
         if self.st.jam.replace_take.is_some() {
-            if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !typing_now(&ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.st.cancel_record_again();
             } else {
                 egui::Panel::top("record-again").show(ui, |ui| self.st.record_again_bar(ui));
@@ -2757,4 +2761,9 @@ pub(crate) fn after_solo_text(view: &View) -> String {
 /// Reads a level typed into a fader: "-6", "+3.5", "-6 dB".
 fn parse_db(t: &str) -> Option<f64> {
     t.trim().trim_end_matches("dB").trim().trim_start_matches('+').parse::<f64>().ok()
+}
+
+/// Whether a text field (a name, chords, a number being typed) has the keyboard.
+fn typing_now(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|f| egui::text_edit::TextEditState::load(ctx, f).is_some())
 }
