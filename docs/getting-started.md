@@ -74,7 +74,8 @@ little, and turns it into **idea A**, looping with a drummer and a bass player.
 - **Keep as** chooses what it is: guitar, lead, bass made from your guitar, or voice.
 - While an idea loops, K puts the next phrase **on top of it**. The Keep button always says where it will go.
   If the idea already has your guitar chords and you play a melody over it, the melody goes on top as a lead;
-  new chords become a new idea. Undo, then K, keeps it the other way.
+  new chords become a new idea. Undo, then K, keeps it the other way, and the small "Keep somewhere else"
+  menu beside Keep keeps the next phrase the other way at once (Shift+K does too).
 - Playing you did not keep is not lost when you close SuperJam or switch projects: it is saved with the project
   and back on the tape next time you open it (the status line says so), so K or a drag still keeps it.
   On the tape it is marked "from last time".
@@ -185,6 +186,11 @@ They are on the start page under "Songs to open first", and an empty project off
 **File > Open recent**, as "Demo - ...". The one called
 "Two Bars of Sunday (your takes)" is built around two of your own recordings. Nothing is overwritten if you
 run the command twice.
+
+When parts were kept on different days they may not match. The Song tab then says so under its title: a part
+at another tempo gets a button that plays it at the song's tempo (recorded playing is stretched without
+changing its pitch, and Undo puts it back exactly), and a part in another key is named (E minor and G major
+count as the same key).
 
 ## 8. The mix
 
