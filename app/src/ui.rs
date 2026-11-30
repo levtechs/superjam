@@ -1148,7 +1148,7 @@ impl St {
                     if name == "export" {
                         self.saving = false;
                     }
-                    let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part" | "export");
+                    let own = matches!(name.as_str(), "keep" | "undo" | "redo" | "put_part" | "export" | "balance");
                     let pending = if own { Pending::default() } else { self.pending.pop_front().unwrap_or_default() };
                     if !is_error {
                         // What Undo and Redo would do next is told by the background thread
@@ -2287,6 +2287,12 @@ impl St {
             } else {
                 ui.label(RichText::new("M silences a part. S hears only that part.").weak().small());
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let busy = self.busy();
+                if ui.add_enabled(!busy, egui::Button::new("Balance it for me").small()).on_hover_text("Sets each instrument's level the way a band is usually mixed: bass just under the drums, guitar close to them, keys further back, a lead or a voice on top. Undo puts the levels back.").clicked() && self.builder.jobs.send(crate::builder::Job::Balance).is_ok() {
+                    self.busy += 1;
+                }
+            });
         });
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {

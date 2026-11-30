@@ -42,6 +42,8 @@ pub enum Job {
     /// Saves the song as a sound file, from the sound already prepared for playing.
     /// Save the song to a sound file; `everything` leaves no muted or un-soloed part out.
     Export { path: PathBuf, everything: bool },
+    /// Set each instrument's level against the drums (one Undo step).
+    Balance,
     /// Put back a built-in part the person had put their own take in place of.
     PutPart { section: String, lane: String },
 }
@@ -787,6 +789,13 @@ impl Builder {
                     self.tell_undo_redo();
                     self.look_then(Event::Called { name: "redo".into(), text, is_error });
                 }
+                Ok(Job::Balance) => {
+                    let (text, is_error) = match self.balance() {
+                        Ok(t) => (t, false),
+                        Err(e) => (format!("Could not balance the parts: {e:#}."), true),
+                    };
+                    self.look_then(Event::Called { name: "balance".into(), text, is_error });
+                }
                 Ok(Job::Export { path, everything }) => {
                     let (text, is_error) = match self.export(&path, everything) {
                         Ok(t) => (t, false),
@@ -1383,6 +1392,89 @@ impl Builder {
     }
 
     /// Every part of the whole song, ready to play through the blocks.
+    /// Each instrument at a usual level against the drums (a band mix: bass just under the kit, guitar close,
+    /// keys further back, a lead or a voice on top). Parts that make no sound are left alone.
+    fn balance(&mut self) -> anyhow::Result<String> {
+        const TARGET: [(&str, f32, &str); 5] = [("bass", -5.0, "bass"), ("guitar", 0.0, "guitar"), ("keys", -6.0, "keys"), ("lead", 1.0, "lead"), ("voice", 2.0, "voice")];
+        let dir = self.ctx.session.dir.clone();
+        let st = self.ctx.session.load()?;
+        let loops = match song::store::load(&dir)? {
+            Some(song) if !song.order.is_empty() => self.whole_song(&song)?,
+            _ => self.ctx.loops(&st)?,
+        };
+        let rate = loops.rate;
+        let gain = |s: &str| st.gains_db.get(s).copied().unwrap_or_else(|| render::sources::default_gain_db(s));
+        let at = |s: &str| render::sources::SOURCES.iter().position(|x| *x == s);
+        // The kit as heard: every drum mic at its level, then the Drums fader.
+        let mut kit = kit::Stem { l: vec![0.0; loops.frames], r: vec![0.0; loops.frames] };
+        for (i, s) in render::sources::SOURCES.iter().enumerate() {
+            if !render::sources::is_drum_bus(s) {
+                continue;
+            }
+            let g = pedal::db_to_lin(gain(s));
+            let t = &loops.tracks[i];
+            for (k, (l, r)) in t.l.iter().zip(&t.r).enumerate().take(loops.frames) {
+                kit.l[k] += l * g;
+                kit.r[k] += r * g;
+            }
+        }
+        let drums = render::measure::lufs(&kit, rate) + st.gains_db.get("drums").copied().unwrap_or(0.0);
+        let mut level = vec![];
+        for (s, t, _) in TARGET {
+            let Some(i) = at(s) else { continue };
+            let raw = render::measure::lufs(&loops.tracks[i], rate);
+            if raw.is_finite() && raw > -60.0 {
+                level.push((s, t, raw, gain(s)));
+            }
+        }
+        anyhow::ensure!(!level.is_empty(), "nothing but the drums plays yet");
+        // Against the drums; with no drums, against the loudest part.
+        let anchor = if drums.is_finite() && drums > -60.0 { drums } else { level.iter().map(|(_, t, raw, g)| raw + g - t).fold(f32::MIN, f32::max) };
+        let before = mix_snap(&st);
+        let mut louder = vec![];
+        let mut quieter = vec![];
+        let mut right = vec![];
+        let mut new_gains = st.gains_db.clone();
+        for (s, t, raw, g) in &level {
+            // One press moves a part by 6 dB at most: a nudge toward a band balance, not a new mix.
+            let want = (anchor + t - raw).clamp(g - 6.0, g + 6.0).clamp(-24.0, 6.0);
+            let name = crate::widgets::target_title(s).to_lowercase();
+            if (want - g).abs() < 0.75 {
+                right.push(name);
+                continue;
+            }
+            if want > *g { louder.push(name) } else { quieter.push(name) }
+            new_gains.insert(s.to_string(), (want * 10.0).round() / 10.0);
+        }
+        if louder.is_empty() && quieter.is_empty() {
+            return Ok("The parts already sit well against the drums, so nothing changed.".into());
+        }
+        self.ctx.session.update(|st| {
+            st.gains_db = new_gains.clone();
+            Ok(())
+        })?;
+        let after = mix_snap(&self.ctx.session.load()?);
+        self.record("balancing the parts".into(), None, Step::Levels { before, after });
+        let list = |v: &Vec<String>| match v.len() {
+            0 => String::new(),
+            1 => v[0].clone(),
+            _ => format!("{} and {}", v[..v.len() - 1].join(", "), v[v.len() - 1]),
+        };
+        let mut parts = vec![];
+        if !louder.is_empty() {
+            parts.push(format!("the {} louder", list(&louder)));
+        }
+        if !quieter.is_empty() {
+            parts.push(format!("the {} quieter", list(&quieter)));
+        }
+        let mut text = format!("Balanced against the drums: {}.", parts.join(", "));
+        if !right.is_empty() {
+            text.push_str(&format!(" The {} already sat well.", list(&right)));
+        }
+        text.push_str(" Undo puts the levels back.");
+        Ok(text)
+    }
+
     fn whole_song(&mut self, song: &song::Song) -> anyhow::Result<Arc<Loops>> {
         if let Some((rev, l)) = &self.whole_loops {
             if *rev == song.rev {
