@@ -790,6 +790,7 @@ impl St {
             "set_section" if has("chords") => format!("the chord change in {part}"),
             "set_section" if has("bars") => format!("the length change of {part}"),
             "set_section" if has("tempo") => format!("the tempo change of {part}"),
+            "set_tempo" => format!("the tempo change of {part}"),
             "set_section" if has("rename") => format!("the new name of {part}"),
             "remove_from_song" if has("take") => format!("taking off that take in {part}"),
             "remove_from_song" if has("part") => format!("taking that part out of {part}"),

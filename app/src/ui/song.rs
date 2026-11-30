@@ -162,6 +162,78 @@ impl St {
         self.call_quiet("set_mix", json!({ "solo": target }));
     }
 
+    /// One line under the song's header when a part is at another tempo, or in another key, than most
+    /// of the song. Ideas kept on different evenings often are; nothing else would say so.
+    fn mismatch_line(&mut self, ui: &mut Ui, view: &View, song: &SongView) {
+        let mut seen = std::collections::BTreeSet::new();
+        let parts: Vec<(String, f64, u32)> = song.sections.iter().filter(|s| seen.insert(s.id.clone())).map(|s| (s.id.clone(), s.tempo, s.bars)).collect();
+        if parts.len() < 2 {
+            return;
+        }
+        // The tempo most of the song is at, weighed by bars.
+        let mut w: Vec<(f64, u32)> = Vec::new();
+        for (_, t, b) in &parts {
+            match w.iter_mut().find(|(x, _)| (x / t - 1.0).abs() < 0.02) {
+                Some(e) => e.1 += b,
+                None => w.push((*t, *b)),
+            }
+        }
+        // (A tie goes to the part the song starts with.)
+        let Some(main) = w.iter().fold(None::<(f64, u32)>, |best, e| if best.is_none_or(|b| e.1 > b.1) { Some(*e) } else { best }).map(|e| e.0) else { return };
+        let odd: Vec<(String, f64)> = parts.iter().filter(|(_, t, _)| (t / main - 1.0).abs() > 0.04).map(|(id, t, _)| (id.clone(), *t)).collect();
+        // Keys: of the ideas in the song (written parts follow the song's own key).
+        let in_song = |id: &str| song.order.iter().any(|o| o == id);
+        // In song order, so a tie goes to the key the song starts in. E minor and G major count as one key
+        // (the same notes).
+        let mut keyed: Vec<(String, String, u8)> = Vec::new();
+        for id in &song.order {
+            if keyed.iter().any(|k| &k.0 == id) {
+                continue;
+            }
+            if let Some(i) = view.ideas.iter().find(|i| &i.idea.section == id) {
+                if let Some(sig) = key_sig(&i.idea.take.key) {
+                    keyed.push((id.clone(), i.idea.take.key.clone(), sig));
+                }
+            }
+        }
+        let mut kc: Vec<(u8, String, usize)> = Vec::new();
+        for (_, k, sig) in &keyed {
+            match kc.iter_mut().find(|e| e.0 == *sig) {
+                Some(e) => e.2 += 1,
+                None => kc.push((*sig, k.clone(), 1)),
+            }
+        }
+        let main_key = kc.iter().fold(None::<&(u8, String, usize)>, |best, e| if best.is_none_or(|b| e.2 > b.2) { Some(e) } else { best }).map(|e| (e.0, e.1.clone()));
+        let odd_key: Vec<(String, String)> = match &main_key {
+            Some((m, _)) if kc.len() > 1 => keyed.iter().filter(|k| k.2 != *m).map(|k| (k.0.clone(), k.1.clone())).collect(),
+            _ => Vec::new(),
+        };
+        if odd.is_empty() && odd_key.is_empty() {
+            return;
+        }
+        let busy = self.busy();
+        ui.horizontal_wrapped(|ui| {
+            if let Some((id, t)) = odd.first() {
+                let name = self.part_name(id);
+                let more = if odd.len() > 1 { format!(" ({} more parts too)", odd.len() - 1) } else { String::new() };
+                ui.label(RichText::new(format!("{name} plays at {t:.0} bpm; the rest of the song is at {main:.0}{more}.")).color(DRAFT).small());
+                let to = main.round();
+                if ui
+                    .add_enabled(!busy, egui::Button::new(format!("Play {name} at {to:.0}")).small())
+                    .on_hover_text("Speeds it up or slows it down without changing its pitch. Recorded playing is stretched; Undo puts it back exactly.")
+                    .clicked()
+                {
+                    self.call_undo("set_tempo", json!({ "bpm": to, "section": id }), format!("{name} now plays at {to:.0} bpm, like the rest of the song."), None);
+                }
+            }
+            if let (Some((_, m)), Some((id, k))) = (&main_key, odd_key.first()) {
+                let name = self.part_name(id);
+                let more = if odd_key.len() > 1 { format!(" ({} more ideas too)", odd_key.len() - 1) } else { String::new() };
+                ui.label(RichText::new(format!("{name} seems to be in {k}, the rest in {m}{more}: the key changes there. Fine if wanted; otherwise play it again in {m}.")).color(DRAFT).small());
+            }
+        });
+    }
+
     pub(super) fn song_panel(&mut self, ui: &mut Ui) {
         let Some(view) = self.view.clone() else {
             ui.centered_and_justified(|ui| {
@@ -203,6 +275,8 @@ impl St {
                 ui.label(RichText::new("Pinch to zoom, swipe to scroll. Double-click a part's name to open it, drag it to move it, right-click it for more.").weak().small());
             });
         });
+        // A part that does not match the rest (tempo or key): said once, with a one-click fix for the tempo.
+        self.mismatch_line(ui, &view, &song);
         // The looping part's arranging moves in plain sight (they are also on its right-click menu).
         // The row always takes the same room, so the part names never jump down under the pointer.
         let looping = view.section.clone().filter(|id| song.order.contains(id));
@@ -1067,4 +1141,28 @@ pub(crate) fn inst_title(name: &str) -> String {
             c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
         }
     }
+}
+
+/// A key name ("E minor", "Bb major") as the tonic of its major key (0 = C), so relative keys match.
+fn key_sig(key: &str) -> Option<u8> {
+    let mut w = key.split_whitespace();
+    let note = w.next()?;
+    let minor = w.next().is_some_and(|m| m.starts_with("min"));
+    let mut ch = note.chars();
+    let base: i32 = match ch.next()?.to_ascii_uppercase() {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let acc: i32 = ch.map(|c| match c {
+        '#' => 1,
+        'b' => -1,
+        _ => 0,
+    }).sum();
+    Some(((base + acc + if minor { 3 } else { 0 }).rem_euclid(12)) as u8)
 }
