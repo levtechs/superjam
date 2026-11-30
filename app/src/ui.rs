@@ -2040,6 +2040,9 @@ impl St {
                     .clicked()
                 {
                     open = !open;
+                    if open {
+                        self.say("The single drums are at the end of the Mixer, under the instruments.", false);
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.selectable_label(drums_solo, "S").on_hover_text("Solo: hear only the drums. Click again to hear everything.").clicked() {
@@ -2054,15 +2057,8 @@ impl St {
                 });
             });
             ui.data_mut(|d| d.insert_temp(open_id, open));
-            if open {
-                for (i, s) in SOURCES.iter().enumerate() {
-                    if !DRUM_BUSES.contains(s) {
-                        continue;
-                    }
-                    self.mixer_row(ui, &view, i, s);
-                }
-            }
-            // The instruments after the kit, so the Drums row is always in sight in a short Mixer.
+            // The instruments stay right under the kit whether or not its drums are open, so opening the drums
+            // never pushes them out from under the mouse; the single drums go at the end.
             ui.add_space(4.0);
             ui.separator();
             for (i, s) in SOURCES.iter().enumerate() {
@@ -2070,6 +2066,17 @@ impl St {
                     continue;
                 }
                 self.mixer_row(ui, &view, i, s);
+            }
+            if open {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(RichText::new("The single drums").color(target_colour("drums")).small());
+                for (i, s) in SOURCES.iter().enumerate() {
+                    if !DRUM_BUSES.contains(s) {
+                        continue;
+                    }
+                    self.mixer_row(ui, &view, i, s);
+                }
             }
         });
     }
