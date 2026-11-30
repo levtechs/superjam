@@ -17,6 +17,8 @@ pub enum HomeAction {
     Open(PathBuf),
     /// Go back to the project that is open.
     Back,
+    /// Rename this project (never the open one) to this name.
+    Rename(PathBuf, String),
 }
 
 /// The lanes a song picture shows, top to bottom.
@@ -52,6 +54,10 @@ pub struct Home {
     pub notice: String,
     /// The new-project name box, when it is open.
     naming: Option<String>,
+    /// The project the window has open (it cannot be renamed while open). The app sets it.
+    pub open: Option<PathBuf>,
+    /// The rename box: which project and the name being typed.
+    renaming: Option<(PathBuf, String, bool)>,
     focus_name: bool,
     stamps: HashMap<PathBuf, Stamp>,
     stamped: Option<Instant>,
@@ -89,7 +95,7 @@ impl Home {
                     ui.label(egui::RichText::new("Recent").size(18.0).strong());
                     ui.add_space(8.0);
                     if own.is_empty() {
-                        ui.label(egui::RichText::new("Songs you start will show up here. Press New project to begin.").weak());
+                        ui.label(egui::RichText::new("Songs you start will show up here. Press Start jamming to begin.").weak());
                     }
                     self.grid(ui, &own, &mut action);
                     if !demos.is_empty() {
@@ -110,7 +116,11 @@ impl Home {
     fn buttons(&mut self, ui: &mut egui::Ui, projects: &[sj::session::Project], current: Option<&Path>, action: &mut Option<HomeAction>) {
         let big = |t: &str| egui::Button::new(egui::RichText::new(t).size(15.0)).min_size(Vec2::new(150.0, 36.0));
         ui.horizontal(|ui| {
-            if ui.add(big("New project")).on_hover_text("Start a new song with its own loops, takes and sounds").clicked() {
+            let go = egui::Button::new(egui::RichText::new("Start jamming").size(15.0).color(Color32::BLACK)).fill(crate::widgets::BRAND).min_size(Vec2::new(150.0, 36.0));
+            if ui.add(go).on_hover_text("Opens a new project at once: play, and press K to keep what was good. You can name it later (right-click its card here).").clicked() {
+                *action = Some(HomeAction::New(default_name()));
+            }
+            if ui.add(big("New project…")).on_hover_text("Start a new song with a name of your choice").clicked() {
                 if self.naming.is_none() {
                     self.naming = Some(String::new());
                     self.focus_name = true;
@@ -130,6 +140,7 @@ impl Home {
                 }
             }
         });
+        self.rename_row(ui, action);
         let Some(name) = self.naming.as_mut() else { return };
         let suggested = default_name();
         ui.add_space(10.0);
@@ -166,6 +177,39 @@ impl Home {
             self.naming = None;
         } else if cancel {
             self.naming = None;
+        }
+    }
+
+    fn rename_row(&mut self, ui: &mut egui::Ui, action: &mut Option<HomeAction>) {
+        let Some((dir, name, focus)) = self.renaming.as_mut() else { return };
+        let old = dir.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        ui.add_space(10.0);
+        let mut done = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.label(format!("Rename \"{old}\" to:"));
+            let edit = ui.add(egui::TextEdit::singleline(name).font(FontId::proportional(15.0)).desired_width(280.0).margin(Vec2::new(8.0, 6.0)));
+            if std::mem::take(focus) {
+                edit.request_focus();
+            }
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                done = true;
+            }
+            if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            if ui.button("Rename").clicked() {
+                done = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+        if done && !name.trim().is_empty() {
+            *action = Some(HomeAction::Rename(dir.clone(), name.trim().to_string()));
+            self.renaming = None;
+        } else if cancel {
+            self.renaming = None;
         }
     }
 
@@ -226,6 +270,13 @@ impl Home {
         resp.context_menu(|ui| {
             if ui.button("Open").clicked() {
                 action = Some(HomeAction::Open(p.dir.clone()));
+                ui.close();
+            }
+            let is_open = self.open.as_deref() == Some(p.dir.as_path());
+            let r = ui.add_enabled(!is_open, egui::Button::new("Rename…"));
+            let r = if is_open { r.on_disabled_hover_text("This project is open. Open another one first, then rename this one here.") } else { r };
+            if r.clicked() {
+                self.renaming = Some((p.dir.clone(), name.clone(), true));
                 ui.close();
             }
             if ui.button("Show in Finder").clicked() {

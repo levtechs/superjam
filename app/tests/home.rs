@@ -110,7 +110,8 @@ fn the_home_page_lists_projects_and_makes_new_ones() {
     let own = projects.iter().find(|p| p.name == "Kitchen riff").expect("own project listed").dir.clone();
 
     let mut h = open(egui::Theme::Dark, Some(own.clone()));
-    h.get_by_label("New project");
+    h.get_by_label("Start jamming");
+    h.get_by_label("New project…");
     h.get_by_label("Back to Kitchen riff");
     h.get_by_label("Recent");
     h.get_by_label("Songs to look at first");
@@ -118,8 +119,16 @@ fn the_home_page_lists_projects_and_makes_new_ones() {
     h.get_by_label(&demo_card);
     shot(&mut h, "60-home-dark");
 
+    // Start jamming makes a project at once, with a day's name.
+    h.get_by_label("Start jamming").click();
+    h.run();
+    match h.state_mut().last.take() {
+        Some(HomeAction::New(name)) => assert!(name.starts_with("Jam on "), "{name}"),
+        _ => panic!("Start jamming should ask for a new project at once"),
+    }
+
     // A new project, by name.
-    h.get_by_label("New project").click();
+    h.get_by_label("New project…").click();
     h.run();
     h.get_by_role(Role::TextInput).type_text("Night bus");
     h.run();
@@ -140,6 +149,11 @@ fn the_home_page_lists_projects_and_makes_new_ones() {
     h.get_by_label("Back to Kitchen riff").click();
     h.run();
     assert!(matches!(h.state_mut().last.take(), Some(HomeAction::Back)));
+
+    // Renaming a project that is not open moves its folder.
+    let renamed = sj::session::rename_project(&own, "Kitchen riff two").expect("rename");
+    assert!(renamed.is_dir() && !own.exists());
+    assert!(sj::session::rename_project(&renamed, "").is_err());
 
     // With nothing open there is no Back button; the light theme.
     let mut h = open(egui::Theme::Light, None);

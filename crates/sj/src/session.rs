@@ -209,6 +209,25 @@ pub fn new_project(name: &str) -> Result<PathBuf> {
     }
 }
 
+/// Renames a project's folder to `<name>.sj` beside it. Fails when that name is taken.
+/// Do not rename the project a window has open: its threads keep writing to the old folder.
+pub fn rename_project(dir: &std::path::Path, name: &str) -> Result<PathBuf> {
+    let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " -_'".contains(c) { c } else { ' ' }).collect();
+    let clean: String = clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+    anyhow::ensure!(!clean.is_empty(), "the name is empty");
+    let parent = dir.parent().ok_or_else(|| anyhow::anyhow!("the project has no folder around it"))?;
+    let to = parent.join(format!("{clean}.sj"));
+    if to == dir {
+        return Ok(to);
+    }
+    anyhow::ensure!(!to.exists(), "there is already a project called \"{clean}\"");
+    std::fs::rename(dir, &to).with_context(|| format!("cannot rename {}", dir.display()))?;
+    if current().is_some_and(|c| c == dir) {
+        set_current(&to)?;
+    }
+    Ok(to)
+}
+
 impl Session {
     /// Opens the session folder: the one given, `SJ_SESSION`, the project the window has open, or the standard one.
     pub fn open(dir: Option<PathBuf>) -> Result<Self> {

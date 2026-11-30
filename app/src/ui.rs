@@ -456,6 +456,7 @@ impl App {
         let projects = sj::session::projects();
         let current = self.st.project.clone();
         let back = if self.visited { Some(current.as_path()) } else { None };
+        self.home_ui.open = Some(current.clone());
         let action = egui::CentralPanel::default().show(ui, |ui| self.home_ui.ui(ui, &projects, back)).inner;
         let ctx = ui.ctx().clone();
         match action {
@@ -471,6 +472,10 @@ impl App {
                     self.open_project(&ctx, dir);
                 }
             }
+            Some(home::HomeAction::Rename(dir, name)) => match sj::session::rename_project(&dir, &name) {
+                Ok(_) => self.home_ui.notice = format!("Renamed it to \"{name}\"."),
+                Err(e) => self.home_ui.notice = format!("Could not rename it: {e:#}"),
+            },
             Some(home::HomeAction::New(name)) => match sj::session::new_project(&name) {
                 Ok(dir) => {
                     self.visited = true;
