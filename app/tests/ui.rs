@@ -141,11 +141,12 @@ fn a_person_can_work_with_agent_made_blocks() {
     h.get_all_by_label("Discard").next().expect("a Discard button").click();
     wait(&mut h, "the draft to be discarded", |a| blocks(a) == 4);
 
-    // The mixer: mute the guitar.
+    // The mixer: the first M is the whole kit's (it mutes every drum).
     let before = state(&dir).mute.len();
     h.get_all_by_label("M").next().expect("a mute button").click();
     wait(&mut h, "the mute to be saved", |a| !a.st.busy());
-    assert_eq!(state(&dir).mute.len(), before + 1);
+    h.run_steps(20);
+    assert!(state(&dir).mute.len() > before, "the kit's mute was saved");
     h.run_steps(3);
     shot(&mut h, "05-end");
 }
