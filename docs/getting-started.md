@@ -204,6 +204,9 @@ count as the same key).
 The **Mixer** has one level for each instrument, plus **Drums** (the whole kit) and **Everything**, in dB: drag a
 level, or click it and type a number. **M** silences
 a row; **S** plays only that row. Every Mixer change says what it did, and Undo takes it back.
+In a part's own panel, **In every part** puts that part's drums, bass, guitar, keys or lead (its sound and how
+it plays) in every other part of the song; each part keeps its own chords, and one Undo takes it back.
+
 **Balance it for me** sets the instruments' levels against the drums in one step (one Undo puts them back).
 
 ## When something is wrong
