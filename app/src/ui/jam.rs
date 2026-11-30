@@ -8,7 +8,7 @@
 use super::St;
 use crate::builder::{IdeaView, Job, KeepJob, View};
 use crate::engine::Msg;
-use crate::widgets::{BRAND, GOOD, dim};
+use crate::widgets::{BRAND, DRAFT, GOOD, dim};
 use egui::{Color32, RichText, Stroke, Ui, vec2};
 use render::sources::SOURCES;
 use serde_json::json;
@@ -1090,7 +1090,22 @@ impl St {
                     if title.on_hover_text("Click to loop this idea; double-click to open it in its own tab.").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.toggle_loop(&id);
                     }
-                    ui.label(format!("{} bar{} · {:.0} bpm · {}", iv.bars, if iv.bars == 1 { "" } else { "s" }, iv.tempo, take.key));
+                    // A key that differs from the other ideas' is shown in another colour, with a word on hover.
+                    let mut keys: Vec<&str> = view.ideas.iter().filter(|o| o.idea.section != id && o.idea.take.key_sure >= 0.5).map(|o| o.idea.take.key.as_str()).collect();
+                    keys.sort();
+                    let common = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]);
+                    let odd = common.filter(|k| *k != take.key && take.key_sure >= 0.5);
+                    ui.label(format!("{} bar{} · {:.0} bpm ·", iv.bars, if iv.bars == 1 { "" } else { "s" }, iv.tempo));
+                    match odd {
+                        Some(k) => {
+                            ui.label(RichText::new(&take.key).color(DRAFT)).on_hover_text(format!(
+                                "Your other ideas are in {k}. They can still go in one song (the band follows each idea's own chords), but going from one to the other will change key."
+                            ));
+                        }
+                        None => {
+                            ui.label(&take.key);
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Discard").on_hover_text("Takes this idea out of the song. Undo (top left, or Cmd+Z) brings it back.").clicked() {
                             if looped {
