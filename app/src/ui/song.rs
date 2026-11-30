@@ -202,9 +202,12 @@ impl St {
                 None => kc.push((*sig, k.clone(), 1)),
             }
         }
-        let main_key = kc.iter().fold(None::<&(u8, String, usize)>, |best, e| if best.is_none_or(|b| e.2 > b.2) { Some(e) } else { best }).map(|e| (e.0, e.1.clone()));
+        let guessed = kc.iter().fold(None::<&(u8, String, usize)>, |best, e| if best.is_none_or(|b| e.2 > b.2) { Some(e) } else { best }).map(|e| (e.0, e.1.clone()));
+        // A key the person chose is the one every part is judged against, even with a single idea.
+        let chosen = song.key_set.then(|| crate::builder::key_sig(&song.key).map(|s| (s, song.key.clone()))).flatten();
+        let main_key = chosen.clone().or(guessed);
         let odd_key: Vec<(String, String)> = match &main_key {
-            Some((_, mk)) if kc.len() > 1 => keyed.iter().filter(|k| !crate::builder::sits_with(&k.3, &k.1, mk)).map(|k| (k.0.clone(), k.1.clone())).collect(),
+            Some((_, mk)) if kc.len() > 1 || chosen.is_some() => keyed.iter().filter(|k| !crate::builder::sits_with(&k.3, &k.1, mk)).map(|k| (k.0.clone(), k.1.clone())).collect(),
             _ => Vec::new(),
         };
         if odd.is_empty() && odd_key.is_empty() {
@@ -229,9 +232,19 @@ impl St {
         });
         if let (Some((_, m)), Some((id, k))) = (&main_key, odd_key.first()) {
             let name = self.part_name(id);
-            let more = if odd_key.len() > 1 { format!(" ({} more ideas too)", odd_key.len() - 1) } else { String::new() };
+            let others: Vec<String> = odd_key.iter().skip(1).map(|o| self.part_name(&o.0)).collect();
+            let more = match others.len() {
+                0 => String::new(),
+                1 => format!(" ({} too)", others[0]),
+                n => format!(" ({n} more parts too)"),
+            };
+            let text = if song.key_set {
+                format!("{name} is in {k}, not the song's {m}{more}.")
+            } else {
+                format!("{name} is in {k}, the rest in {m}{more}: the key changes where they meet.")
+            };
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{name} is in {k}, the rest in {m}{more}: the key changes where they meet.")).color(DRAFT).small());
+                ui.label(RichText::new(text).color(DRAFT).small());
                 let id = id.clone();
                 if ui.small_button("Hear the change").on_hover_text("Plays the song from just before that part.").clicked() {
                     self.hear_from(&id);
@@ -302,6 +315,7 @@ impl St {
                         }
                     }
                 });
+                self.key_menu(ui, &song);
                 let now = match song.ending.as_str() { "fade" => "fades out", "stop" => "stops", _ => "rings out" };
                 ui.menu_button(format!("Ending: {now}  \u{23f7}"), |ui| {
                     for (e, label, say) in [
@@ -1272,3 +1286,73 @@ pub(crate) fn inst_title(name: &str) -> String {
     }
 }
 
+
+/// The twelve tonics, as the key menu spells them.
+const TONICS: [&str; 12] = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+
+impl St {
+    /// "Key: E minor" in the Song tab's header: the key the song is in, which every part is judged against. Until
+    /// someone picks one it shows the key most ideas share, as a guess.
+    pub(super) fn key_menu(&mut self, ui: &mut egui::Ui, song: &crate::builder::SongView) {
+        let view = self.view.clone();
+        // What most ideas are in, for the guess and to list first.
+        let mut count: Vec<(u8, String, usize)> = Vec::new();
+        if let Some(v) = view.as_ref() {
+            for i in &v.ideas {
+                if let Some(sig) = crate::builder::key_sig(&i.idea.take.key) {
+                    match count.iter_mut().find(|e| e.0 == sig) {
+                        Some(e) => e.2 += 1,
+                        None => count.push((sig, i.idea.take.key.clone(), 1)),
+                    }
+                }
+            }
+        }
+        count.sort_by(|a, b| b.2.cmp(&a.2));
+        let label = if song.key_set {
+            format!("Key: {}  \u{23f7}", song.key)
+        } else {
+            match count.first() {
+                Some(c) => format!("Key: {}?  \u{23f7}", c.1),
+                None => "Key  \u{23f7}".to_string(),
+            }
+        };
+        let r = ui.menu_button(label, |ui| {
+            ui.label(RichText::new("The key the song is in. Parts in other keys are named under the title, with a button that moves them.").weak().small());
+            if !count.is_empty() {
+                ui.label(RichText::new("Your ideas are in:").weak());
+                for (_, k, n) in count.iter().take(4) {
+                    let text = format!("{k}  ({n} {})", if *n == 1 { "idea" } else { "ideas" });
+                    if ui.add(egui::Button::new(text).selected(song.key_set && crate::builder::key_sig(&song.key) == crate::builder::key_sig(k) && song.key == *k)).clicked() {
+                        self.choose_key(k, song);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+            }
+            ui.columns(2, |cols| {
+                for (c, mode) in [(0usize, "major"), (1usize, "minor")] {
+                    for t in TONICS {
+                        let k = format!("{t} {mode}");
+                        if cols[c].add(egui::Button::new(&k).selected(song.key_set && song.key == k)).clicked() {
+                            self.choose_key(&k, song);
+                            cols[c].close();
+                        }
+                    }
+                }
+            });
+        });
+        r.response.on_hover_text(if song.key_set {
+            "The key you chose for the song."
+        } else {
+            "Not chosen yet: this is the key most of your ideas are in. Pick one to judge every part against it."
+        });
+    }
+
+    fn choose_key(&mut self, key: &str, song: &crate::builder::SongView) {
+        if song.key_set && song.key == key {
+            return;
+        }
+        let say = format!("The song is in {key} now. Parts in another key are named under the title, with a button that moves them. Nothing was moved.");
+        self.call_with("set_song", json!({ "key": key }), super::Pending { say: Some(say), undo: Some((format!("setting the key to {key}"), None)) });
+    }
+}

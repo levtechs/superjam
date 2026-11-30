@@ -201,6 +201,8 @@ at another tempo gets a button that plays it at the song's tempo (recorded playi
 changing its pitch, and Undo puts it back exactly), and a part whose chords are not in the song's key is named, with a button that
 moves it (band and recorded playing) by exactly the step that puts it in key. Keys that are the same notes or one
 step apart (E minor and G major, C and G) count as matching.
+The **Key** menu in the Song tab's header sets the key the song is in (until then it shows the key most of your
+ideas share, with a question mark); every part is then judged against it. Choosing a key moves nothing.
 
 ## 8. The mix
 

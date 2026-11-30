@@ -15,6 +15,10 @@ pub struct Song {
     pub title: String,
     /// "E", "Am", "F# minor": the home chord; the ending lands on it.
     pub key: String,
+    /// True once a person (or their agent) chose the key; until then it is a guess from the first idea, and parts
+    /// in other keys are judged against the key most ideas share.
+    #[serde(default)]
+    pub key_set: bool,
     /// A style word ("rock", "jazz", "bossa", "funk", ...): the drummer's feel.
     pub style: String,
     pub seed: u64,
@@ -45,7 +49,7 @@ fn ring() -> String {
 
 impl Default for Song {
     fn default() -> Self {
-        Song { title: "untitled".into(), key: "E".into(), style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: ring(), rev: 0, parent: 0, note: String::new(), dir: None }
+        Song { title: "untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: ring(), rev: 0, parent: 0, note: String::new(), dir: None }
     }
 }
 

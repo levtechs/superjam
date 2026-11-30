@@ -422,6 +422,8 @@ pub struct SongView {
     pub rev: u64,
     pub title: String,
     pub key: String,
+    /// The key was chosen (not a guess from the first idea).
+    pub key_set: bool,
     pub total_s: f64,
     /// In play order.
     pub sections: Vec<SecView>,
@@ -1657,7 +1659,7 @@ impl Builder {
             return Some(Arc::new(Self::bare_song_view(song, why)));
         };
         let f = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
-        let mut v = SongView { rev: song.rev, title: song.title.clone(), key: song.key.clone(), total_s: f(&d, "end_s").max(0.1), order: song.order.clone(), all: song.sections.iter().map(|s| s.id.clone()).collect(), ..Default::default() };
+        let mut v = SongView { rev: song.rev, title: song.title.clone(), key: song.key.clone(), key_set: song.key_set, total_s: f(&d, "end_s").max(0.1), order: song.order.clone(), all: song.sections.iter().map(|s| s.id.clone()).collect(), ..Default::default() };
         for p in d.get("sections").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
             let id = p.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let model = song.section(&id);
@@ -1695,7 +1697,7 @@ impl Builder {
     /// The song's parts laid end to end from the model alone, with no notes.
     fn bare_song_view(song: &song::Song, why: String) -> SongView {
         let ids: Vec<String> = if song.order.is_empty() { song.sections.iter().map(|x| x.id.clone()).collect() } else { song.order.clone() };
-        let mut v = SongView { rev: song.rev, title: song.title.clone(), key: song.key.clone(), order: song.order.clone(), all: song.sections.iter().map(|x| x.id.clone()).collect(), ..Default::default() };
+        let mut v = SongView { rev: song.rev, title: song.title.clone(), key: song.key.clone(), key_set: song.key_set, order: song.order.clone(), all: song.sections.iter().map(|x| x.id.clone()).collect(), ..Default::default() };
         let mut at = 0.0;
         for id in ids {
             let Some(sec) = song.section(&id) else { continue };

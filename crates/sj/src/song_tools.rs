@@ -374,7 +374,7 @@ fn need(ctx: &Ctx) -> Result<Song> {
 }
 
 fn new_song() -> Song {
-    Song { title: "Untitled".into(), key: "E".into(), style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None }
+    Song { title: "Untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None }
 }
 
 fn sec_mut<'a>(song: &'a mut Song, id: &str) -> Result<&'a mut Section> {
@@ -611,6 +611,7 @@ fn set_song(song: &mut Song, a: &Value) -> Result<(String, String)> {
         let tonic = k.split_whitespace().next().unwrap_or("");
         song::theory::parse_chord(tonic).map_err(|_| anyhow!("'{k}' is not a key; write E, A minor, Bb, F# major"))?;
         song.key = k;
+        song.key_set = true;
         did.push("key");
     }
     if let Some(t) = s(a, "style") {
