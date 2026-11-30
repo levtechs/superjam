@@ -220,7 +220,7 @@ impl St {
                 if !editing && *text != sec.chords && self.busy == 0 {
                     *text = sec.chords.clone();
                 }
-                let r = ui.add(egui::TextEdit::singleline(text).hint_text("none: type chords, one bar between each |").desired_width(ui.available_width().min(520.0))).on_hover_text("One bar between each |, e.g. \"C | G | Am F | %\" (% repeats the bar before). Two chords in a bar split it. The bass and keys follow them.");
+                let r = ui.add(egui::TextEdit::singleline(text).hint_text("none: type chords, one bar between each |").desired_width((ui.available_size_before_wrap().x - 8.0).clamp(180.0, 520.0))).on_hover_text("One bar between each |, e.g. \"C | G | Am F | %\" (% repeats the bar before). Two chords in a bar split it. The bass and keys follow them.");
                 let focused = r.has_focus();
                 ui.data_mut(|d| d.insert_temp(focused_key, focused));
                 // Sent once: the field can report losing focus again before the song catches up.
