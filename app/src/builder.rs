@@ -500,6 +500,13 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let (weak, dir, tx, wake) = (Arc::downgrade(&pulse), session.dir.clone(), ev_tx.clone(), wake.clone());
         std::thread::Builder::new().name("superjam-pulse".into()).spawn(move || pulse_thread(weak, dir, tx, wake))?;
     }
+    // Load what the first Keep needs (the drummers' library, the bass samples) while the person is
+    // still getting ready, so the first idea is kept as fast as the later ones.
+    let _ = std::thread::Builder::new().name("superjam-warm".into()).spawn(|| {
+        let _ = song::perform::index();
+        let _ = inst::load("bass");
+        let _ = jam::keep_warm();
+    });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
         let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undo_chains: Vec::new(), undo_song: None, undo_draft: None, undo_keep: None, redo: None, song_view: None, whole_loops: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.run(job_rx);

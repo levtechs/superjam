@@ -731,3 +731,21 @@ mod tests {
         assert_eq!(key_chord("A major"), "A");
     }
 }
+
+/// Runs the reading once on a short made-up phrase, so that the first real keep does not pay for
+/// setting itself up. Cheap; safe to call from any thread.
+pub fn keep_warm() -> Result<()> {
+    let rate = 48000u32;
+    let mut x = vec![0.0f32; rate as usize * 4];
+    for k in 0..8 {
+        let at = (k as f32 * 0.5 * rate as f32) as usize;
+        for i in 0..2400 {
+            if at + i < x.len() {
+                x[at + i] = (i as f32 * 0.06).sin() * (-(i as f32) / 600.0).exp() * 0.5;
+            }
+        }
+    }
+    let _ = analyze::analyze(&x, rate, &analyze::AnalyzeOptions::default());
+    let _ = capture::phrase::phrases(&x, rate, &phrase_params());
+    Ok(())
+}
