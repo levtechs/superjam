@@ -330,8 +330,9 @@ impl St {
             ui.label(RichText::new("Click a step: hit, loud, soft, off. Right-click: off.").weak().small());
         });
         ui.add_space(2.0);
-        let side = 560.0_f32.min(ui.available_width() * 0.46);
-        let h = ui.available_height().clamp(120.0, 420.0);
+        // The grid gets the room: bigger steps are easier to hit. The changes go in one narrow column beside it.
+        let side = 330.0_f32.min(ui.available_width() * 0.34);
+        let h = ui.available_height().clamp(120.0, 600.0);
         let down = egui::Layout::top_down(egui::Align::Min);
         ui.horizontal_top(|ui| {
             let gw = (ui.available_width() - side - 12.0).max(200.0);
@@ -522,7 +523,7 @@ impl St {
     fn drums_grid(&mut self, ui: &mut Ui, view: &View, dv: &DrumsView) {
         let label_w = 92.0;
         let avail = ui.available_size();
-        let row_h = ((avail.y - RULER - 24.0) / ROWS.len() as f32).clamp(16.0, 34.0);
+        let row_h = ((avail.y - RULER - 24.0) / ROWS.len() as f32).clamp(16.0, 50.0);
         let size = vec2(avail.x.max(200.0), RULER + row_h * ROWS.len() as f32);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         self.drums.grid_rect = Some(rect);
@@ -647,6 +648,13 @@ impl St {
     fn drums_side(&mut self, ui: &mut Ui, dv: &Arc<DrumsView>) {
         ui.spacing_mut().item_spacing.y = 3.0;
         let w = ui.available_width();
+        if w < 480.0 {
+            // Narrow: the changes first (what is used most), then a real groove to start from.
+            self.drums_changes(ui, dv);
+            ui.separator();
+            self.drums_find(ui, dv);
+            return;
+        }
         let left = (w * 0.42).max(160.0);
         let down = egui::Layout::top_down(egui::Align::Min);
         ui.horizontal_top(|ui| {

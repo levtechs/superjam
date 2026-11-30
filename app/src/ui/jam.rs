@@ -572,42 +572,57 @@ impl St {
         let can_keep = !self.jam.keeping && self.has_new_playing();
         if has_options {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Offer the other place.
-                match (&target, &selected) {
-                    (Some(id), _) => {
-                        if ui.add_enabled(can_keep, egui::Button::new("or: as a new idea").small()).on_hover_text("Keeps the phrase as an idea of its own instead. Shift+K.").clicked() {
-                            if flip {
-                                self.jam.again_other = false;
-                                self.keep_as(false);
-                            } else {
-                                self.keep_as(true);
+                // Keep puts the phrase where it most likely goes; the other place is one small menu away.
+                let menu_label = RichText::new("Keep somewhere else ⏷").small();
+                let has_menu = match (&target, &selected) {
+                    (Some(_), _) => true,
+                    (None, Some(_)) => true,
+                    (None, None) => false,
+                };
+                if has_menu {
+                    ui.add_enabled_ui(can_keep, |ui| {
+                        ui.menu_button(menu_label, |ui| {
+                            match (&target, &selected) {
+                                (Some(_), _) => {
+                                    if ui.button("As a new idea  (Shift+K)").on_hover_text("Keeps the phrase as an idea of its own.").clicked() {
+                                        ui.close();
+                                        if flip {
+                                            self.jam.again_other = false;
+                                            self.keep_as(false);
+                                        } else {
+                                            self.keep_as(true);
+                                        }
+                                    }
+                                }
+                                (None, Some(id)) => {
+                                    if smart && ui.button("As a new idea, even a melody").on_hover_text("Keeps the phrase as a new idea at the loop's tempo.").clicked() {
+                                        ui.close();
+                                        self.jam.again_new = true;
+                                        self.jam.again_for = None;
+                                        self.jam.again_other = false;
+                                        self.keep_as(false);
+                                    }
+                                    let other = if smart { format!("On top of {}, chords too", self.keep_name(id)) } else { format!("On top of {}  (Shift+K)", self.keep_name(id)) };
+                                    if ui.button(other).on_hover_text("Adds the phrase to this idea, at the idea's tempo, whatever it is.").clicked() {
+                                        ui.close();
+                                        if flip {
+                                            self.jam.again_other = false;
+                                            self.keep_as(false);
+                                        } else {
+                                            self.keep_as(true);
+                                        }
+                                    }
+                                }
+                                (None, None) => {}
                             }
-                        }
-                        let _ = id;
-                    }
-                    (None, Some(id)) => {
-                        // Guitar over a looping idea: say what K does with chords and with a melody.
-                        if smart {
-                            ui.label(RichText::new(format!("chords: a new idea · a melody: on top of {}", self.keep_name(id))).weak().small());
-                        }
-                        // One click for "this is a new idea", whatever was played.
-                        if smart && ui.add_enabled(can_keep, egui::Button::new("or: as a new idea").small()).on_hover_text("Keeps the phrase as a new idea at the loop's tempo, even a melody.").clicked() {
-                            self.jam.again_new = true;
-                            self.jam.again_for = None;
-                            self.jam.again_other = false;
-                            self.keep_as(false);
-                        }
-                        let other = if smart { format!("or: chords on top of {} too", self.keep_name(&id)) } else { format!("or: on top of {}", self.keep_name(&id)) };
-                        if ui.add_enabled(can_keep, egui::Button::new(other).small()).on_hover_text("Adds the phrase to this idea instead, at the idea's tempo, whatever it is. Shift+K.").clicked() {
-                            if flip {
-                                self.jam.again_other = false;
-                                self.keep_as(false);
-                            } else {
-                                self.keep_as(true);
-                            }
-                        }
-                    }
-                    (None, None) => {}
+                        })
+                        .response
+                        .on_hover_text(if smart {
+                            "K keeps chords as a new idea and a melody on top of the looping idea. This menu keeps it the other way."
+                        } else {
+                            "K keeps it where shown on the Keep button. This menu keeps it the other way."
+                        });
+                    });
                 }
                 if self.jam.select.is_some() && ui.small_button("Clear mark").clicked() {
                     self.jam.select = None;
@@ -978,11 +993,17 @@ impl St {
                 // The loop's tempo (kept at the player's own tempo over a loop) is offered apart, below.
                 let loop_bpm = take.loop_bpm.filter(|l| (l / now - 1.0).abs() > 0.04);
                 if let Some(first) = take.other_tempos.first().copied() {
-                    if (first / now - 1.0).abs() > 0.04 && (40.0..=240.0).contains(&first) && others.iter().all(|o| (o / first - 1.0).abs() > 0.04) && loop_bpm.is_none_or(|l| (l / first - 1.0).abs() > 0.04) {
+                    // Only a likely misreading: two thirds or one and a half (a triplet feel read the other way).
+                    let ratio = first / now;
+                    let likely = [2.0 / 3.0, 1.5].iter().any(|r| (ratio / r - 1.0).abs() < 0.04);
+                    if likely && (40.0..=240.0).contains(&first) && others.iter().all(|o| (o / first - 1.0).abs() > 0.04) && loop_bpm.is_none_or(|l| (l / first - 1.0).abs() > 0.04) {
                         others.push(first);
                     }
                 }
                 others.retain(|o| loop_bpm.is_none_or(|l| (l / o - 1.0).abs() > 0.04));
+                if take.with_drummer {
+                    others.clear();
+                }
                 if !others.is_empty() {
                     ui.label(RichText::new("maybe").weak().small());
                     for t in others {
@@ -1068,7 +1089,7 @@ impl St {
         let v = ui.visuals().clone();
         let fill = if focused { v.selection.bg_fill.gamma_multiply(0.3) } else { v.faint_bg_color };
         let edge = if looped { Stroke::new(1.5, BRAND) } else { Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color) };
-        egui::Frame::group(ui.style()).fill(fill).stroke(edge).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+        let row = egui::Frame::group(ui.style()).fill(fill).stroke(edge).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
                 let title = ui.add(egui::Label::new(RichText::new(format!("Idea {}", id.to_uppercase())).strong().color(BRAND)).sense(egui::Sense::click()));
@@ -1102,6 +1123,11 @@ impl St {
                 });
             });
         });
+        // Anywhere else on the row shows it too.
+        let rr = ui.interact(row.response.rect, egui::Id::new(("idea-row", id.as_str())), egui::Sense::click());
+        if rr.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.jam.focus = Some(id.clone());
+        }
     }
 
     fn idea_card(&mut self, ui: &mut Ui, view: &View, iv: &IdeaView) {

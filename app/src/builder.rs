@@ -1712,6 +1712,7 @@ impl Builder {
                     }
                     says = format!("{says} It sounded like you played at about {own:.0} bpm, not the drummer's {:.0}: it was kept at the drummer's tempo. If it sounds wrong, set it right with \"Tempo wrong?\" on the card.", job.known_bpm.unwrap_or(0.0));
                 }
+                take.with_drummer = job.known_bpm.is_some() && own_kept.is_none() && own_tempo.is_none();
                 // A different key from the other ideas: said once, when it matters (the card shows it too).
                 if take.key_sure >= 0.5 {
                     let mut keys: Vec<&str> = ideas.iter().filter(|i| i.section != id && i.take.key_sure >= 0.5).map(|i| i.take.key.as_str()).collect();

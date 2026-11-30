@@ -99,6 +99,9 @@ pub struct Take {
     /// The loop's tempo when this was played over a loop but kept at its own tempo: the card offers it apart.
     #[serde(default)]
     pub loop_bpm: Option<f64>,
+    /// Played along with the drummer and kept at the drummer's tempo: the tempo is known, not guessed.
+    #[serde(default)]
+    pub with_drummer: bool,
     /// A melody or riff of single notes, as opposed to chords.
     pub single_line: bool,
     /// 0 straight to 1 fully swung.
@@ -560,6 +563,7 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
         chord_bars: reading.bars,
         other_tempos,
         loop_bpm: None,
+        with_drummer: false,
         single_line: k.analysis.single_line,
         swing: shape.swing,
         density: shape.density,

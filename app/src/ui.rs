@@ -1069,6 +1069,13 @@ impl St {
         }
         self.playing = !self.playing;
         let _ = self.remote.send(Msg::Play(self.playing));
+        if self.playing && self.status.contains("Press Space to hear it") {
+            let what = match self.view.as_ref().and_then(|v| v.section.clone()) {
+                Some(id) => format!("Playing {} with the band.", self.part_name(&id)),
+                None => "Playing.".to_string(),
+            };
+            self.say(what, false);
+        }
     }
 
     /// The song is on screen but its sound is not ready yet.
@@ -2508,7 +2515,8 @@ pub fn connect_command() -> String {
 /// window by itself).
 pub fn connect_command_for(project: &std::path::Path) -> String {
     let base = connect_command();
-    if sj::session::current().as_deref() == Some(project) { base } else { format!("{base} --session '{}'", project.display()) }
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if sj::session::current().is_some_and(|c| real(&c) == real(project)) { base } else { format!("{base} --session '{}'", project.display()) }
 }
 
 impl Drop for St {
