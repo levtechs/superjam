@@ -978,7 +978,7 @@ impl St {
                         // Only after K's own pick; a choice the person made is not questioned.
                         let auto = name == "keep" && !is_error && !self.jam.keep_explicit;
                         let first = if auto && (first.starts_with("Added on top of") || first.starts_with("Kept your") || first.starts_with("Your melody went on top")) {
-                            format!("{first} Meant a new idea? Undo, then K (or next time press \"or: as a new idea\").")
+                            format!("{first} Meant a new idea? Undo, then K.")
                         } else if let (true, true, Some(over)) = (auto, first.starts_with("New idea"), self.jam.keep_over.clone()) {
                             let title = self.view.as_ref().map(|v| Self::section_title(v, &over)).unwrap_or_else(|| over.clone());
                             format!("{first} Meant it on top of {title}? Undo, then K.")
@@ -2016,8 +2016,8 @@ impl St {
         let key = key_gain(name);
         let mut db = self.edits.get(&key).map(|e| e.value).unwrap_or(view.group_db[i]);
         let before = db;
-        ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(40.0);
-        let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1}")).max_decimals(1)).on_hover_text(hint);
+        ui.spacing_mut().slider_width = (ui.available_width() - 84.0).max(40.0);
+        let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1)).on_hover_text(hint);
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
             self.call("set_mix", json!({ "target": name, "level_db": (db * 10.0).round() / 10.0 }));
         }
@@ -2070,8 +2070,8 @@ impl St {
                     self.set_mute(&[s], !muted);
                     self.say(if muted { format!("Back: {name}.") } else { format!("Muted: {name}.") }, false);
                 }
-                ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(40.0);
-                let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1}")).max_decimals(1)).on_hover_text("How loud this is. Higher is louder; 6 more is about twice as loud.");
+                ui.spacing_mut().slider_width = (ui.available_width() - 84.0).max(40.0);
+                let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1)).on_hover_text("How loud this is. Higher is louder; 6 more is about twice as loud.");
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     self.call("set_mix", json!({ "target": s, "level_db": (db * 10.0).round() / 10.0 }));
                 }
@@ -2202,4 +2202,9 @@ pub(crate) fn after_solo_text(view: &View) -> String {
     } else {
         format!("The solo is off. Everything can be heard except what is muted: {}.", muted.join(", "))
     }
+}
+
+/// Reads a level typed into a fader: "-6", "+3.5", "-6 dB".
+fn parse_db(t: &str) -> Option<f64> {
+    t.trim().trim_end_matches("dB").trim().trim_start_matches('+').parse::<f64>().ok()
 }

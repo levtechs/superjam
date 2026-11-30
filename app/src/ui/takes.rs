@@ -150,7 +150,7 @@ impl St {
 
                     ui.label("Loudness");
                     let r = ui
-                        .add(egui::Slider::new(&mut e.level, -24.0..=12.0).custom_formatter(|v, _| if v.abs() < 0.05 { "as recorded".to_string() } else { format!("{v:+.1}") }).custom_parser(|t| t.trim().trim_start_matches('+').parse::<f64>().ok().or(Some(0.0))))
+                        .add(egui::Slider::new(&mut e.level, -24.0..=12.0).custom_formatter(|v, _| if v.abs() < 0.05 { "as recorded".to_string() } else { format!("{v:+.1} dB") }).custom_parser(|t| t.trim().trim_end_matches("dB").trim().trim_start_matches('+').parse::<f64>().ok().or(Some(0.0))))
                         .on_hover_text("How loud this one take is, against how it was recorded: right is louder, left is quieter (in dB). The Mixer sets the level of the whole row.");
                     if (r.drag_stopped() || r.lost_focus()) && (e.level - t.gain_db).abs() > 0.05 {
                         let say = if e.level.abs() < 0.05 { format!("Your {name} is back at the loudness it was recorded at.") } else if e.level > 0.0 { format!("Your {name} is now louder than it was recorded ({:+.1}).", e.level) } else { format!("Your {name} is now quieter than it was recorded ({:+.1}).", e.level) };
