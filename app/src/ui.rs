@@ -914,7 +914,7 @@ impl St {
         } else if self.busy > 0 {
             Some("Working…")
         } else if self.builder.working.load(std::sync::atomic::Ordering::Relaxed) {
-            Some("Updating…")
+            Some("Getting the sound ready…")
         } else {
             None
         }
