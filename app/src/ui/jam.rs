@@ -658,6 +658,16 @@ impl St {
     }
 
     /// An idea's chords, band, takes and tempo fixes: on its card, and in its own tab.
+    /// A change to an idea that is not looping would go unheard: loop it, and say how to hear it.
+    fn loop_to_hear(&mut self, id: &str) -> &'static str {
+        let looping = self.view.as_ref().is_some_and(|v| v.section.as_deref() == Some(id));
+        if looping {
+            return "";
+        }
+        self.select(Some(id.to_string()));
+        if self.playing { " It loops now, so you hear it." } else { " It loops now: press Space to hear it." }
+    }
+
     pub(super) fn idea_details(&mut self, ui: &mut Ui, view: &View, iv: &IdeaView) {
         let id = iv.idea.section.clone();
         let take = &iv.idea.take;
@@ -717,7 +727,8 @@ impl St {
                 let on = iv.groove.as_deref() == Some(g.id.as_str());
                 let (chip, hint) = iv.groove_words.get(n).cloned().unwrap_or_else(|| (format!("{} {}", style_name(g.style.split('/').next().unwrap_or("groove")), n + 1), format!("A real drummer's take, recorded at {:.0} bpm.", g.bpm)));
                 if ui.selectable_label(on, chip.as_str()).on_hover_text(hint).clicked() && !on {
-                    self.call_undo("set_drums", json!({"section": id, "groove": g.id}), format!("{name}: the drummer now plays \"{chip}\"."), then_loop.clone());
+                    let hear = self.loop_to_hear(&id);
+                    self.call_undo("set_drums", json!({"section": id, "groove": g.id}), format!("{name}: the drummer now plays \"{chip}\".{hear}"), then_loop.clone());
                 }
             }
             if iv.own_drums {
@@ -737,7 +748,8 @@ impl St {
                 for b in styles {
                     let on = iv.bass.as_deref() == Some(b.name.as_str());
                     if ui.selectable_label(on, short(&b.label)).on_hover_text(format!("{}. {}", b.label, b.why)).clicked() && !on {
-                        self.call_undo("set_bass", json!({"section": id, "style": b.name, "follow_kick": false, "notes": []}), format!("{name}: the bass now plays \"{}\".", short(&b.label)), then_loop.clone());
+                        let hear = self.loop_to_hear(&id);
+                        self.call_undo("set_bass", json!({"section": id, "style": b.name, "follow_kick": false, "notes": []}), format!("{name}: the bass now plays \"{}\".{hear}", short(&b.label)), then_loop.clone());
                     }
                 }
                 if iv.own_bass {
