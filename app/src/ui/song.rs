@@ -277,10 +277,6 @@ impl St {
             if ui.add(egui::Button::new("Loop").selected(looped)).on_hover_text("Play goes round this part. Click again to play the song on through.").clicked() {
                 self.toggle_loop(id);
             }
-            if ui.button("Drums").on_hover_text("This part's drums: the grid, real grooves, fills and feel.").clicked() {
-                self.select(Some(id.to_string()));
-                self.want_panel = Some(Tab::Drums);
-            }
             self.playit_button_for(ui, id);
         });
         ui.separator();

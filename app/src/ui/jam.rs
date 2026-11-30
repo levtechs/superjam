@@ -165,6 +165,18 @@ fn find_phrases(from: u64, x: &[f32], rate: u32) -> Vec<(u64, u64)> {
 
 impl St {
     /// True while the app hears the instrument.
+    /// Something on the tape that K would keep: a marked stretch, a phrase not kept yet, or playing now.
+    pub(crate) fn has_new_playing(&self) -> bool {
+        if self.jam.select.is_some() {
+            return true;
+        }
+        let kept = &self.jam.kept;
+        let new_phrase = self.jam.phrases.iter().any(|&(a, b)| {
+            !kept.iter().any(|k| k.0 < b && k.1 > a && (k.1.min(b) - k.0.max(a)) * 2 > b.saturating_sub(a))
+        });
+        new_phrase || (self.listening() && self.input_level() > 0.02)
+    }
+
     pub fn listening(&self) -> bool {
         self.input.is_some() || self.sim.as_ref().map(|s| s.tx.is_some()).unwrap_or(false)
     }
@@ -510,7 +522,9 @@ impl St {
                 self.call_say("set_loop", json!({ "style": style }), say);
             }
             ui.checkbox(&mut self.jam.tighten, "Tighten timing").on_hover_text("Moves each note toward the beat when a phrase is kept. Your playing as it was is kept too.");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Before the first idea the start area below has the one Keep button.
+            let first_screen = view.ideas.is_empty() && self.jam.replace_take.is_none();
+            if !first_screen { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let lane = LANES[self.jam.lane].0;
                 let usual = self.keep_target();
                 let selected = view.section.clone();
@@ -537,10 +551,13 @@ impl St {
                     (false, true) => "Keeps the last phrase you played, on top of the idea that is looping.\nDrag on the tape to mark another stretch.",
                     (false, false) => "Keeps the last phrase you played as an idea of its own.\nDrag on the tape to mark another stretch. Play along with a looping idea to add to it.",
                 } };
-                if ui.add_enabled(!self.jam.keeping, b).on_hover_text(what).clicked() {
+                let can = !self.jam.keeping && self.has_new_playing();
+                let r = ui.add_enabled(can, b);
+                let r = if can || self.jam.keeping { r.on_hover_text(what) } else { r.on_disabled_hover_text("Nothing new on the tape to keep: switch on Listen and play something (or drag over the tape to pick older playing).") };
+                if r.clicked() {
                     self.keep_now();
                 }
-            });
+            }); }
         });
         // The other places a phrase can go, on their own row under Keep (they used to crowd the pickers).
         let lane = LANES[self.jam.lane].0;
@@ -819,7 +836,7 @@ impl St {
                 self.call_undo("set_section", json!({"section": id, "chords": chords}), say, then_loop.clone());
             }
         });
-        self.chords_note(ui, &id, &id, &iv.chords);
+        self.chords_note(ui, &id, &id, &iv.chords, iv.bars as u32);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Drummer").weak());
             for (n, g) in iv.idea.band.grooves.iter().enumerate() {
@@ -1193,13 +1210,9 @@ pub(crate) fn chords_said(name: &str, chords: &str, bars: u32, follow: &[String]
             s.push_str(&format!(" The {} and {} follow them.", rest.join(", "), last));
         }
     }
-    if takes {
-        s.push_str(" Your recorded playing stays as you played it.");
-    }
+    let _ = takes;
     if bars > 0 && n > bars {
-        s.push_str(&format!(
-            " Only the first {bars} of the {n} chords fit in {bars} bars (Length, in the part's own panel, makes it longer)."
-        ));
+        s.push_str(&format!(" Only {bars} of the {n} fit in its {bars} bars."));
     } else if n > 0 && n < bars {
         if bars % n == 0 {
             s.push_str(&format!(" They repeat over its {bars} bars."));
@@ -1307,7 +1320,7 @@ impl St {
     }
 
     /// Under a Chords field: the refusal in red with a way back, or how to type them while typing.
-    pub(crate) fn chords_note(&mut self, ui: &mut Ui, key: &str, id: &str, current: &str) {
+    pub(crate) fn chords_note(&mut self, ui: &mut Ui, key: &str, id: &str, current: &str, bars: u32) {
         let bad: Option<String> = ui.data(|d| d.get_temp(egui::Id::new(("chords-unreadable", id))));
         let focused: bool = ui.data(|d| d.get_temp(egui::Id::new(("chords-focus", id)))).unwrap_or(false);
         if let Some(word) = bad {
@@ -1324,6 +1337,18 @@ impl St {
             });
         } else if focused {
             ui.label(RichText::new(CHORD_HELP).small().weak());
+        } else {
+            // More chords than bars: one click makes room for all of them.
+            let n = super::song::chord_bars(current).len() as u32;
+            if bars > 0 && n > bars {
+                let name = self.part_name(id);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Only {bars} of the {n} chords play.")).small().color(crate::widgets::DRAFT));
+                    if ui.small_button(format!("Make it {n} bars")).on_hover_text("Lengthens the part so every chord gets its bar. Undo puts it back.").clicked() {
+                        self.call_undo("set_section", json!({"section": id, "bars": n}), format!("{name} is {n} bars now, so all its chords play."), None);
+                    }
+                });
+            }
         }
     }
 }
@@ -1402,7 +1427,7 @@ impl St {
             ui.label(RichText::new(format!("{style} at {:.0} bpm, or play on your own", view.bpm)).weak().small());
             ui.add_space(6.0);
             // 3. Keep.
-            let can = has_tape;
+            let can = has_tape && self.has_new_playing();
             let r = ui.add_enabled(can, big("3.  Keep it  (K)", can));
             let r = if can { r.on_hover_text("Keeps the last phrase you played as idea A, with a drummer and a bass player.") } else { r.on_disabled_hover_text("Play something first; then K keeps the last phrase.") };
             if r.clicked() {

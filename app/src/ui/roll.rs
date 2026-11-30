@@ -222,7 +222,7 @@ let current = sec.chords.clone();
                     let say = super::jam::chords_said(&name, &chords, sec.bars, &super::jam::chord_followers(sec), takes);
                     self.call_undo("set_section", json!({"section": id, "chords": chords}), say, then_loop.clone())
                 }
-                self.chords_note(ui, &format!("part:{id}"), &id, &current);
+                self.chords_note(ui, &format!("part:{id}"), &id, &current, sec.bars as u32);
             }
         }
         });

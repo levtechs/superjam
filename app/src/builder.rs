@@ -1336,7 +1336,7 @@ impl Builder {
         if let Ok(perf) = song::perform(&song) {
             let tail = secs - perf.end_s;
             if tail >= 1.5 {
-                text.push_str(&format!(" The last {tail:.0} seconds are the final notes ringing out."));
+                text.push_str(&format!(" (It ends with {tail:.0} s of the last notes ringing out.)"));
             }
         }
         // Say when not everything is in the file.
@@ -1711,6 +1711,14 @@ impl Builder {
                         take.other_tempos.insert(0, own);
                     }
                     says = format!("{says} It sounded like you played at about {own:.0} bpm, not the drummer's {:.0}: it was kept at the drummer's tempo. If it sounds wrong, set it right with \"Tempo wrong?\" on the card.", job.known_bpm.unwrap_or(0.0));
+                }
+                // A different key from the other ideas: said once, when it matters (the card shows it too).
+                if take.key_sure >= 0.5 {
+                    let mut keys: Vec<&str> = ideas.iter().filter(|i| i.section != id && i.take.key_sure >= 0.5).map(|i| i.take.key.as_str()).collect();
+                    keys.sort();
+                    if let Some(k) = keys.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map(|c| c[0]).filter(|k| *k != take.key) {
+                        says.push_str(&format!(" Your other ideas are in {k}: they can still go in one song, but the key changes between them."));
+                    }
                 }
                 let first = ideas.is_empty();
                 ideas.retain(|i| i.section != id);

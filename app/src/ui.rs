@@ -298,7 +298,15 @@ impl App {
                 if let Err(e) = sj::session::set_current(&dir) {
                     new.st.say(format!("Opened '{name}', but could not note it for the agent: {e:#}"), true);
                 } else {
-                    new.st.say(format!("Opened '{name}'. Your agent now works on this project too."), false);
+                    // The agent is only mentioned once one has worked with him (here or in the last project).
+                    let agent_here = |d: &std::path::Path| {
+                        std::fs::read_to_string(d.join("log.jsonl")).is_ok_and(|t| t.lines().any(|l| l.contains("\"by\"") && !l.contains("\"by\":\"human\"") && !l.contains("\"by\":\"window\"")))
+                    };
+                    if !self.st.activity.is_empty() || agent_here(&dir) {
+                        new.st.say(format!("Opened '{name}'. Your agent now works on this project too."), false);
+                    } else {
+                        new.st.say(format!("Opened '{name}'."), false);
+                    }
                 }
                 // What agents did in this project before is history, not news.
                 ctx.data_mut(|d| {
@@ -966,17 +974,22 @@ impl St {
         let tape = &self.remote.tape;
         let rate = self.remote.rate;
         let (lo, hi) = tape.available();
-        let from = self.jam.kept.iter().map(|k| k.1).max().unwrap_or(0).max(lo).max(self.jam.forget_before.unwrap_or(0));
+        let from = lo.max(self.jam.forget_before.unwrap_or(0));
         if hi <= from + rate as u64 {
             return true;
         }
-        let Some(x) = tape.read(from, hi) else { return true };
-        // Only the stretch with sound in it, with half a second either side.
+        let Some(mut x) = tape.read(from, hi) else { return true };
+        // Everything on the tape that was not kept: what he kept is silenced here, the rest stays.
+        for (a, b, _) in &self.jam.kept {
+            let (a, b) = ((*a).max(from) - from, (*b).min(hi).max(from) - from);
+            let n = x.len();
+            for v in &mut x[(a as usize).min(n)..(b as usize).min(n)] {
+                *v = 0.0;
+            }
+        }
         let loud = |v: &f32| v.abs() >= 0.01;
         let (Some(a), Some(b)) = (x.iter().position(loud), x.iter().rposition(loud)) else { return true };
-        let pad = rate as usize / 2;
-        let (a, b) = (a.saturating_sub(pad), (b + pad).min(x.len()));
-        if b - a < rate as usize {
+        if b - a < rate as usize / 2 {
             return true;
         }
         // What is left is all from last time: leave its file as it is.
@@ -984,6 +997,34 @@ impl St {
         if restored_end.is_some_and(|e| from + (b as u64) <= e + rate as u64 / 2) {
             return false;
         }
+        let first_at = from + a as u64;
+        // Long silences between phrases are shortened to one second, so a long evening stays small.
+        let pad = rate as usize / 2;
+        let block = (rate / 100).max(1) as usize;
+        let (a, b) = (a.saturating_sub(pad), (b + pad).min(x.len()));
+        // Per 10 ms block: is there sound in it? Then: is there sound within half a second of it?
+        let blocks: Vec<bool> = x[a..b].chunks(block).map(|c| c.iter().any(loud)).collect();
+        let reach = pad / block + 1;
+        let mut sum = vec![0usize; blocks.len() + 1];
+        for (i, l) in blocks.iter().enumerate() {
+            sum[i + 1] = sum[i] + *l as usize;
+        }
+        let mut out: Vec<f32> = Vec::with_capacity(b - a);
+        let mut quiet = 0usize;
+        for (i, c) in x[a..b].chunks(block).enumerate() {
+            let near = sum[(i + reach + 1).min(blocks.len())] > sum[i.saturating_sub(reach)];
+            if near {
+                quiet = 0;
+                out.extend_from_slice(c);
+            } else {
+                quiet += c.len();
+                if quiet <= rate as usize {
+                    out.extend_from_slice(c);
+                }
+            }
+        }
+        let x = out;
+        let (a, b) = (0usize, x.len());
         let dir = tape_dir(&self.project);
         if std::fs::create_dir_all(&dir).is_err() {
             return false;
@@ -992,7 +1033,7 @@ impl St {
         // When it starts in last time's playing, it keeps last time's date.
         let old_ms = self.restored.as_ref().and_then(|f| f.file_stem()?.to_str()?.parse::<u128>().ok());
         let ms = match (restored_end, old_ms) {
-            (Some(e), Some(m)) if from + (a as u64) < e => m,
+            (Some(e), Some(m)) if first_at < e => m,
             _ => now_ms,
         };
         let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
