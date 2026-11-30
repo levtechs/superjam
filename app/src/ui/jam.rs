@@ -688,7 +688,7 @@ impl St {
                 self.jam.strip_right = None;
             }
         } else if (now.saturating_sub(oldest) as f64) > span + rate {
-            p.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, "< scroll sideways for earlier playing", egui::FontId::proportional(9.0), v.weak_text_color());
+            p.text(rect.right_top() + vec2(-6.0, 4.0), egui::Align2::RIGHT_TOP, "scroll sideways for earlier playing", egui::FontId::proportional(9.0), v.weak_text_color());
         }
         // Mark a stretch by dragging; click a phrase to mark it.
         if let Some(at) = resp.interact_pointer_pos() {
@@ -834,6 +834,16 @@ impl St {
         }
         // Keeping again starts from the first take alone, so it is only
         // offered while nothing has been added on top (and says why otherwise).
+        let notes: String = {
+            let mut notes = Vec::new();
+            if take.tightened {
+                notes.push(if take.moved_ms.0 < 15.0 { "timing tidied a little" } else { "timing tidied" });
+            }
+            if take.key_sure < 0.5 {
+                notes.push("key is a guess");
+            }
+            notes.join(" · ")
+        };
         if iv.takes.len() > 1 {
             let _ = ui
                 .add_enabled(false, egui::Button::new("Tempo wrong?").small())
@@ -915,20 +925,14 @@ impl St {
                         self.rekeep(&id, None, false);
                     }
                 }
+                if !notes.is_empty() {
+                    // One line: cut short when the row is full (all of it shows on hover).
+                    ui.add(egui::Label::new(RichText::new(&notes).small().weak()).truncate()).on_hover_text(notes.as_str());
+                }
             });
+        } else if !notes.is_empty() {
+            ui.label(RichText::new(&notes).small().weak());
         }
-        ui.horizontal_wrapped(|ui| {
-            let mut notes = Vec::new();
-            if take.tightened {
-                notes.push(if take.moved_ms.0 < 15.0 { "timing tidied a little" } else { "timing tidied" }.to_string());
-            }
-            if take.key_sure < 0.5 {
-                notes.push("key is a guess".to_string());
-            }
-            if !notes.is_empty() {
-                ui.label(RichText::new(notes.join(" · ")).small().weak());
-            }
-        });
     }
 
     fn idea_card(&mut self, ui: &mut Ui, view: &View, iv: &IdeaView) {
