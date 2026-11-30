@@ -193,7 +193,11 @@ They are on the start page under "Songs to open first", and an empty project off
 "Two Bars of Sunday (your takes)" is built around two of your own recordings. Nothing is overwritten if you
 run the command twice.
 
-Give the song a shape in the Song tab's top row: "Add an intro or outro" puts 4 bars of the first part before
+With two or three ideas, **Give it a song shape** in the Song tab's top row plays them as a song: the first as a
+verse, the second as a chorus (verse, chorus, verse, chorus), and a third as a bridge before the last chorus. Your
+parts stay as they are; Undo puts the old order back.
+
+Then finish it in the same row: "Add an intro or outro" puts 4 bars of the first part before
 everything (an intro can be drums and bass only, or the whole band), or 4 bars of the last part after it whose
 last two chords lead home (B7 then Em in E minor); your recorded playing stops before them so it does not clash. "Ending" picks how it ends (the last chord rings out, it fades
 out, or it stops dead). Click a part's name and use "Name it" to call it intro, verse, chorus, bridge, solo or
@@ -219,8 +223,9 @@ The **Mixer** has one level for each instrument, plus **Drums** (the whole kit) 
 level, or click it and type a number. **M** silences
 a row; **S** plays only that row. Every Mixer change says what it did, and Undo takes it back.
 In a part's own panel, **Energy** sets how hard the band plays it: **Quiet** (softer drums with no crash, a
-simpler bass), **Normal**, or **Big** (harder drums with a crash and a fill, a busier bass): make the last chorus
-Big and the first verse Quiet. One Undo takes it back.
+simpler bass), **Normal**, or **Big** (harder drums with a crash and a fill, a busier bass). The rest of the part (your recorded playing and
+the keys, guitar or lead) comes up 2 dB with each step toward Big and goes down 2 dB toward Quiet, so a Big chorus
+lifts as a whole. Make the chorus Big and the intro Quiet. One Undo takes it back.
 
 In a part's own panel, **In every part** puts that part's drums, bass, guitar, keys or lead (its sound and how
 it plays) in every other part of the song; each part keeps its own chords, and one Undo takes it back.
