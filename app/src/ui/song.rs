@@ -374,6 +374,37 @@ impl St {
                 let sig = (pc + if minor { 3 } else { 0 }) % 12;
                 format!("{}{}", song::theory::note_name((pc + 7) % 12, song::theory::sig_flats(sig)), if minor { "7" } else { "" })
             });
+            // A song shape from the parts there are: verse, chorus, verse, chorus (then bridge, chorus).
+            let core: Vec<String> = song.order.iter().filter(body).cloned().collect();
+            let distinct = {
+                let mut u = core.clone();
+                u.sort();
+                u.dedup();
+                u.len() == core.len()
+            };
+            if distinct && (2..=3).contains(&core.len()) {
+                let mut shape: Vec<String> = vec![];
+                if song.order.first().is_some_and(|x| x == "intro") {
+                    shape.push("intro".into());
+                }
+                let (v, c) = (core[0].clone(), core[1].clone());
+                shape.extend([v.clone(), c.clone(), v, c.clone()]);
+                if let Some(b) = core.get(2) {
+                    shape.push(b.clone());
+                    shape.push(c);
+                }
+                if song.order.last().is_some_and(|x| x == "outro") {
+                    shape.push("outro".into());
+                }
+                let names: Vec<String> = shape.iter().map(|x| section_label(&view, x)).collect();
+                let secs: f64 = shape.iter().map(|id| song.sections.iter().find(|x| &x.id == id).map(|x| x.dur_s).unwrap_or(0.0)).sum();
+                let len = format!("{}:{:02}", secs as u32 / 60, secs.round() as u32 % 60);
+                let hint = format!("Plays {} ({len}): the first part as a verse, the second as a chorus{}. Your parts stay as they are; Undo puts the old order back.", names.join(", "), if core.len() == 3 { ", the third as a bridge" } else { "" });
+                if ui.add_enabled(!busy, egui::Button::new("Give it a song shape")).on_hover_text(&hint).clicked() {
+                    let say = format!("The song now goes {} ({len}). Try Energy: Big on {} in its panel. Undo puts the old order back.", names.join(", "), section_label(&view, &core[1]));
+                    self.call_with("set_song", json!({ "order": shape }), super::Pending { say: Some(say), undo: Some(("giving the song a shape".into(), None)) });
+                }
+            }
             ui.add_enabled_ui(!busy, |ui| {
                 ui.menu_button("Add an intro or outro  \u{23f7}", |ui| {
                     let mut items: Vec<(&str, Option<String>, usize, String, bool, Option<String>, &str)> = vec![];
