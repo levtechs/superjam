@@ -29,8 +29,10 @@ sound-code compiler, so it no longer needs this repository; it needs Node (`node
 folder. Leave out `--plugin` to keep your opencode config as it is. Opening a project by double-clicking its
 folder in Finder does not work yet; use the start page, **File > Open recent**, or `superjam "Name.sj"`.
 
-SuperJam opens on its **start page**: your recent projects and the demo songs as cards, and **New project**.
-Click the SuperJam logo in the top bar to come back to it.
+SuperJam opens on its **start page**: your recent projects and the demo songs as cards. **Start jamming**
+opens a new project at once (named for the day), so you can play straight away; **New project…** asks for a
+name first. Right-click a card to rename a project (not the one that is open) or show it in Finder. Click the
+SuperJam logo in the top bar to come back to the start page.
 
 ## The top bar
 
