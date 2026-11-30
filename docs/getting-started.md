@@ -194,8 +194,8 @@ They are on the start page under "Songs to open first", and an empty project off
 run the command twice.
 
 Give the song a shape in the Song tab's top row: "Add an intro or outro" puts 4 bars of the first part before
-everything (an intro can be drums and bass only, or the whole band), or 4 bars of the last part after it, ending
-on the song's home chord. "Ending" picks how it ends (the last chord rings out, it fades
+everything (an intro can be drums and bass only, or the whole band), or 4 bars of the last part after it whose
+last two chords lead home (B7 then Em in E minor); your recorded playing stops before them so it does not clash. "Ending" picks how it ends (the last chord rings out, it fades
 out, or it stops dead). Click a part's name and use "Name it" to call it intro, verse, chorus, bridge, solo or
 outro (or your own word); an idea keeps its card in Jam under its new name. Undo takes back each of these.
 
@@ -207,6 +207,11 @@ step apart (E minor and G major, C and G) count as matching. A part's key is alw
 E5 | Am | B5 | E is in E minor), on the idea cards, in the keep line and on the Song tab.
 The **Key** menu in the Song tab's header sets the key the song is in (until then it shows the key most of your
 ideas share, with a question mark); every part is then judged against it. Choosing a key moves nothing.
+
+If a part's chords end up in another key than the one you played it in (your agent wrote new chords, or Undo
+brought an old take back), a red line says so on the Song tab and on the idea's card, with two ways out: **Go back
+to the chords you played**, or **Play it again over these chords** (it loops the part; your next K replaces the
+old take, and Undo brings it back).
 
 ## 8. The mix
 
