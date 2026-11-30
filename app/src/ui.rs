@@ -1960,30 +1960,44 @@ impl St {
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let drums_solo = view.solo.as_deref() == Some("drums");
-            let mut any = false;
-            for (i, s) in SOURCES.iter().enumerate() {
-                if DRUM_BUSES.contains(s) {
-                    continue;
-                }
-                self.mixer_row(ui, &view, i, s);
-                any = true;
-            }
-            if any {
-                ui.add_space(6.0);
-                ui.separator();
-            }
+            // The kit is one row; its six drums open below it on a click (most of the time the drums are one thing).
+            let open_id = egui::Id::new("mixer-drums-open");
+            let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+            let drum_buses: Vec<&'static str> = SOURCES.iter().copied().filter(|s| DRUM_BUSES.contains(s)).collect();
+            let all_muted = SOURCES.iter().enumerate().filter(|(_, s)| DRUM_BUSES.contains(s)).all(|(i, _)| view.mute.get(i).copied().unwrap_or(false));
             ui.horizontal(|ui| {
-                ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new("Drums").strong().color(target_colour("drums"))));
+                let arrow = if open { "Drums  ⏷" } else { "Drums  ⏵" };
+                if ui
+                    .add_sized([62.0, 18.0], egui::Button::new(RichText::new(arrow).strong().color(target_colour("drums"))).frame(false))
+                    .on_hover_text(if open { "Hide the single drums." } else { "Show each drum (kick, snare, hi-hat, …) with its own level." })
+                    .clicked()
+                {
+                    open = !open;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.selectable_label(drums_solo, "S").on_hover_text("Solo: hear only the drums. Click again to hear everything.").clicked() {
-                        self.call("set_mix", json!({ "solo": if drums_solo { "" } else { "drums" } }));
+                        self.set_solo(if drums_solo { "" } else { "drums" });
                     }
-                    ui.add_space(22.0);
-                    self.group_fader(ui, &view, 0, "drums", "All the drums together, after their blocks. 0 means as the rows below set them.");
+                    if ui.selectable_label(all_muted, "M").on_hover_text("Mute: silence the whole kit. Click again to bring it back.").clicked() {
+                        self.set_mute(&drum_buses, !all_muted);
+                    }
+                    self.group_fader(ui, &view, 0, "drums", "All the drums together, after their blocks. 0 means as the single drums set them.");
                 });
             });
+            ui.data_mut(|d| d.insert_temp(open_id, open));
+            if open {
+                for (i, s) in SOURCES.iter().enumerate() {
+                    if !DRUM_BUSES.contains(s) {
+                        continue;
+                    }
+                    self.mixer_row(ui, &view, i, s);
+                }
+            }
+            // The instruments after the kit, so the Drums row is always in sight in a short Mixer.
+            ui.add_space(4.0);
+            ui.separator();
             for (i, s) in SOURCES.iter().enumerate() {
-                if !DRUM_BUSES.contains(s) {
+                if DRUM_BUSES.contains(s) {
                     continue;
                 }
                 self.mixer_row(ui, &view, i, s);
