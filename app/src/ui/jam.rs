@@ -59,7 +59,9 @@ pub struct JamSt {
     binned_to: u64,
     /// Phrases found on the tape, as tape indices.
     pub phrases: Vec<(u64, u64)>,
-    finder: Option<Receiver<Vec<(u64, u64)>>>,
+    finder: Option<Receiver<(u64, Vec<(u64, u64)>)>>,
+    /// Where the tape strip's right edge sits when scrolled back (None: it follows now).
+    strip_right: Option<u64>,
     found_at: Instant,
     found_to: u64,
     /// Stretches that became ideas: start, end, idea.
@@ -84,6 +86,7 @@ pub struct JamSt {
 impl Default for JamSt {
     fn default() -> Self {
         Self {
+            strip_right: None,
             learning: None,
             last_keep: None,
             again_other: false,
@@ -179,8 +182,11 @@ impl St {
         }
         if let Some(rx) = &self.jam.finder {
             match rx.try_recv() {
-                Ok(p) => {
-                    self.jam.phrases = p;
+                Ok((from, p)) => {
+                    // Phrases that ended before this reading's window stay (up to the tape's start).
+                    let mut all: Vec<(u64, u64)> = self.jam.phrases.iter().copied().filter(|q| q.1 < from && q.1 > lo).collect();
+                    all.extend(p);
+                    self.jam.phrases = all;
                     self.jam.finder = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -192,7 +198,7 @@ impl St {
             let rate = self.remote.rate;
             let (tx, rx) = channel();
             std::thread::spawn(move || {
-                let _ = tx.send(find_phrases(from, &x, rate));
+                let _ = tx.send((from, find_phrases(from, &x, rate)));
             });
             self.jam.finder = Some(rx);
             self.jam.found_at = Instant::now();
@@ -593,17 +599,37 @@ impl St {
         let v = ui.visuals().clone();
         p.rect_filled(rect, 4.0, v.extreme_bg_color);
         let rate = self.remote.rate as f64;
-        let hi = self.remote.tape.written();
+        let now = self.remote.tape.written();
+        let (oldest, _) = self.remote.tape.available();
         let span = SHOWN * rate;
+        // Scroll sideways (or with the wheel) to go back through the whole tape; it stays put while you play.
+        if ui.rect_contains_pointer(rect) {
+            // Taken here, so the panel around the tape does not scroll as well.
+            let d = ui.input_mut(|i| {
+                let d = i.smooth_scroll_delta;
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                if d.x.abs() > d.y.abs() { d.x } else { d.y }
+            });
+            if d != 0.0 {
+                let right = self.jam.strip_right.unwrap_or(now) as f64 - d as f64 / rect.width().max(1.0) as f64 * span;
+                let least = (oldest as f64 + span).min(now as f64);
+                let right = right.clamp(least, now as f64);
+                self.jam.strip_right = if right >= now as f64 - rate * 0.25 { None } else { Some(right as u64) };
+            }
+        }
+        let hi = self.jam.strip_right.map(|r| r.min(now)).unwrap_or(now);
+        let back = (now - hi) as f64 / rate;
         let left = hi as f64 - span;
         let x_of = |i: f64| rect.left() + rect.width() * ((i - left) / span) as f32;
         let i_of = |x: f32| (left + ((x - rect.left()) / rect.width().max(1.0)) as f64 * span).max(0.0) as u64;
         let band = |a: u64, b: u64| egui::Rect::from_min_max(egui::pos2(x_of(a as f64).max(rect.left()), rect.top() + 3.0), egui::pos2(x_of(b as f64).min(rect.right()), rect.bottom() - 3.0));
         // Seconds back from now.
-        for s in (5..SHOWN as i32).step_by(5) {
-            let x = rect.right() - rect.width() * s as f32 / SHOWN as f32;
+        let first = ((back / 5.0).floor() as i32 + 1) * 5;
+        for s in (first..(back + SHOWN) as i32).step_by(5) {
+            let x = rect.right() - rect.width() * ((s as f64 - back) / SHOWN) as f32;
             p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0, v.faint_bg_color));
-            p.text(egui::pos2(x + 3.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, format!("{s} s ago"), egui::FontId::proportional(9.0), v.weak_text_color());
+            let label = if s >= 60 { format!("{}:{:02} ago", s / 60, s % 60) } else { format!("{s} s ago") };
+            p.text(egui::pos2(x + 3.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(9.0), v.weak_text_color());
         }
         let last = self.jam.phrases.len().saturating_sub(1);
         for (n, &(a, b)) in self.jam.phrases.iter().enumerate() {
@@ -634,7 +660,7 @@ impl St {
         // The sound itself.
         let mid = rect.center().y;
         let half = rect.height() * 0.42;
-        let peak = self.jam.bins.iter().rev().take((SHOWN * 100.0) as usize).fold(0.05f32, |m, c| m.max(c[1]).max(-c[0]));
+        let peak = self.jam.bins.iter().fold(0.05f32, |m, c| m.max(c[1]).max(-c[0]));
         let px = rect.width().max(1.0) as usize;
         let wave = if self.listening() { dim(BRAND, 0.9) } else { v.weak_text_color() };
         for x in 0..px {
@@ -652,8 +678,17 @@ impl St {
             let xx = rect.left() + x as f32 + 0.5;
             p.line_segment([egui::pos2(xx, mid - top / peak * half), egui::pos2(xx, mid - lo / peak * half + 1.0)], Stroke::new(1.0, wave));
         }
-        if !self.listening() && hi == 0 {
+        if !self.listening() && now == 0 {
             p.text(rect.center(), egui::Align2::CENTER_CENTER, "The tape is empty", egui::FontId::proportional(12.0), v.weak_text_color());
+        }
+        // Earlier playing is there: say so, and a way back to now.
+        if back > 0.5 {
+            let r = egui::Rect::from_min_size(egui::pos2(rect.right() - 92.0, rect.top() + 4.0), vec2(86.0, 18.0));
+            if ui.put(r, egui::Button::new(RichText::new("Back to now").small())).on_hover_text("Shows what you play now again.").clicked() {
+                self.jam.strip_right = None;
+            }
+        } else if (now.saturating_sub(oldest) as f64) > span + rate {
+            p.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, "< scroll sideways for earlier playing", egui::FontId::proportional(9.0), v.weak_text_color());
         }
         // Mark a stretch by dragging; click a phrase to mark it.
         if let Some(at) = resp.interact_pointer_pos() {
@@ -674,7 +709,8 @@ impl St {
             self.jam.drag_from = None;
         }
         let about = if view.whole { "the song" } else { "the practice drummer" };
-        resp.on_hover_text(format!("The last {SHOWN:.0} seconds you played. The newest phrase is lit; K keeps it.\nDrag to mark another stretch, or click a phrase.\nPlayed along with {about}, a phrase keeps its tempo."));
+        let mins = (crate::engine::TAPE_SECONDS / 60.0).round();
+        resp.on_hover_text(format!("What you played, newest on the right. The newest phrase is lit; K keeps it.\nDrag to mark another stretch, or click a phrase. Scroll sideways to go back up to {mins:.0} minutes.\nPlayed along with {about}, a phrase keeps its tempo."));
     }
 
     /// An idea's chords, band, takes and tempo fixes: on its card, and in its own tab.
