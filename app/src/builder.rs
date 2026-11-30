@@ -1475,9 +1475,9 @@ impl Builder {
                 }
                 if let Some((own, known)) = own_kept {
                     says = format!("{says} You played at about {own:.0} bpm, not the drummer's {known:.0}, so it was kept at your tempo and the drummer follows it.");
-                    if !take.other_tempos.iter().any(|t| (t - known).abs() < 1.5) {
-                        take.other_tempos.push(known);
-                    }
+                    // First, so the card offers the drummer's tempo as a one-click fix.
+                    take.other_tempos.retain(|t| (t - known).abs() >= 1.5);
+                    take.other_tempos.insert(0, known);
                 }
                 if let Some(own) = own_tempo {
                     if !take.other_tempos.iter().any(|t| (t - own).abs() < 1.5) {

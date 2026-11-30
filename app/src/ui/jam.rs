@@ -42,6 +42,10 @@ pub struct JamSt {
     pub again_other: bool,
     /// After Undo of a melody that went on top as a lead by itself: K makes it a new idea.
     pub again_new: bool,
+    /// The last keep was a choice the person made (a button or Undo then K), not K's own pick.
+    pub keep_explicit: bool,
+    /// The idea that was looping when the last phrase was kept.
+    pub keep_over: Option<String>,
     /// The last keep was a melody put on top as a lead by itself.
     pub last_lead_auto: bool,
     /// The stretch of the tape that Undo just gave back: the flip is for that phrase only.
@@ -84,6 +88,8 @@ impl Default for JamSt {
             last_keep: None,
             again_other: false,
             again_new: false,
+            keep_explicit: false,
+            keep_over: None,
             last_lead_auto: false,
             again_for: None,
             lane: 0,
@@ -279,6 +285,8 @@ impl St {
         let other = other || (flip && same);
         let force_new = force_new && same;
         self.jam.last_keep = Some((self.jam.lane, other));
+        self.jam.keep_explicit = other || force_new;
+        self.jam.keep_over = if self.playing { view.section.clone() } else { None };
         let a = a.max(lo);
         let from = a.saturating_sub((2.0 * rate) as u64).max(lo);
         let to = (b + (2.0 * rate) as u64).min(hi);
@@ -485,6 +493,18 @@ impl St {
                 if ui.add_enabled(!self.jam.keeping, b).on_hover_text(what).clicked() {
                     self.keep_now();
                 }
+            });
+        });
+        // The other places a phrase can go, on their own row under Keep (they used to crowd the pickers).
+        let lane = LANES[self.jam.lane].0;
+        let usual = self.keep_target();
+        let selected = view.section.clone();
+        let flip = self.jam.again_other;
+        let target = if flip { if usual.is_some() { None } else { selected.clone() } } else { usual };
+        let smart = !flip && lane == "guitar" && target.is_none() && selected.as_ref().is_some_and(|id| self.playing || self.view.as_ref().is_some_and(|v| section_has_take(v, id, "guitar")));
+        let has_options = target.is_some() || selected.is_some() || self.jam.select.is_some();
+        if has_options {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Offer the other place.
                 match (&target, &selected) {
                     (Some(id), _) => {
@@ -526,7 +546,7 @@ impl St {
                     self.jam.select = None;
                 }
             });
-        });
+        }
         ui.add_space(2.0);
         let ideas = view.ideas.len();
         // The same height with and without ideas, so the tape does not jump.
@@ -777,7 +797,12 @@ impl St {
             }
         }
         // Keeping again starts from the first take alone, so it is only
-        // offered while nothing has been added on top.
+        // offered while nothing has been added on top (and says why otherwise).
+        if iv.takes.len() > 1 {
+            let _ = ui
+                .add_enabled(false, egui::Button::new("Tempo wrong?").small())
+                .on_disabled_hover_text("Take off the parts on top first: reading the tempo again starts from your first take.");
+        }
         if iv.takes.len() <= 1 {
             ui.horizontal_wrapped(|ui| {
                 let now = iv.tempo as f64;
@@ -898,9 +923,19 @@ impl St {
                         }
                         if ui.add(egui::Button::new(if looped { "Looping" } else { "Loop" }).selected(looped)).on_hover_text(if looped { "Play goes round this idea. Click to play the song on through." } else { "Play goes round this idea, so you can play over it and keep a part on top." }).clicked() {
                             self.toggle_loop(&id);
-                            // Loop means "let me hear it": start playing if it was stopped.
-                            if !looped && !self.playing && !self.preparing() {
-                                self.toggle_play();
+                            if !looped {
+                                let title = self.part_name(&id);
+                                // Loop means "let me hear it": start playing if it was stopped, or as soon
+                                // as the sounds are ready right after opening.
+                                if self.preparing() {
+                                    self.play_when_ready = true;
+                                    self.say(format!("Looping {title}. It plays as soon as the sounds are ready."), false);
+                                } else {
+                                    if !self.playing {
+                                        self.toggle_play();
+                                    }
+                                    self.say(format!("Looping {title}. Press Looping to play the song on through."), false);
+                                }
                             }
                         }
                     });

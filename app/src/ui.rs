@@ -974,10 +974,13 @@ impl St {
                         };
                         let first = if back_to_guitar { format!("{first} \"Keep as\" is back on Guitar.") } else { first };
                         // Either way can be swapped straight after: Undo, then K goes the other way.
-                        let first = if name == "keep" && !is_error && (first.starts_with("Added on top of") || first.starts_with("Kept your") || first.starts_with("Your melody went on top")) {
+                        // Only after K's own pick; a choice the person made is not questioned.
+                        let auto = name == "keep" && !is_error && !self.jam.keep_explicit;
+                        let first = if auto && (first.starts_with("Added on top of") || first.starts_with("Kept your") || first.starts_with("Your melody went on top")) {
                             format!("{first} Meant a new idea? Undo, then K.")
-                        } else if name == "keep" && !is_error && first.starts_with("New idea") && self.jam.last_keep.is_some_and(|(_, o)| o == false) && self.view.as_ref().is_some_and(|v| v.ideas.len() > 1 && v.section.is_some()) {
-                            format!("{first} Meant it on top of the looping idea? Undo, then K.")
+                        } else if let (true, true, Some(over)) = (auto, first.starts_with("New idea"), self.jam.keep_over.clone()) {
+                            let title = self.view.as_ref().map(|v| Self::section_title(v, &over)).unwrap_or_else(|| over.clone());
+                            format!("{first} Meant it on top of {title}? Undo, then K.")
                         } else {
                             first
                         };

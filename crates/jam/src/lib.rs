@@ -434,15 +434,18 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
         }
     }
     // Played along with the band (a known bar line): a phrase of 4 bars whose last note rings
-    // into a fifth bar is a 4-bar phrase. When the last bar holds only a note or two, all in its
-    // first beat, keep it again without that bar.
+    // into a fifth bar is a 4-bar phrase. When the last bar holds only a note or two, or a few in
+    // its first half, keep it again without that bar.
     if opts.bar_line.is_some() && !opts.exact {
         let bars = k.selection.bars.unwrap_or(0);
         if let (true, Some(start), Some(g)) = (bars >= 3 && bars % 2 == 1, k.selection.bar_start, k.analysis.grid.as_ref()) {
             let bpb = opts.beats_per_bar.max(1) as f64;
             let last = g.time_of((start + bars as i64 - 1) as f64 * bpb);
             let spill: Vec<f64> = k.analysis.onsets.iter().map(|o| o.time).filter(|&t| t > last - 0.04).collect();
-            if spill.len() <= 2 && spill.iter().all(|&t| t < last + g.period * 1.1) {
+            // A note or two anywhere in that bar, or a few that end by its middle, is the end of the
+            // phrase ringing on (a loop is almost always an even number of bars).
+            let in_half = spill.iter().all(|&t| t < last + g.period * 2.1);
+            if spill.len() <= 2 || (spill.len() <= 4 && in_half) {
                 let mut o2 = opts.clone();
                 o2.exact = true;
                 o2.best_pass = false;
