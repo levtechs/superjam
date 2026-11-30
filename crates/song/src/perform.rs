@@ -79,6 +79,9 @@ fn mix(a: u64, b: u64) -> u64 {
     x ^ (x >> 29)
 }
 
+/// The seed for one part of one placement. Placements are told apart by their part's name and which
+/// time it plays (not by their place in the order), so moving or repeating a part leaves the others'
+/// humanizing as it was and their sound can be reused from the cache.
 pub fn seed_for(song: u64, idx: usize, what: &str) -> u64 {
     let mut h = song;
     for b in what.bytes() {
@@ -664,7 +667,7 @@ pub fn perform(song: &Song) -> Result<Performance> {
         let qs = 60.0 / sec.tempo;
         let mut drum_pat = None;
         if let Some(d) = &sec.drums {
-            let (p, said) = match section_drums(song, sec, d, k, next_other, after_other, seed_for(song.seed, i, "drums")) {
+            let (p, said) = match section_drums(song, sec, d, k, next_other, after_other, seed_for(song.seed, k, &format!("drums@{id}"))) {
                 Ok(x) => x,
                 Err(e) => {
                     let msg = format!("'{}': the drums are skipped: {e:#}", sec.id);
@@ -694,7 +697,7 @@ pub fn perform(song: &Song) -> Result<Performance> {
                 }
                 vec![]
             } else {
-                match section_bass(sec, b, drum_pat.as_ref(), &chords, seed_for(song.seed, i, "bass")) {
+                match section_bass(sec, b, drum_pat.as_ref(), &chords, seed_for(song.seed, k, &format!("bass@{id}"))) {
                     Ok(n) => n,
                     Err(e) => {
                         let msg = format!("'{}': the bass is skipped: {e:#}", sec.id);
@@ -740,7 +743,7 @@ pub fn perform(song: &Song) -> Result<Performance> {
             let voice = with_db(voice, p.level_db);
             last_voice.insert(src, voice.clone());
             let e = perf.notes.entry(voice).or_insert_with(|| (p.instrument.clone(), vec![]));
-            let mut rng = inst::Rng::new(seed_for(song.seed, i, src));
+            let mut rng = inst::Rng::new(seed_for(song.seed, k, &format!("{src}@{id}")));
             // Strums: the guitarist's hand crosses the strings in the stroke's direction.
             let mut j = 0;
             while j < notes.len() {
