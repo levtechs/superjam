@@ -1270,7 +1270,11 @@ impl St {
 }
 
 /// A bass style's name, short enough for a chip: "Half-time: long root on 1…"
-/// becomes "Half-time".
+/// becomes "Half-time". The Jam card and the part panel both use it.
+pub(crate) fn bass_name(label: &str) -> &str {
+    short(label)
+}
+
 fn short(label: &str) -> &str {
     let l = label.split(':').next().unwrap_or(label).trim();
     if l.len() > 18 { l.split(" on ").next().unwrap_or(l).trim() } else { l }

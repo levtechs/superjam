@@ -50,6 +50,8 @@ pub enum Job {
     HearBefore(bool),
     /// Puts one part's drums, bass, guitar, keys or lead (its sound and how it plays) in every other part.
     Everywhere { section: String, lane: String },
+    /// Makes the band play a part quieter or bigger: drums and bass together, one Undo.
+    Energy { section: String, level: u8 },
 }
 
 /// Where the built-in parts a person replaced with their own take are
@@ -362,6 +364,17 @@ pub fn groove_words(grooves: &[jam::GrooveChoice]) -> Vec<(String, String)> {
     out
 }
 
+/// How hard the band plays a part, read from its drums (or its bass when it has no drums).
+pub fn energy_of(sec: &song::Section) -> Option<u8> {
+    if let Some(d) = &sec.drums {
+        return Some(if d.intensity < 0.42 { 0 } else if d.intensity < 0.78 { 1 } else { 2 });
+    }
+    let b = sec.bass.as_ref().filter(|b| b.notes.is_empty())?;
+    Some(if b.simpler { 0 } else if b.busier { 2 } else { 1 })
+}
+
+pub const ENERGY: [&str; 3] = ["Quiet", "Normal", "Big"];
+
 #[derive(Clone, Default)]
 pub struct SecView {
     pub id: String,
@@ -382,6 +395,8 @@ pub struct SecView {
     pub bar_q: f64,
     /// How each lane with notes plays (bass first, then guitar, keys, lead).
     pub play: Vec<LanePlay>,
+    /// How hard the band plays this part: 0 quiet, 1 normal, 2 big (None: no drums or bass style to change).
+    pub energy: Option<u8>,
 }
 
 /// How one lane of a part plays: a pattern over the chords, or notes written one by one.
@@ -795,6 +810,23 @@ impl Builder {
                     };
                     self.look_then(Event::Called { name: "everywhere".into(), text, is_error });
                 }
+                Ok(Job::Energy { section, level }) => {
+                    if !self.redos.is_empty() {
+                        self.redos.clear();
+                        self.send(Event::CanRedo(None));
+                    }
+                    let before = song::store::load(&self.ctx.session.dir).ok().flatten().map(|s| s.rev);
+                    let r = self.energy(&section, level);
+                    if let (Ok(_), Some(before)) = (&r, before) {
+                        let word = ENERGY[level.min(2) as usize].to_lowercase();
+                        self.record(format!("making {} {word}", idea_or_part(&section)), Some(section.clone()), Step::Song { before, draft: None });
+                    }
+                    let (text, is_error) = match r {
+                        Ok(t) => (t, false),
+                        Err(e) => (format!("Nothing changed: {e:#}."), true),
+                    };
+                    self.look_then(Event::Called { name: "energy".into(), text, is_error });
+                }
                 Ok(Job::Undo { then_loop }) => {
                     let r = self.undo(then_loop);
                     let (text, is_error) = match r {
@@ -927,6 +959,54 @@ impl Builder {
     }
 
     /// One part's drums, bass or a note part in every other part of the song, in one song version.
+    /// Quiet: softer drums with no crash and few fills, a simpler bass. Big: harder drums with a crash and
+    /// fills, a busier bass with octave jumps. Normal is in between. Written-out bass notes are left alone.
+    fn energy(&mut self, section: &str, level: u8) -> anyhow::Result<String> {
+        let dir = self.ctx.session.dir.clone();
+        let mut song = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
+        let before = song.rev;
+        let name = idea_or_part(section);
+        let sec = song.section_mut(section).ok_or_else(|| anyhow::anyhow!("that part is gone"))?;
+        let mut what: Vec<&str> = vec![];
+        if let Some(d) = sec.drums.as_mut() {
+            match level {
+                0 => {
+                    d.intensity = 0.3;
+                    d.crash = false;
+                    what.push("the drums play softly, with no crash");
+                }
+                1 => {
+                    d.intensity = 0.55;
+                    what.push("the drums play as usual");
+                }
+                _ => {
+                    d.intensity = 0.92;
+                    d.crash = true;
+                    if d.fill == "none" || d.fill.is_empty() {
+                        d.fill = "end".into();
+                    }
+                    what.push("the drums hit harder, with a crash and a fill");
+                }
+            }
+        }
+        if let Some(b) = sec.bass.as_mut().filter(|b| b.notes.is_empty()) {
+            b.simpler = level == 0;
+            b.busier = level >= 2;
+            b.octave_jumps = level >= 2;
+            what.push(match level {
+                0 => "the bass plays fewer notes",
+                1 => "the bass plays its style as written",
+                _ => "the bass plays busier, with octave jumps",
+            });
+        }
+        anyhow::ensure!(!what.is_empty(), "this part has no drums or bass style to change");
+        let word = ENERGY[level.min(2) as usize];
+        let saved = song::store::save(&dir, song, &format!("the human made {section} {}", word.to_lowercase()))?;
+        song::draft::after_change(&dir, before, saved.rev, "human")?;
+        let said = what.join(", and ");
+        Ok(format!("{name} is {}: {said}. Undo takes it back.", word.to_lowercase()))
+    }
+
     fn everywhere(&mut self, section: &str, lane: &str) -> anyhow::Result<String> {
         let dir = self.ctx.session.dir.clone();
         let mut song = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song"))?;
@@ -1668,7 +1748,7 @@ impl Builder {
             let chords = model.map(|s| s.chords.clone()).unwrap_or_default();
             let bass = model.and_then(|s| s.bass.as_ref()).map(|b| b.style.clone().unwrap_or_default());
             let drums = model.is_some_and(|s| s.drums.is_some());
-            v.sections.push(SecView { start_s: f(p, "start_s"), dur_s: f(p, "dur_s"), bars: f(p, "bars") as u32, tempo: f(p, "tempo"), chords, bass, drums, beats: model.map(|s| s.meter[0]).unwrap_or(4), parts: model.map(note_parts).unwrap_or_default(), bar_q: model.map(bar_q).unwrap_or(4.0), play: model.map(lane_play).unwrap_or_default(), id });
+            v.sections.push(SecView { start_s: f(p, "start_s"), dur_s: f(p, "dur_s"), bars: f(p, "bars") as u32, tempo: f(p, "tempo"), chords, bass, drums, beats: model.map(|s| s.meter[0]).unwrap_or(4), parts: model.map(note_parts).unwrap_or_default(), bar_q: model.map(bar_q).unwrap_or(4.0), play: model.map(lane_play).unwrap_or_default(), energy: model.and_then(energy_of), id });
         }
         for lane in ["kick", "snare", "hats", "cymbals", "toms", "bass", "guitar", "keys", "lead", "voice"] {
             let ev: Vec<[f32; 4]> = d
@@ -1706,7 +1786,7 @@ impl Builder {
             let beats = sec.bars as f64 * sec.meter[0] as f64 * 4.0 / (sec.meter[1].max(1) as f64);
             let dur = beats * 60.0 / sec.tempo.max(20.0);
             let bass = sec.bass.as_ref().map(|b| b.style.clone().unwrap_or_default());
-            v.sections.push(SecView { start_s: at, dur_s: dur, bars: sec.bars, tempo: sec.tempo, chords: sec.chords.clone(), bass, drums: sec.drums.is_some(), beats: sec.meter[0], parts: note_parts(sec), bar_q: bar_q(sec), play: lane_play(sec), id });
+            v.sections.push(SecView { start_s: at, dur_s: dur, bars: sec.bars, tempo: sec.tempo, chords: sec.chords.clone(), bass, drums: sec.drums.is_some(), beats: sec.meter[0], parts: note_parts(sec), bar_q: bar_q(sec), play: lane_play(sec), energy: energy_of(sec), id });
             at += dur;
         }
         v.total_s = at.max(0.1);

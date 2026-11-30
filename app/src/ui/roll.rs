@@ -210,6 +210,25 @@ impl St {
             if !r.dragged() && !r.has_focus() {
                 ui.data_mut(|d| d.remove::<f64>(tkey));
             }
+            if let Some(now) = sec.energy {
+                ui.separator();
+                ui.label(RichText::new("Energy").weak()).on_hover_text("How hard the band plays this part. Make a last chorus Big, or a verse Quiet.");
+                let busy = self.busy();
+                for (i, word) in crate::builder::ENERGY.iter().enumerate() {
+                    let hint = match i {
+                        0 => "Softer drums with no crash, a simpler bass.",
+                        1 => "The drums and bass as they usually play.",
+                        _ => "Harder drums with a crash and a fill, a busier bass. Good for a last chorus.",
+                    };
+                    if ui.add_enabled(!busy, egui::Button::new(*word).selected(now as usize == i)).on_hover_text(hint).clicked()
+                        && now as usize != i
+                        && self.builder.jobs.send(crate::builder::Job::Energy { section: id.clone(), level: i as u8 }).is_ok()
+                    {
+                        self.busy += 1;
+                        self.say(format!("Making {name} {}…", word.to_lowercase()), false);
+                    }
+                }
+            }
         {
             let _ = idea;
             ui.separator();
@@ -281,7 +300,7 @@ let current = sec.chords.clone();
             let written = !p.written.is_empty();
             if lane == "bass" {
                 let styles: Vec<_> = band::bass::builtin_styles().into_iter().filter(|st| !["3/4", "6/8", "4/4", "5/4", "7/8"].iter().any(|m| st.label.contains(m) && !m.starts_with(&sec.beats.to_string()))).collect();
-                let short = |label: &str| label.split(':').next().unwrap_or(label).trim().to_string();
+                let short = |label: &str| super::jam::bass_name(label).to_string();
                 let now = if written {
                     "Your written notes".to_string()
                 } else if p.follow_kick {
@@ -296,7 +315,7 @@ let current = sec.chords.clone();
                     for st in &styles {
                         let on = !written && !p.follow_kick && p.pattern.as_ref() == Some(&st.name);
                         if ui.selectable_label(on, short(&st.label)).on_hover_text(&st.label).clicked() && !on {
-                            self.call_undo("set_bass", json!({"section": id, "style": st.name, "follow_kick": false, "notes": []}), format!("{name}: the bass now plays {}.", short(&st.label).to_lowercase()), then_loop.clone());
+                            self.call_undo("set_bass", json!({"section": id, "style": st.name, "follow_kick": false, "notes": []}), format!("{name}: the bass now plays \"{}\".", short(&st.label)), then_loop.clone());
                         }
                     }
                     if written {

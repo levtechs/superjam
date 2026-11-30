@@ -213,6 +213,10 @@ ideas share, with a question mark); every part is then judged against it. Choosi
 The **Mixer** has one level for each instrument, plus **Drums** (the whole kit) and **Everything**, in dB: drag a
 level, or click it and type a number. **M** silences
 a row; **S** plays only that row. Every Mixer change says what it did, and Undo takes it back.
+In a part's own panel, **Energy** sets how hard the band plays it: **Quiet** (softer drums with no crash, a
+simpler bass), **Normal**, or **Big** (harder drums with a crash and a fill, a busier bass): make the last chorus
+Big and the first verse Quiet. One Undo takes it back.
+
 In a part's own panel, **In every part** puts that part's drums, bass, guitar, keys or lead (its sound and how
 it plays) in every other part of the song; each part keeps its own chords, and one Undo takes it back.
 
