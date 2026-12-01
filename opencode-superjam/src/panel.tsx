@@ -232,11 +232,11 @@ export function JamUI(props: {
 
     <Show when={showSettings()}>
       <div class="sj-settings">
-        <label>The sj program (blank: $SJ_BIN, then SuperJam's own build, then sj on the PATH)
-          <input type="text" value={form().sj} placeholder={state()?.sj || "/path/to/sj"} onInput={(e) => setForm({ ...form(), sj: e.currentTarget.value })} />
+        <label>Project: a folder ending in .sj (blank: the one open in SuperJam)
+          <input type="text" value={form().session} placeholder={state()?.session || ""} onInput={(e) => setForm({ ...form(), session: e.currentTarget.value })} data-testid="project" />
         </label>
-        <label>Session folder (blank: the one SuperJam uses)
-          <input type="text" value={form().session} placeholder={state()?.session || ""} onInput={(e) => setForm({ ...form(), session: e.currentTarget.value })} />
+        <label>The sj program (leave blank: SuperJam finds it)
+          <input type="text" value={form().sj} placeholder={state()?.sj || "/path/to/sj"} onInput={(e) => setForm({ ...form(), sj: e.currentTarget.value })} />
         </label>
         <div class="row"><button onClick={() => setShowSettings(false)}>Cancel</button><button class="primary" onClick={() => void saveSettings()}>Save</button></div>
       </div>

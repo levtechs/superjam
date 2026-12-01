@@ -18,7 +18,7 @@ export const DEV_SJ = "/Users/lev/code/superjam/target/debug/sj";
 export function locateSj(setting: string, env: NodeJS.ProcessEnv = process.env): string {
   const chosen = setting.trim();
   // A full path the person chose is final: if it is wrong, say so rather than quietly using another sj.
-  if (chosen && isAbsolute(chosen)) return existsSync(chosen) ? chosen : "";
+  if (chosen && isAbsolute(chosen)) return isFile(chosen) ? chosen : "";
   const candidates = [env.SJ_BIN?.trim() ?? "", APP_SJ, DEV_SJ];
   for (const candidate of candidates) if (candidate && isAbsolute(candidate) && existsSync(candidate)) return candidate;
   for (const dir of (env.PATH ?? "").split(delimiter)) {
@@ -27,6 +27,37 @@ export function locateSj(setting: string, env: NodeJS.ProcessEnv = process.env):
     if (existsSync(file)) return file;
   }
   return "";
+}
+
+function isFile(path: string): boolean {
+  try { return statSync(path).isFile(); } catch { return false; }
+}
+
+function isDir(path: string): boolean {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+}
+
+/** A SuperJam project: a folder named `*.sj`, or an older session folder sj has already written. */
+export function isProject(dir: string): boolean {
+  return dir.replace(/[\\/]+$/, "").endsWith(".sj") || ["state.json", "song.json", "log.jsonl"].some((f) => existsSync(join(dir, f)));
+}
+
+/**
+ * The settings as the person meant them. A project put in the program field moves to the project field (a
+ * folder is never the program), and a folder that holds exactly one project means that project.
+ */
+export function tidySettings(next: Settings): Settings {
+  let sj = next.sj.trim();
+  let session = next.session.trim();
+  if (sj && isDir(sj)) {
+    if (isProject(sj) && (!session || !isProject(session))) session = sj;
+    sj = "";
+  }
+  if (session && isDir(session) && !isProject(session)) {
+    const inside = readdirSync(session).filter((name) => name.endsWith(".sj") && isDir(join(session, name)));
+    if (inside.length === 1) session = join(session, inside[0]);
+  }
+  return { sj, session };
 }
 
 export interface SjAnswer { ok: boolean; text: string; data: any; pictures: { caption: string; path: string }[] }
@@ -104,6 +135,11 @@ export class Jam {
   async state(): Promise<JamState> {
     const sj = this.sj;
     const chosen = this.settings().sj.trim();
+    if (!sj && chosen && isDir(chosen)) return this.problem("", "That is a folder, not the SuperJam program.",
+      `The program field says “${chosen}”. Clear it: SuperJam finds its program by itself. To work on a project, put it in the Project field.`);
+    const project = this.settings().session.trim();
+    if (project && isDir(project) && !isProject(project)) return this.problem(sj, "That folder is not a SuperJam project.",
+      `“${project}” has no project in it. In the settings, give a folder whose name ends in .sj (like “My song.sj”), or leave Project blank to follow the project open in SuperJam.`);
     if (!sj && chosen && isAbsolute(chosen)) return this.problem("", "The SuperJam program (sj) was not found.",
       `This panel's settings point to “${chosen}”, which does not exist. Fix the path there, or clear it to look in the usual places.`);
     if (!sj) return this.problem("", "The SuperJam program (sj) was not found.",

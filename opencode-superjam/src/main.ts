@@ -1,6 +1,6 @@
 import type { MainContext } from "@opencode/plugin/gui/main";
 import { Bridge, SettingsSchema } from "./contract";
-import { Jam } from "./backend/jam";
+import { Jam, tidySettings } from "./backend/jam";
 import { defaultSettings } from "./model";
 import type { Scope, Settings } from "./model";
 
@@ -86,7 +86,7 @@ export async function setupMain(ctx: MainContext): Promise<void> {
     },
     async configure({ scope, settings: next }) {
       check(scope);
-      settings = { ...next };
+      settings = tidySettings(next);
       store.set(settings);
       return status(scope);
     },

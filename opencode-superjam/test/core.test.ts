@@ -1,13 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile, chmod } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, chmod, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   barAt, draftsOf, feedOf, feedText, fingerprint, loopTimeline, markChanges, percent, secondsAt, songEvents, songTimeline,
   triedTo, type LogLine, type Song, type StateData,
 } from "../src/model";
-import { exportedPath, locateSj } from "../src/backend/jam";
+import { exportedPath, locateSj, tidySettings } from "../src/backend/jam";
 import { previewWav, readWav } from "../src/backend/wav";
 
 const LOOP_TEXT = "Loop: 4 bars at 117 bpm (8.2 s).\nDrums: a real drummer's rock groove (52 hits) played on a sampled kit, one bus per drum. Guitar: a dry direct-input riff in E minor, not yet through any amp. Keys: electric piano chords, Em7 Cmaj7 G D.";
@@ -138,6 +138,7 @@ test("finding sj: setting, then $SJ_BIN, then PATH", async () => {
     assert.equal(locateSj("", { SJ_BIN: fake, PATH: "" }), fake);
     assert.equal(locateSj("relative/sj", { SJ_BIN: fake, PATH: "" }), fake, "a relative setting is ignored");
     assert.equal(locateSj(join(dir, "missing"), { SJ_BIN: fake, PATH: dir }), "", "a wrong full path is reported, not replaced");
+    assert.equal(locateSj(dir, { SJ_BIN: fake, PATH: "" }), "", "a folder is never the program");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -169,4 +170,23 @@ test("the preview wav is a small mono copy of a 24-bit stereo file", () => {
   assert.equal(small.channels, 1);
   assert.equal(small.rate, 24_000);
   assert.equal(small.frames, frames / 2);
+});
+
+test("settings: a project in the program field, and a folder that holds one project", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "superjam-settings-"));
+  try {
+    const project = join(dir, "Happy Remix.sj");
+    await mkdir(project);
+    await mkdir(join(dir, "work"));
+    // What a person typed: the project as the program, its parent folder as the project.
+    assert.deepEqual(tidySettings({ sj: project, session: dir + "/" }), { sj: "", session: project });
+    assert.deepEqual(tidySettings({ sj: "", session: dir }), { sj: "", session: project }, "the one project in the folder");
+    assert.deepEqual(tidySettings({ sj: " ", session: ` ${project} ` }), { sj: "", session: project }, "spaces trimmed");
+    await mkdir(join(dir, "Other.sj"));
+    assert.deepEqual(tidySettings({ sj: "", session: dir }), { sj: "", session: dir }, "two projects: left for the person to pick");
+    const plain = join(dir, "work");
+    assert.deepEqual(tidySettings({ sj: plain, session: project }), { sj: "", session: project }, "a plain folder is not the program");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
