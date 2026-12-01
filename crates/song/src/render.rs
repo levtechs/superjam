@@ -90,6 +90,22 @@ pub struct SongRender {
     pub track_stems: Vec<(String, Arc<Stem>)>,
     /// What the track renderer could not do (an unknown sound, a missing file), in plain words.
     pub track_notes: Vec<String>,
+    /// (bus name, its sound after its blocks, level and pan) for every bus something reached (empty without
+    /// tracks). Read bus levels here rather than rendering again.
+    pub bus_stems: Vec<(String, Arc<Stem>)>,
+    /// How far each ducked track or bus is pushed down per place a section plays (deepest and average, in dB).
+    pub track_ducks: Vec<crate::track_render::DuckMeter>,
+}
+
+/// `st` at exactly `frames` frames. A source that plays nothing gets fresh zeroed memory (the system hands it
+/// out without touching it, so a silent source costs next to nothing until something writes to it).
+pub(crate) fn full_length(mut st: Stem, frames: usize) -> Stem {
+    if st.l.is_empty() && st.r.is_empty() {
+        return Stem { l: vec![0.0; frames], r: vec![0.0; frames] };
+    }
+    st.l.resize(frames, 0.0);
+    st.r.resize(frames, 0.0);
+    st
 }
 
 /// Renders the performance to one stem per source, at `rate`.
@@ -187,10 +203,13 @@ fn finish(song: &Song, perf: &Performance, rate: u32, frames: usize, mut tracks:
     }
     let mut out = Vec::new();
     for s in SOURCES {
-        let mut st = tracks.remove(s).unwrap_or_default();
-        st.l.resize(frames, 0.0);
-        st.r.resize(frames, 0.0);
-        out.push(st);
+        match tracks.remove(s) {
+            Some(st) => out.push(full_length(st, frames)),
+            // A song with its own tracks leaves a band part that plays nothing empty (the mixer skips it), so
+            // the band costs no memory there; a song without tracks keeps every part full length as before.
+            None if !song.tracks.is_empty() => out.push(Stem::default()),
+            None => out.push(full_length(Stem::default(), frames)),
+        }
     }
     if song.ending == "fade" {
         let r = rate as f64;
@@ -701,9 +720,15 @@ pub fn render_song(song: &Song, setup: &Setup) -> Result<SongRender> {
 
 /// Adds the song's own tracks (mixed to stereo) as one extra stem after the sources; the mixer adds it to the
 /// master. A song without tracks gets no extra stem, so it renders exactly as before.
+/// For playing: each track is let go once it is in the mix (the `FreeMix` comes back without them).
 pub fn add_tracks(song: &Song, perf: &Performance, stems: &mut Vec<Stem>, resolve: Option<crate::track_render::Resolve>) -> Result<Option<crate::track_render::FreeMix>> {
-    let Some(mut free) = crate::track_render::render(song, perf, render::RATE, resolve)? else { return Ok(None) };
-    let frames = stems.first().map(|s| s.l.len()).unwrap_or(free.stereo.l.len());
+    add_tracks_keeping(song, perf, stems, resolve, false)
+}
+
+fn add_tracks_keeping(song: &Song, perf: &Performance, stems: &mut Vec<Stem>, resolve: Option<crate::track_render::Resolve>, keep: bool) -> Result<Option<crate::track_render::FreeMix>> {
+    let made = if keep { crate::track_render::render(song, perf, render::RATE, resolve)? } else { crate::track_render::render_mix(song, perf, render::RATE, resolve)? };
+    let Some(mut free) = made else { return Ok(None) };
+    let frames = (perf.total_s * render::RATE as f64).ceil() as usize;
     let mut st = std::mem::take(&mut free.stereo);
     st.l.resize(frames, 0.0);
     st.r.resize(frames, 0.0);
@@ -720,16 +745,16 @@ pub fn render_song_with(song: &Song, setup: &Setup, resolve: Option<crate::track
     // Not the cached band: a song without tracks must sound exactly as it did.
     let mut tracks = stems(song, &perf, render::RATE)?;
     lap.at("band");
-    let free = add_tracks(song, &perf, &mut tracks, resolve)?;
+    let free = add_tracks_keeping(song, &perf, &mut tracks, resolve, true)?;
     lap.at("tracks");
-    let frames = tracks[0].l.len();
+    let frames = (perf.total_s * render::RATE as f64).ceil() as usize;
     let first = &perf.placed[0];
     let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
     let loops = Arc::new(Loops { rate: render::RATE, frames, bpm: first.tempo, beats, tracks, about: format!("song '{}'", song.title) });
     let r = render::mix::render(&loops, setup, None, 1, true).context("the mixer failed")?;
     lap.at("mixer");
     let mut lanes = lanes(&perf);
-    let (mut track_meters, mut track_stems, mut track_notes) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut track_meters, mut track_stems, mut track_notes, mut bus_stems, mut track_ducks) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     if let Some(f) = free {
         track_meters = crate::track_render::meters(song, &perf, &f, render::RATE);
         for (id, st) in &f.tracks {
@@ -741,6 +766,8 @@ pub fn render_song_with(song: &Song, setup: &Setup, resolve: Option<crate::track
         }
         track_stems = f.tracks;
         track_notes = f.notes;
+        bus_stems = f.buses;
+        track_ducks = f.ducks;
     }
     lap.at("meters");
     Ok(SongRender {
@@ -748,6 +775,8 @@ pub fn render_song_with(song: &Song, setup: &Setup, resolve: Option<crate::track
         track_meters,
         track_stems,
         track_notes,
+        bus_stems,
+        track_ducks,
         perf,
         loops,
         audio: r.audio,

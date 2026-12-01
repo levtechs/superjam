@@ -125,13 +125,15 @@ fn make_keep_and_play_an_instrument() {
 fn guide_programs_pass_the_checks() {
     let t = sj::guide::topic("Making instruments").expect("guide topic");
     let progs: Vec<&str> = t.split("```faust\n").skip(1).map(|p| p.split("```").next().unwrap()).collect();
-    assert_eq!(progs.len(), 3, "three starting programs");
+    assert_eq!(progs.len(), 4, "three instruments and one sound");
     let dir = std::env::temp_dir().join(format!("sj-inst-guide-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut ctx = Ctx::new(Session::open(Some(dir.clone())).unwrap());
     for (i, p) in progs.iter().enumerate() {
-        let o = sj::tools::call(&mut ctx, "create_instrument", &json!({"name": format!("guide {i}"), "code": p}), None);
+        // A one-shot sound has no `freq`: it goes through create_sound.
+        let tool = if p.contains("\"freq\"") { "create_instrument" } else { "create_sound" };
+        let o = sj::tools::call(&mut ctx, tool, &json!({"name": format!("guide {i}"), "code": p, "length": 1.5}), None);
         eprintln!("{}\n", o.text);
         assert!(!o.is_error, "guide program {i} fails: {}", o.text);
     }

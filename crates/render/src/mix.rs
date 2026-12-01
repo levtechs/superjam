@@ -115,9 +115,11 @@ impl Mix {
                 bail!("'{t}' is not a target; targets are {}", TARGETS.join(", "));
             }
         }
-        // The mixer reads every part up to the loop's length without checking.
+        // The mixer reads every part up to the loop's length without checking. A part with no frames at all is
+        // silent and is not read (a song made of its own tracks leaves the band's parts empty).
         for (i, t) in loops.tracks.iter().enumerate() {
-            if t.l.len() < loops.frames || t.r.len() < loops.frames {
+            let silent = t.l.is_empty() && t.r.is_empty();
+            if !silent && (t.l.len() < loops.frames || t.r.len() < loops.frames) {
                 bail!("part {} of the loop is shorter than the loop itself", SOURCES.get(i).copied().unwrap_or("?"));
             }
         }
@@ -285,7 +287,7 @@ impl Mix {
                 let (bl, br) = (&mut self.bl[..len], &mut self.br[..len]);
                 let live_here = live.filter(|_| i == self.live_lane);
                 let (b0, bt) = if DRUM_BUSES.contains(&name) { (1.0, 1.0) } else { (band0, band_t) };
-                if moving && (b0 > 0.0 || bt > 0.0) {
+                if moving && (b0 > 0.0 || bt > 0.0) && !self.loops.tracks[i].l.is_empty() {
                     let t = &self.loops.tracks[i];
                     let mut p = self.pos;
                     if b0 != 1.0 || bt != 1.0 {

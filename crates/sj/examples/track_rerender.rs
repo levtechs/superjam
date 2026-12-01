@@ -170,6 +170,17 @@ fn main() {
             song::render::add_tracks(s, &perf, &mut stems, Some(&resolve)).unwrap();
             t1.elapsed().as_secs_f64()
         };
+        // ONLY=window or ONLY=song times one path alone (to read its memory peak on its own).
+        let only = std::env::var("ONLY").unwrap_or_default();
+        if only == "window" {
+            println!("{label:<38} whole-song path {:>6.2} s", window_path());
+            return;
+        }
+        if only == "song" {
+            let (a, _) = song_path();
+            println!("{label:<38} render_song {a:>6.2} s");
+            return;
+        }
         let ((a, peak), b) = if window_first {
             let b = window_path();
             (song_path(), b)

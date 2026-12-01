@@ -597,7 +597,7 @@ const TRIGGER_S: f64 = 0.01;
 fn sound_def() -> ToolDef {
     ToolDef {
         name: "create_sound",
-        description: "Makes a one-shot sound (a drum, a hit, a riser, a zap, any effect) from a Faust program and adds it to a kit of this project, so a track plays it as a row: kit:<kit>, row <row>. The program takes no input and has no pitch: `gate` is 1 for the first 10 ms (a trigger: use en.ar(attack, decay, gate) or a decay driven by it), `length` (if the program has it) is set to the length in seconds, and `gain` (if it has it) to 1. Other controls can be set with `controls` to make variants of one program. It is kept only when the checks pass: it compiles, makes sound (peak above -40 dBFS), ends (the last 5% of `length` is 60 dB below its peak), has no DC offset, peaks under -0.3 dBFS, no NaN. The sound is written to sounds/<kit>/<row>.wav with its program beside it; making it again with the same kit and row replaces it. get_guide(\"Making instruments\") has starting programs.",
+        description: "Makes a one-shot sound (a drum, a hit, a riser, a zap, any effect) from a Faust program and adds it to a kit of this project, so a track plays it as a row: kit:<kit>, row <row>. The program takes no input and has no pitch: `gate` is 1 for the first 10 ms (a trigger: use en.ar(attack, decay, gate) or a decay driven by it), `length` (if the program has it) is set to the length in seconds, and `gain` (if it has it) to 1. Other controls can be set with `controls` to make variants of one program. It is kept only when the checks pass: it compiles, makes sound (peak above -40 dBFS), ends (the last 2% of `length`, at least 10 ms, is 60 dB below its peak), has no DC offset, peaks under -0.3 dBFS, no NaN. The sound is written to sounds/<kit>/<row>.wav with its program beside it; making it again with the same kit and row replaces it. get_guide(\"Making instruments\") has starting programs.",
         schema: schema(
             json!({
                 "name": {"type": "string", "description": "What it is, like 'Laser zap'. The row is named from it unless `row` is given."},
@@ -722,7 +722,7 @@ fn create_sound(project: &Path, a: &Value) -> Result<Out> {
     }
     let pk = peak(&stem);
     let frames = stem.l.len().max(1);
-    let end_n = ((frames as f64 * 0.05) as usize).max((0.02 * RATE as f64) as usize).min(frames);
+    let end_n = ((frames as f64 * 0.02) as usize).max((0.01 * RATE as f64) as usize).min(frames);
     let end_pk = stem.l[frames - end_n..].iter().chain(&stem.r[frames - end_n..]).fold(0.0f32, |m, v| m.max(v.abs()));
     let dc = stem.l.iter().chain(&stem.r).map(|v| *v as f64).sum::<f64>() / (2 * frames) as f64;
     let m = mono(&stem);

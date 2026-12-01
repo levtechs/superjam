@@ -37,10 +37,11 @@ macro_rules! synth {
     };
 }
 
-pub const SYNTHS: [Synth; 9] = [
+pub const SYNTHS: [Synth; 10] = [
     synth!("supersaw", (36, 96), false, "a wide supersaw for big chords and leads: seven detuned saws spread left and right; controls cutoff, detune, resonance"),
     synth!("reese", (24, 60), true, "a dark drifting bass of detuned saws, driven, over a clean sine; mono with glide; controls cutoff, detune, drive, glide"),
     synth!("wobble", (24, 60), true, "a wobble bass: a resonant filter that opens and closes with an LFO, over a clean sine; mono with glide; controls rate (wobbles a second), cutoff, low, resonance, glide"),
+    synth!("808", (21, 60), true, "the long booming 808 bass of hip-hop and trap: a sine that drops in pitch at the hit, driven, fading over a long decay; mono with glide (slides between overlapping notes); controls decay, punch, drive, cutoff, glide"),
     synth!("sub", (21, 60), true, "a sine sub bass with a little warmth; mono with glide; controls cutoff, drive, glide"),
     synth!("pluck", (36, 96), false, "a short bright synth pluck for chords and arpeggios; controls cutoff, decay, detune"),
     synth!("pad", (36, 96), false, "a slow wide pad that breathes; controls cutoff, rate (how fast it breathes), detune, attack, release"),

@@ -1409,6 +1409,7 @@ impl Builder {
     }
 
     fn look_inner(&mut self) {
+        let t0 = std::time::Instant::now();
         self.activity();
         let mut st = match self.ctx.session.load() {
             Ok(s) => s,
@@ -1524,6 +1525,7 @@ impl Builder {
                 }
             }
         }
+        let t_render = std::time::Instant::now();
         let loops = match (self.whole, &song) {
             (true, Some(s)) => self.whole_song(earlier.as_ref().unwrap_or(s)),
             _ => self.ctx.loops(&st),
@@ -1544,9 +1546,15 @@ impl Builder {
                     self.send(Event::Updated { view });
                     return;
                 }
+                let t_mix = std::time::Instant::now();
                 let built = self.ctx.setup(&st).and_then(|setup| Mix::new(loops, &setup));
                 match built {
                     Ok(mix) => {
+                        if std::env::var_os("SJ_TRACE").is_some() {
+                            let ms = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_millis();
+                            let now = std::time::Instant::now();
+                            eprintln!("timing: rev {} heard after {} ms (reading {} ms, sound {} ms, mixer {} ms)", st.rev, ms(t0, now), ms(t0, t_render), ms(t_render, t_mix), ms(t_mix, now));
+                        }
                         self.key = key;
                         self.rev = Some(st.rev);
                         self.stamp = stamp;
@@ -1764,7 +1772,9 @@ impl Builder {
                 return Ok(l.clone());
             }
         }
+        let t0 = std::time::Instant::now();
         let perf = song::perform(song)?;
+        let t1 = std::time::Instant::now();
         let mut tracks = song::render::stems_cached_in(song, &perf, render::RATE, &mut self.stems, Some(&self.ctx.session.dir))?;
         // The song's own tracks, mixed to one stereo stem the mixer adds to the master (none for a song without).
         let dir = self.ctx.session.dir.clone();
@@ -1773,9 +1783,12 @@ impl Builder {
             eprintln!("the song's tracks could not be rendered: {e:#}");
             tracks.truncate(render::sources::SOURCES.len());
         }
+        if std::env::var_os("SJ_TRACE").is_some() {
+            eprintln!("timing: whole song: perform {} ms, band and tracks {} ms", t1.duration_since(t0).as_millis(), t1.elapsed().as_millis());
+        }
         let first = perf.placed.first().context("the song has no sections in its order")?;
         let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
-        let l = Arc::new(Loops { rate: render::RATE, frames: tracks[0].l.len(), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
+        let l = Arc::new(Loops { rate: render::RATE, frames: tracks.iter().map(|t| t.l.len()).max().unwrap_or(0), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
         self.whole_loops = Some((wk, l.clone()));
         Ok(l)
     }
@@ -2484,6 +2497,11 @@ fn overview(loops: &render::sources::Loops, cols: usize) -> (Vec<[f32; 2]>, Vec<
     let mut silent = Vec::new();
     for (i, t) in loops.tracks.iter().enumerate() {
         let g = SOURCES.get(i).map(|s| pedal::db_to_lin(render::sources::default_gain_db(s))).unwrap_or(1.0);
+        if t.l.len() < n || t.r.len() < n {
+            // A part with no sound stored (a song made of its own tracks leaves the band's parts empty).
+            silent.push(true);
+            continue;
+        }
         let mut any = false;
         for (c, o) in out.iter_mut().enumerate() {
             let (a, b) = (c * n / cols, ((c + 1) * n / cols).min(n));

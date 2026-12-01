@@ -47,6 +47,8 @@ pub struct TracksView {
     pub sounds: Vec<Sound>,
     /// The agent's waiting changes as a tree, when there are some and they could be read.
     pub review: Option<Vec<super::review::ReviewNode>>,
+    /// The project folder (for the project's own kits and samplers).
+    pub dir: std::path::PathBuf,
 }
 
 /// Where a kit row comes in its kit: the order of the kit's own file for the built-in kits (the list of rows
@@ -153,7 +155,7 @@ pub fn view_for(ctx: &mut sj::ctx::Ctx, song: Option<&song::Song>, draft: bool) 
     } else {
         None
     };
-    let v = Arc::new(TracksView { rev: song.rev, tracks: song.tracks.clone(), buses: song.buses.clone(), secs, sounds, review });
+    let v = Arc::new(TracksView { rev: song.rev, tracks: song.tracks.clone(), buses: song.buses.clone(), secs, sounds, review, dir: ctx.session.dir.clone() });
     CACHE.with(|c| *c.borrow_mut() = Some((key, v.clone())));
     Some(v)
 }
@@ -265,6 +267,46 @@ pub struct TracksUi {
     rename: String,
     /// Band parts the person brought back with "+ Track" while they are still empty (this session only).
     pub band_shown: std::collections::BTreeSet<String>,
+    /// What a sound file dropped now would go to: the track (and row or key) under the pointer this frame.
+    pub under_ptr: Option<(String, FileTo)>,
+    /// The song's earlier versions (number, what changed, when), read for this version of the song.
+    versions: Option<(u64, Vec<(u64, String, Option<std::time::SystemTime>)>)>,
+}
+
+/// Where a sound file goes in a track.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileTo {
+    /// It replaces the sound of this kit row.
+    Row(String),
+    /// It becomes a new kit row, named from the file.
+    NewRow,
+    /// It becomes a zone of the track's sampler, from this key (or the note in its name, or middle C).
+    Zone(Option<u8>),
+}
+
+/// "Kick 01.wav" -> "kick-01", not one of `taken`.
+pub fn row_name(path: &std::path::Path, taken: &[String]) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("sound");
+    let mut name: String = stem.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    while name.contains("--") {
+        name = name.replace("--", "-");
+    }
+    let base = match name.trim_matches('-') {
+        "" => "sound".to_string(),
+        b => b.to_string(),
+    };
+    let mut name = base.clone();
+    let mut n = 2;
+    while taken.contains(&name) {
+        name = format!("{base}-{n}");
+        n += 1;
+    }
+    name
+}
+
+/// The project kit or sampler a track's own sounds go into: its name as an id, not one already used.
+fn own_id(t: &Track, taken: &[String]) -> String {
+    row_name(std::path::Path::new(&format!("{}.x", t.name)), taken)
 }
 
 /// One row's height on the Song tab, for the band's parts and the free tracks alike.
@@ -479,6 +521,11 @@ impl St {
             lp.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], Stroke::new(2.0, Color32::WHITE));
         }
         let cells_resp = ui.interact(lanes, ui.id().with(("track-cells", &t.id)), egui::Sense::click());
+        if ui.rect_contains_pointer(name_resp.rect.union(lanes)) {
+            // A sound file dropped on the row goes into its kit or sampler.
+            let to = if view.tracks.as_ref().is_some_and(|tv| tv.is_kit(t)) { FileTo::NewRow } else { FileTo::Zone(None) };
+            self.tracks_ui.under_ptr = Some((t.id.clone(), to));
+        }
         let hover_cell = cells_resp.hover_pos().and_then(|p| cells.iter().find(|(r, _)| r.contains(p)).map(|c| c.1.clone()));
         if let Some(sec) = &hover_cell {
             let what = summary(t, sec);
@@ -555,8 +602,9 @@ impl St {
                 ui.close();
             }
         };
-        name_resp.context_menu(|ui| menu(ui, self, &mut act, &mut open));
-        cells_resp.context_menu(|ui| menu(ui, self, &mut act, &mut open));
+        // Closes only on a click outside, so the rename field can be clicked into.
+        egui::Popup::context_menu(&name_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| menu(ui, self, &mut act, &mut open));
+        egui::Popup::context_menu(&cells_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| menu(ui, self, &mut act, &mut open));
         if let Some(sec) = open {
             self.open_editor(&t.id, &sec);
         }
@@ -641,6 +689,16 @@ impl St {
                 })
                 .response
                 .on_hover_text("The track gets quieter for a moment each time the other one hits (like a pad pumping with the kick).");
+                // Its effects: lit is on; clicking one switches it off or on again (its settings stay).
+                for (fi, f) in t.fx.iter().enumerate() {
+                    let name = f.label().replace(['-', '_'], " ");
+                    if ui.add(egui::Button::new(&name).selected(!f.bypass)).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {
+                        let mut fx = t.fx.clone();
+                        fx[fi].bypass = !f.bypass;
+                        let said = if f.bypass { format!("{} is on again for {}.", super::song::cap_first(&name), t.name) } else { format!("{} is off for {}; click it again to bring it back.", super::song::cap_first(&name), t.name) };
+                        act = Some(("set_track".into(), json!({ "track": t.id, "fx": fx }), said, format!("{name} on {}", t.name)));
+                    }
+                }
             });
         }
         ui.add_space(4.0);
@@ -750,6 +808,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn names_from_files_and_versions_in_words() {
+        let p = std::path::Path::new("/x/Kick 01.wav");
+        assert_eq!(row_name(p, &[]), "kick-01");
+        assert_eq!(row_name(p, &["kick-01".into()]), "kick-01-2");
+        assert_eq!(row_name(std::path::Path::new("/x/__.wav"), &[]), "sound");
+        assert_eq!(version_words("replaced clip main in Kick verse"), "replaced notes in Kick verse");
+        assert_eq!(version_words("loop test (/tmp/a/club.py)"), "loop test");
+        assert_eq!(version_words(""), "a change");
+    }
+
+    #[test]
     fn sound_lists_are_read_loosely() {
         let d = json!({
             "instruments": [{"name": "keys", "title": "Electric piano"}, "organ"],
@@ -785,4 +854,165 @@ pub(super) fn second_click(ui: &Ui, resp: &egui::Response, what: &str) -> bool {
     }
     ui.data_mut(|d| d.insert_temp(key, (now, p, what.to_string())));
     false
+}
+
+impl St {
+    /// Puts a sound file into a track: a kit row (its sound replaced, or a new row) or a sampler zone. The kit or
+    /// sampler is the project's own; a built-in kit is copied into one first and the track switched to the copy.
+    pub(super) fn file_to_track(&mut self, track: &str, to: FileTo, path: &std::path::Path) {
+        let Some(tv) = self.view.as_ref().and_then(|v| v.tracks.clone()) else { return };
+        let Some(t) = tv.track(track).cloned() else { return };
+        if !sj::convert::is_audio(path) {
+            self.say("That is not a sound file SuperJam can read (WAV, MP3, M4A, AIFF or FLAC).", true);
+            return;
+        }
+        let file = path.to_string_lossy().into_owned();
+        let shown = path.file_name().and_then(|n| n.to_str()).unwrap_or("the file").to_string();
+        let lib = song::tracks::Library::load(&tv.dir);
+        let builtin = sj::track_check::builtin_kits();
+        let mut taken: Vec<String> = lib.kits.keys().chain(lib.samplers.keys()).cloned().collect();
+        taken.extend(builtin.iter().map(|k| k.id.clone()));
+        let kit_track = tv.is_kit(&t) || (t.sound.is_empty() && !matches!(to, FileTo::Zone(_)));
+        if kit_track {
+            let (id, mut rows, switch) = match t.sound.strip_prefix("kit:") {
+                Some(id) if lib.kits.contains_key(id) => (id.to_string(), lib.kits[id].rows.clone(), false),
+                Some(id) => {
+                    let Some(b) = builtin.iter().find(|k| k.id == id) else {
+                        self.say(&format!("{} plays a kit SuperJam cannot find, so the file has nowhere to go.", t.name), true);
+                        return;
+                    };
+                    let Some(d) = sj::track_check::kit_dirs().into_iter().map(|d| d.join(id)).find(|d| d.join("kit.json").is_file()) else {
+                        self.say(&format!("The sounds of {}'s kit are made inside SuperJam, so a file cannot go into it. Give the file to a track of its own (+ Track, then drop it on the new track).", t.name), true);
+                        return;
+                    };
+                    let mut rows = b.rows.clone();
+                    for r in rows.values_mut() {
+                        for f in std::iter::once(&mut r.file).chain(r.alt.iter_mut()) {
+                            if !f.is_empty() && std::path::Path::new(f.as_str()).is_relative() {
+                                *f = d.join(&*f).to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                    (own_id(&t, &taken), rows, true)
+                }
+                None => (own_id(&t, &taken), Default::default(), true),
+            };
+            let row = match &to {
+                FileTo::Row(r) => r.clone(),
+                _ => row_name(path, &rows.keys().cloned().collect::<Vec<_>>()),
+            };
+            match rows.get_mut(&row) {
+                Some(r) => {
+                    r.file = file;
+                    r.alt.clear();
+                    r.start_s = 0.0;
+                    r.len_s = None;
+                }
+                None => {
+                    rows.insert(row.clone(), song::tracks::KitRow { file, vel_amount: 1.0, ..Default::default() });
+                }
+            }
+            let said = match &to {
+                FileTo::Row(_) => format!("{} in {} plays {shown} now.", super::song::cap_first(&row), t.name),
+                _ => format!("{} has a new sound, {row}, from {shown}. Click in its row to play it.", t.name),
+            };
+            self.track_call("add_kit", json!({ "id": id, "rows": rows }), if switch { "Putting the sound in.".to_string() } else { said.clone() }, &format!("{}'s kit", t.name));
+            if switch {
+                self.track_call("set_track", json!({ "track": t.id, "sound": format!("kit:{id}") }), format!("{said} (Its kit is a copy of its own now, so the change stays with this song.)"), &format!("{}'s kit", t.name));
+            }
+            return;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let root = match to {
+            FileTo::Zone(Some(k)) => k,
+            _ => sj::convert::note_in_name(stem).unwrap_or(60),
+        };
+        let note = song::tracks::Key::Pitch(root).label();
+        let (id, def, switch) = match t.sound.strip_prefix("sampler:").and_then(|id| lib.samplers.get(id).map(|d| (id.to_string(), d.clone()))) {
+            Some((id, d)) => (id, Some(d), false),
+            None => (own_id(&t, &taken), None, true),
+        };
+        let mut zones: Vec<Value> = def.as_ref().map(|d| d.zones.iter().filter_map(|z| serde_json::to_value(z).ok()).collect()).unwrap_or_default();
+        let (lo, hi) = if zones.is_empty() { (0u8, 127u8) } else { (root.saturating_sub(6), root.saturating_add(5).min(127)) };
+        zones.push(json!({ "file": file, "root": root, "lo": lo, "hi": hi }));
+        let mut args = json!({ "id": id, "zones": zones });
+        if let Some(d) = &def {
+            args["release_s"] = json!(d.release_s);
+            args["attack_s"] = json!(d.attack_s);
+            args["oneshot"] = json!(d.oneshot);
+        }
+        let said = if zones.len() == 1 { format!("{} plays {shown} now, on every key ({note} sounds as recorded).", t.name) } else { format!("{} plays {shown} around {note} now.", t.name) };
+        self.track_call("add_sampler", args, if switch { "Putting the sound in.".to_string() } else { said.clone() }, &format!("{}'s sounds", t.name));
+        if switch {
+            self.track_call("set_track", json!({ "track": t.id, "sound": format!("sampler:{id}") }), said, &format!("{}'s sounds", t.name));
+        }
+    }
+}
+
+/// A version's note in words for the screen: "replaced clip main in Kick verse" -> "replaced notes in Kick verse".
+pub fn version_words(note: &str) -> String {
+    // A script's own path (in brackets) says nothing to the person.
+    let mut n = match note.find(" (/") {
+        Some(i) => note[..i].to_string(),
+        None => note.to_string(),
+    };
+    for (a, b) in [("clip main", "notes"), ("replaced clip", "replaced a clip"), ("_", " ")] {
+        n = n.replace(a, b);
+    }
+    let n = n.trim();
+    if n.is_empty() { "a change".into() } else { n.to_string() }
+}
+
+/// "just now", "5 minutes ago", "2 hours ago", "3 days ago".
+fn ago(t: Option<std::time::SystemTime>) -> String {
+    let Some(s) = t.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()) else { return String::new() };
+    match s {
+        0..=59 => "just now".into(),
+        60..=119 => "a minute ago".into(),
+        120..=3599 => format!("{} minutes ago", s / 60),
+        3600..=7199 => "an hour ago".into(),
+        7200..=86399 => format!("{} hours ago", s / 3600),
+        _ => format!("{} days ago", s / 86400),
+    }
+}
+
+impl St {
+    /// The Song tab's "Versions" menu: every kept version of the song, newest first; picking one makes it the
+    /// song again. The others stay in the list (newer ones too), which is the way back.
+    pub(super) fn versions_menu(&mut self, ui: &mut Ui, view: &View, rev: u64) {
+        let Some(dir) = view.tracks.as_ref().map(|t| t.dir.clone()) else { return };
+        if rev < 2 && !dir.join("song-2.json").exists() {
+            return;
+        }
+        let mut go: Option<(u64, String)> = None;
+        ui.menu_button("Versions  \u{23f7}", |ui| {
+            if self.tracks_ui.versions.as_ref().is_none_or(|v| v.0 != rev) {
+                let mut list = vec![];
+                // Every kept version but the one playing: older ones, and newer ones after going back.
+                let mut revs: Vec<u64> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("song-")?.strip_suffix(".json")?.parse().ok())).filter(|r| *r != rev).collect();
+                revs.sort_unstable_by(|a, b| b.cmp(a));
+                for r in revs.into_iter().take(40) {
+                    let f = dir.join(format!("song-{r}.json"));
+                    let Ok(b) = std::fs::read(&f) else { continue };
+                    let note = serde_json::from_slice::<Value>(&b).ok().and_then(|v| v.get("note").and_then(|n| n.as_str()).map(String::from)).unwrap_or_default();
+                    list.push((r, version_words(&note), std::fs::metadata(&f).and_then(|m| m.modified()).ok()));
+                }
+                self.tracks_ui.versions = Some((rev, list));
+            }
+            ui.label(RichText::new("Make the song as it was after:").weak());
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (r, what, when) in self.tracks_ui.versions.as_ref().map(|v| v.1.clone()).unwrap_or_default() {
+                    let when = ago(when);
+                    let text = if when.is_empty() { what.clone() } else { format!("{what}   {when}") };
+                    if ui.button(text).on_hover_text(format!("Version {r}{}. Every version stays in this list, so you can come back.", if r > rev { ", newer than the one playing" } else { "" })).clicked() {
+                        go = Some((r, what));
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if let Some((r, what)) = go {
+            self.track_call("undo_song", json!({ "rev": r }), format!("The song is back to how it was after: {what}. The other versions are still under Versions."), "going to another version");
+        }
+    }
 }

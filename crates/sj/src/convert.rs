@@ -1,6 +1,7 @@
 //! Sounds that are not WAV files: turned into 24-bit WAVs in the project's `sounds` folder (with macOS
 //! `afconvert`) when a change, a clip, a kit or a sampler names them. Also: kits and samplers made from a folder
-//! of files or an SFZ file someone downloaded.
+//! of files or an SFZ file someone downloaded. Every sound file from outside the project is copied into `sounds`
+//! (a clone on APFS), so the project stands on its own when an agent deletes its work folder or the person moves it.
 
 use anyhow::{Context, Result, anyhow, bail};
 use song::tracks::{Clip, KitDef, KitRow, Library, SamplerDef, Zone, resolve_file};
@@ -27,26 +28,69 @@ pub struct Conv {
     dir: PathBuf,
     /// "converted x.mp3 to WAV", one per file converted now.
     pub done: Vec<String>,
+    /// How many files from outside the project were copied in now.
+    pub copied: usize,
 }
 
 impl Conv {
     pub fn new(dir: &Path) -> Self {
-        Conv { dir: dir.to_path_buf(), done: vec![] }
+        Conv { dir: dir.to_path_buf(), done: vec![], copied: 0 }
+    }
+
+    /// What to tell: the conversions, then one line for the copies.
+    pub fn lines(&self) -> Vec<String> {
+        let mut l = self.done.clone();
+        match self.copied {
+            0 => {}
+            1 => l.push("copied 1 sound file into the project".into()),
+            n => l.push(format!("copied {n} sound files into the project")),
+        }
+        l
+    }
+
+    /// A WAV from outside the project: copied to "sounds/<name>-<key>.wav", the key from its path, size and time,
+    /// so an unchanged file is copied once and a changed one gets a copy of its own.
+    fn copy_in(&mut self, src: &Path, f: &mut String) -> Result<()> {
+        // Already in the project: kept where it is, named from the project folder.
+        if let (Ok(s), Ok(d)) = (src.canonicalize(), self.dir.canonicalize()) {
+            if let Ok(rel) = s.strip_prefix(&d) {
+                *f = rel.to_string_lossy().into_owned();
+                return Ok(());
+            }
+        }
+        let meta = std::fs::metadata(src).context("cannot read the sound file")?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut h);
+        meta.len().hash(&mut h);
+        meta.modified().ok().hash(&mut h);
+        let rel = format!("sounds/{}-{:08x}.{}", safe_stem(src), h.finish() as u32, ext(src));
+        let out = self.dir.join(&rel);
+        if !out.is_file() {
+            std::fs::create_dir_all(self.dir.join("sounds")).context("cannot make the project's sounds folder")?;
+            let tmp = out.with_extension("part");
+            std::fs::copy(src, &tmp).map_err(|e| anyhow!("could not copy {} into the project ({e})", src.display()))?;
+            std::fs::rename(&tmp, &out).context("cannot put the copied sound in place")?;
+            self.copied += 1;
+        }
+        *f = rel;
+        Ok(())
     }
 
     /// Points `f` at a WAV: unchanged for a WAV or a missing file (the checks say so), else the converted copy
     /// ("sounds/<name>-<key>.wav", from the project folder).
     pub fn file(&mut self, f: &mut String) -> Result<()> {
         let src = resolve_file(Some(&self.dir), f);
-        if !OTHER.contains(&ext(&src).as_str()) || !src.is_file() {
+        if !src.is_file() {
             return Ok(());
+        }
+        if !OTHER.contains(&ext(&src).as_str()) {
+            return self.copy_in(&src, f);
         }
         let mtime = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         src.hash(&mut h);
         mtime.hash(&mut h);
-        let stem: String = src.file_stem().and_then(|s| s.to_str()).unwrap_or("sound").chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-        let rel = format!("sounds/{stem}-{:08x}.wav", h.finish() as u32);
+        let rel = format!("sounds/{}-{:08x}.wav", safe_stem(&src), h.finish() as u32);
         let out = self.dir.join(&rel);
         let name = src.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         if !out.is_file() {
@@ -122,6 +166,10 @@ impl Conv {
     }
 }
 
+fn safe_stem(p: &Path) -> String {
+    p.file_stem().and_then(|s| s.to_str()).unwrap_or("sound").chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
+}
+
 /// A note in a file name: "C4", "A#3", "Db2", "c-1" (as a word of its own), else a MIDI number word (0-127).
 pub fn note_in_name(stem: &str) -> Option<u8> {
     let words: Vec<&str> = stem.split(|c: char| !(c.is_alphanumeric() || c == '#' || c == '-')).filter(|w| !w.is_empty()).collect();
@@ -131,7 +179,12 @@ pub fn note_in_name(stem: &str) -> Option<u8> {
             return Some(n);
         }
     }
-    words.iter().rev().find_map(|w| w.parse::<u8>().ok().filter(|n| *n <= 127))
+    // A MIDI number: the whole name ("60"), or a word of two or three digits without a leading zero ("Pad 60").
+    let num = |w: &str| w.parse::<u8>().ok().filter(|n| *n <= 127 && !(w.len() > 1 && w.starts_with('0')));
+    if words.len() == 1 {
+        return num(words[0]);
+    }
+    words.iter().rev().find_map(|w| num(w).filter(|n| *n >= 12))
 }
 
 fn note_word(w: &str) -> Option<u8> {
@@ -308,6 +361,8 @@ mod tests {
         assert_eq!(note_in_name("Strings_Db2_mf"), Some(37));
         assert_eq!(note_in_name("60"), Some(60));
         assert_eq!(note_in_name("Kick"), None);
+        assert_eq!(note_in_name("Kick 01"), None);
+        assert_eq!(note_in_name("Pad 72"), Some(72));
         assert_eq!(vel_in_name("Piano A#3 v80"), Some(80));
         assert_eq!(vel_in_name("Piano A#3"), None);
     }

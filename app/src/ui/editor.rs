@@ -51,6 +51,8 @@ pub struct Editor {
     used: Vec<String>,
     /// The kit's other rows are shown too.
     more: bool,
+    /// The path typed in a row's "Use a sound file" menu.
+    file_path: String,
 }
 
 impl Editor {
@@ -73,6 +75,7 @@ impl Editor {
             new_row: String::new(),
             used: vec![],
             more: false,
+            file_path: String::new(),
         }
     }
 
@@ -277,6 +280,9 @@ impl St {
         let mut commit_curve: Option<usize> = None;
         let mut commit_audio: Option<usize> = None;
         let mut remove_curve: Option<usize> = None;
+        // A sound file for a row (from its menu), and what a file dropped now would go to.
+        let mut file_act: Option<(super::tracks::FileTo, String)> = None;
+        let mut drop_to: Option<super::tracks::FileTo> = None;
         // Room is kept under the grid for a recording's settings and the "make a setting move" line.
         let grid_max = (ui.available_height() - if ed.audio.is_empty() { 40.0 } else { 80.0 }).max(160.0);
         // Rows shrink (down to a limit) so the "how hard" strip and the setting lanes stay in view.
@@ -307,6 +313,36 @@ impl St {
                 if show {
                     p.text(kr.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, k.label(), egui::FontId::proportional(10.0), v.text_color());
                 }
+                // The row's name: right-click for a sound file of its own; a file dropped on it goes there.
+                let to = match k {
+                    Key::Row(r) => super::tracks::FileTo::Row(r.clone()),
+                    Key::Pitch(n) => super::tracks::FileTo::Zone(Some(*n)),
+                };
+                let kresp = ui.interact(kr, ui.id().with(("editor-key", i)), Sense::click());
+                if ui.rect_contains_pointer(kr) {
+                    drop_to = Some(to.clone());
+                }
+                egui::Popup::context_menu(&kresp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.label(if is_kit { format!("A sound file for {}", k.label()) } else { format!("A recording to play from {}", k.label()) });
+                    ui.add(egui::TextEdit::singleline(&mut ed.file_path).hint_text("Path of a WAV or MP3 file").desired_width(260.0));
+                    ui.label(RichText::new("Or drop the file on this name.").weak().small());
+                    let path = ed.file_path.trim().trim_matches(['\'', '"']).to_string();
+                    ui.add_enabled_ui(!path.is_empty(), |ui| {
+                        if is_kit {
+                            if ui.button(format!("Use a sound file for {}", k.label())).clicked() {
+                                file_act = Some((to.clone(), path.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Add a row from a file").clicked() {
+                                file_act = Some((super::tracks::FileTo::NewRow, path.clone()));
+                                ui.close();
+                            }
+                        } else if ui.button(format!("Add a zone from a file, played as recorded on {}", k.label())).clicked() {
+                            file_act = Some((to.clone(), path.clone()));
+                            ui.close();
+                        }
+                    });
+                });
             }
             // Beats and bars.
             let bar = sec.bar_ticks().max(1);
@@ -340,8 +376,10 @@ impl St {
             // The grid: add, move, lengthen, remove.
             let resp = ui.interact(grid, ui.id().with("editor-notes"), Sense::click_and_drag());
             let hit = |pos: Pos2, notes: &[Note]| notes.iter().enumerate().rev().find(|(_, n)| note_rect(n).is_some_and(|r| r.expand(1.0).contains(pos))).map(|(i, _)| i);
+            // Where the press began: by the time a drag starts the pointer has already left a short note.
+            let origin = ui.input(|i| i.pointer.press_origin());
             if resp.drag_started() {
-                if let Some(pos) = resp.interact_pointer_pos() {
+                if let Some(pos) = origin.or(resp.interact_pointer_pos()) {
                     if let Some(i) = hit(pos, &ed.notes) {
                         let r = note_rect(&ed.notes[i]).unwrap();
                         ed.selected = Some(i);
@@ -459,7 +497,7 @@ impl St {
                 }
                 let aresp = ui.interact(audio_r, ui.id().with("editor-audio"), Sense::click_and_drag());
                 if aresp.drag_started() {
-                    if let Some(pos) = aresp.interact_pointer_pos() {
+                    if let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(aresp.interact_pointer_pos()) {
                         if let Some(i) = rects.iter().position(|r| r.contains(pos)) {
                             ed.drag = Some(Drag::Audio { idx: i, grab: tick_of(pos.x) - ed.audio[i].at });
                         }
@@ -506,7 +544,7 @@ impl St {
                 let cresp = ui.interact(lane, ui.id().with(("editor-curve", ci)), Sense::click_and_drag()).on_hover_text("Drag a dot to move it, double-click to add one, right-click a dot to remove it.");
                 let hit_pt = |pos: Pos2, pts: &[Point]| pts.iter().position(|pt| pos2(x_of(pt.at), y_of(pt.value)).distance(pos) < 7.0);
                 if cresp.drag_started() {
-                    if let Some(i) = cresp.interact_pointer_pos().and_then(|pos| hit_pt(pos, &cv.points)) {
+                    if let Some(i) = ui.input(|i| i.pointer.press_origin()).or(cresp.interact_pointer_pos()).and_then(|pos| hit_pt(pos, &cv.points)) {
                         ed.drag = Some(Drag::Point { curve: ci, idx: i });
                     }
                 }
@@ -535,7 +573,7 @@ impl St {
                     }
                 }
                 if cresp.secondary_clicked() {
-                    if let Some(i) = cresp.interact_pointer_pos().and_then(|pos| hit_pt(pos, &cv.points)) {
+                    if let Some(i) = ui.input(|i| i.pointer.press_origin()).or(cresp.interact_pointer_pos()).and_then(|pos| hit_pt(pos, &cv.points)) {
                         cv.points.remove(i);
                         if cv.points.is_empty() {
                             remove_curve = Some(ci);
@@ -579,6 +617,13 @@ impl St {
         // Save what the gesture did, once.
         let (track, section, name) = (t.id.clone(), ed.section.clone(), t.name.clone());
         let part = crate::builder::part_title(&section);
+        if let Some(to) = drop_to {
+            self.tracks_ui.under_ptr = Some((t.id.clone(), to));
+        }
+        if let Some((to, path)) = file_act {
+            ed.file_path.clear();
+            self.file_to_track(&t.id, to, std::path::Path::new(&path));
+        }
         if commit_notes {
             if ed.notes.is_empty() {
                 if t.parts.get(&section).is_some_and(|c| c.iter().any(|c| c.id() == ed.clip)) {

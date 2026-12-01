@@ -21,6 +21,7 @@
 //!                             Waits for a loop's bar line first when a loop is playing.
 //!   agent TOOL {json}         an agent calls a tool on the same session
 //!   drop PATH                 drops a WAV sound file on the window (it is kept as an idea)
+//!   drop-at X Y PATH          drops a sound file at that place (on a track row or the editor it goes into the track)
 //!   tab NAME                  clicks a tab: jam, song, drums, loop, blocks, mixer, agents
 //!   status                    print the status line and what is playing
 
@@ -378,6 +379,22 @@ fn main() {
                     h.state_mut().as_mut().unwrap().edit_take(&ctx, sec, tk);
                     settle(&mut h, 0.4);
                 }
+                "drop-at" => {
+                    // drop-at X Y FILE: a sound file dropped on the window at that place (through the window's own
+                    // handling of dropped files, so where it lands matters).
+                    let mut it = rest.splitn(3, ' ');
+                    let (x, y) = (it.next().and_then(|v| v.parse::<f32>().ok()), it.next().and_then(|v| v.parse::<f32>().ok()));
+                    let file = it.next().unwrap_or("").trim();
+                    let (Some(x), Some(y)) = (x, y) else { return Err("drop-at X Y FILE".into()) };
+                    let path = std::path::PathBuf::from(file);
+                    if !path.exists() {
+                        return Err(format!("no such file: {file}"));
+                    }
+                    h.event(egui::Event::PointerMoved(egui::pos2(x, y)));
+                    settle(&mut h, 0.2);
+                    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(path)));
+                    settle(&mut h, 1.0);
+                }
                 "drop" => {
                     // A sound file dropped on the window.
                     let path = std::path::PathBuf::from(rest);
@@ -475,5 +492,18 @@ fn main() {
         }).unwrap_or_default();
         println!("  status line: \"{}\"{}", a.st.status, a.st.problem.as_ref().map(|p| format!("  PROBLEM: {p}")).unwrap_or_default());
         println!("  {} · {} · listening {} · ideas {} · blocks {}", if a.st.playing { "playing" } else { "stopped" }, what, a.st.listening(), v.map(|v| v.ideas.len()).unwrap_or(0), v.map(|v| v.blocks().count()).unwrap_or(0));
+    }
+}
+
+/// A file "dropped" on the window by `drop-at`.
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
     }
 }

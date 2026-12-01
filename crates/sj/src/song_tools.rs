@@ -1733,6 +1733,8 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             let name = if trk.name.is_empty() { trk.id.clone() } else { trk.name.clone() };
             let l = lufs_in(tr, a0, a1);
             let plays = trk.parts.get(&p.id).is_some_and(|c| !c.is_empty());
+            // Sound with nothing starting here is the tail of the section before (a reverb, a long note).
+            let tail = !plays && l > -69.9;
             let word = if trk.mute {
                 "muted".to_string()
             } else if l > -69.9 {
@@ -1742,8 +1744,8 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             } else {
                 continue;
             };
-            levels.insert(name.clone(), if word.parse::<f64>().is_ok() { json!(l) } else { json!(word) });
-            parts.push(format!("{name} {word}"));
+            levels.insert(if tail { format!("{name} (tail)") } else { name.clone() }, if word.parse::<f64>().is_ok() { json!(l) } else { json!(word) });
+            parts.push(if tail { format!("{name} (tail) {word}") } else { format!("{name} {word}") });
         }
         t.push_str(&format!(
             "  {:<16} {}:{:04.1}  {:6.1} LUFS  peak {:5.1}  {:5.0} Hz  low {:5.1} dB  width {:.2}  | {}\n",

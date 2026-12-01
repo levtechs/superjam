@@ -564,8 +564,13 @@ impl App {
     fn frame(&mut self, ui: &mut Ui) {
         // A sound file dropped on the window is kept as an idea, like a phrase from the tape.
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        // On a track (its row on the Song tab or its editor) it goes into the track's kit or sampler instead.
+        let target = self.st.tracks_ui.under_ptr.take();
         for p in dropped {
-            self.st.import_file(&p);
+            match &target {
+                Some((track, to)) if sj::convert::is_audio(&p) => self.st.file_to_track(track, to.clone(), &p),
+                _ => self.st.import_file(&p),
+            }
         }
         let ctx = ui.ctx().clone();
         self.st.open_tabs = self.dock.iter_all_tabs().map(|(_, t)| t.clone()).collect();

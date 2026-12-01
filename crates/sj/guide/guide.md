@@ -512,8 +512,8 @@ The contract:
   stretch a riser (`en.ar(length * 0.95, 0.01, gate)` rises over the whole length). `gain` (optional) is 1.
 - Other controls take their default, or the values in `controls` (`{"tune": 45}`): one program, several rows.
 
-Checks before it is kept: it compiles; it sounds (peak above -40 dBFS); it ends (the last 5% of `length` is
-60 dB below the peak: lengthen it or shorten the decay); no DC offset (end with `fi.dcblocker` if a falling
+Checks before it is kept: it compiles; it sounds (peak above -40 dBFS); it ends (the last 2% of `length`, at
+least 10 ms, is 60 dB below the peak: lengthen it or shorten the decay); no DC offset (end with `fi.dcblocker` if a falling
 pitch or an envelope drives it off centre); peak under -0.3 dBFS; no NaN. The answer measures brightness,
 where it starts and when it falls 40 dB below its peak. Aim for a peak of -6 to -3 dBFS; the hit's strength
 then sets its level in the song.
@@ -551,8 +551,15 @@ nothing else can hold it, and then say how it was made in `made_by`.
   `{"kind": "audio", "id": "riser", "file": "out/riser.wav", "at": 0, "src_start_s", "len_s", "gain_db",
   "fade_in_s", "fade_out_s", "semitones", "played_bpm", "reverse", "speed", "loop_bars", "made_by"}`.
 - **Kits** (`add_kit`): named rows, each a WAV played as recorded (`gain_db`, `pan`, `semitones`, `choke`,
-  `alt` round robins, `start_s`/`len_s`). Built in: `kit:naked-drums`, `kit:club`. **Samplers** (`add_sampler`):
+  `alt` round robins, `start_s`/`len_s`). Built in: `kit:naked-drums`, `kit:club`, `kit:house`.
+  A sound of your own (a zap, a riser, your kick) from a Faust program: `create_sound` (see Making
+  instruments), which adds it as a row of a project kit. **Samplers** (`add_sampler`):
   zones of keys, each a WAV moved in pitch from its `root`. Both live in the project library, not in a draft.
+  From a download: `add_kit {"folder"}` makes one row per file (named from the file); `add_sampler {"sfz"}` reads
+  an SFZ; `add_sampler {"folder"}` reads the note from each file name (`C4.wav`, `Piano A#3 v80.wav`, `60.wav`).
+  MP3, M4A, AAC, AIFF, FLAC and CAF files are turned into WAVs in the project's `sounds/` folder once; the answer
+  says so. Every sound file from outside the project is copied into `sounds/`, so the project still plays
+  when your work folder is gone; change a file and run again to get a new copy.
 - **Curves** (`set_curve`, or `curves.<section>`): `param` is `level`, `pan`, `send:<bus>`, `fx:<block>` (its
   slider), `fx:<block>.<option>` or `sound:<control>` (the controls `list_sounds` names, in their own units).
   `points`: `[[tick, value], [tick, value, "step"|"lin"|"exp"], ...]`, ticks from the section's start.
@@ -574,6 +581,8 @@ slices), `buses`, `tracks` (matched by name; `rename` renames), `remove` (tracks
 what was there. Everything is checked before anything is written, every problem is named in one answer, and the
 answer lists per track and section what changed and which of the person's edits it would undo. Read with
 `get_tracks` first, so that list is right.
+With `replace_all` the song is the change: tracks and buses it names get exactly what it gives (sections it no
+longer writes are empty, settings it leaves out go back to their defaults), and the rest are removed.
 
 From Python: `sj run song.py` with `import superjam as sj` (see the package's README, `sj package` prints its
 folder). The script builds one change and sends it.

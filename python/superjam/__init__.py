@@ -208,15 +208,29 @@ def _file(f) -> str:
         p = Path.cwd() / p
     if not p.exists():
         raise SuperJamError(f"{p} does not exist")
+    if p.suffix.lower().lstrip(".") in _CONVERTS:
+        return str(p.resolve())          # SuperJam turns it into a WAV in the project when the change goes in
     with p.open("rb") as fh:
         head = fh.read(12)
     if head[:4] not in (b"RIFF", b"RF64") or head[8:12] != b"WAVE":
-        raise SuperJamError(f"{p.name} is not a WAV file; SuperJam plays WAV only. Convert it first, e.g. "
-                            f"`ffmpeg -i '{p.name}' '{p.stem}.wav'`")
+        raise SuperJamError(f"{p.name} is not a WAV file or a kind SuperJam converts (MP3, M4A, AAC, AIFF, FLAC, "
+                            f"CAF). Convert it first, e.g. `afconvert -f WAVE -d LEI24 '{p.name}' '{p.stem}.wav'`")
     return str(p.resolve())
 
 
-def kit(id: str, rows: dict | None = None, **more) -> str:
+_CONVERTS = {"mp3", "m4a", "aac", "aif", "aiff", "aifc", "flac", "caf", "mp4", "m4r"}
+
+
+def _dir(f, what: str) -> str:
+    p = Path(f).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    if not p.exists():
+        raise SuperJamError(f"{what} {p} does not exist")
+    return str(p.resolve())
+
+
+def kit(id: str, rows: dict | None = None, folder=None, **more) -> str:
     """A kit of one-shot sounds played as recorded, one named row each. A row is a file, or a dict with `file` and
     any of `gain_db`, `pan`, `semitones`, `choke` (a group name: rows in it cut each other off), `alt` (more files
     for round robins), `start_s`/`len_s` (a cut of the file), `vel_amount` (0 ignores velocity).
@@ -224,9 +238,15 @@ def kit(id: str, rows: dict | None = None, **more) -> str:
         drums = sj.kit("hits", kick="sounds/kick.wav", clap={"file": "sounds/clap.wav", "gain_db": -2})
         song.track("Drums", sound=drums)
 
+    `folder`: a downloaded kit, one row per sound file, named from the file name ("Kick 01.wav" -> kick-01); rows
+    given as well change those rows (`sj.kit("808", folder="~/Downloads/808", kick={"file": ..., "gain_db": -3})`).
+
     Returns the sound name ("kit:hits"). The kit goes into the project's library right away (not into a draft)."""
     r = dict(rows or {})
     r.update(more)
+    if folder is not None and not r:
+        _LIB["kits"][id] = {"id": id, "folder": _dir(folder, "kit folder")}
+        return f"kit:{id}"
     if not r:
         raise SuperJamError(f"kit '{id}' needs at least one row: kit('{id}', kick='kick.wav')")
     out = {}
@@ -239,13 +259,34 @@ def kit(id: str, rows: dict | None = None, **more) -> str:
             row["alt"] = [_file(a) for a in row["alt"]]
         out[name.replace("_", "-")] = row
     _LIB["kits"][id] = {"id": id, "rows": out}
+    if folder is not None:
+        _LIB["kits"][id]["folder"] = _dir(folder, "kit folder")
     return f"kit:{id}"
 
 
-def sampler(id: str, file=None, root="C4", zones: list | None = None, release_s: float = 0.08, attack_s: float = 0.0,
-            oneshot: bool = False) -> str:
+def sampler(id: str, file=None, root="C4", zones: list | None = None, release_s: float | None = None,
+            attack_s: float = 0.0, oneshot: bool = False, sfz=None, folder=None) -> str:
     """A pitched instrument from recordings: one `file` with its `root` note, or `zones` of dicts with `file`,
-    `root`, `lo`, `hi` (key range), `vel_lo`, `vel_hi`, `gain_db`, `start_s`, `len_s`. Returns "sampler:<id>"."""
+    `root`, `lo`, `hi` (key range), `vel_lo`, `vel_hi`, `gain_db`, `start_s`, `len_s`. Returns "sampler:<id>".
+
+    A downloaded instrument: `sfz="~/Downloads/Piano/piano.sfz"` (its regions become zones), or `folder=` sound
+    files named by their note ("C4.wav", "Piano A#3 v80.wav" with v80 a velocity layer, "60.wav")."""
+    if sfz is not None or folder is not None:
+        d = {"id": id}
+        if sfz is not None:
+            d["sfz"] = _dir(sfz, "SFZ file")
+        else:
+            d["folder"] = _dir(folder, "sampler folder")
+        if release_s is not None:
+            d["release_s"] = release_s
+        if attack_s:
+            d["attack_s"] = attack_s
+        if oneshot:
+            d["oneshot"] = True
+        _LIB["samplers"][id] = d
+        return f"sampler:{id}"
+    if release_s is None:
+        release_s = 0.08
     zs = []
     if file is not None:
         zs.append({"file": file, "root": root})
@@ -293,6 +334,32 @@ def slices(id: str, file, cuts: Iterable) -> str:
         raise SuperJamError(f"slices '{id}' has no cuts")
     _LIB["kits"][id] = {"id": id, "rows": rows}
     return f"kit:{id}"
+
+
+def sound(row: str, code: str, length: float = 1.0, kit: str = "sounds", name: str | None = None,
+          **controls) -> str:
+    """Make a one-shot sound of your own (a zap, a riser, an impact, your own kick) from a Faust program and add it
+    to a kit of this project as `row`. The program has no pitch and no input; `gate` is a trigger (1 for the first
+    10 ms: start envelopes with en.ar(attack, decay, gate)); a `length` control gets `length` seconds. Keyword
+    arguments set the program's other controls, so one program makes several rows. Checked before it is kept (it
+    sounds, ends within `length`, no DC offset, peak under -0.3 dBFS); a failed check raises with the reason.
+    get_guide("Making instruments") has starting programs.
+
+        fx = sj.sound("zap", ZAP, length=0.6)              # "kit:sounds"
+        sj.sound("boom-low", BOOM, length=1.5, tune=40)
+        song.track("FX", sound=fx).pattern("drop", "x... ....", "zap")
+
+    Returns the kit's sound name ("kit:sounds"). It is made at once (not part of the song draft); making the same
+    row again replaces it. Do not also define a kit of the same id with `sj.kit`: that would replace it."""
+    if kit in _LIB["kits"]:
+        raise SuperJamError(f"sound '{row}': kit '{kit}' is also made with sj.kit or sj.slices; give sj.sound another kit")
+    args = {"name": name or row, "row": row, "code": code, "length": float(length), "kit": kit}
+    if controls:
+        args["controls"] = {k: float(v) for k, v in controls.items()}
+    if not _dry():
+        out = _call("create_sound", args)
+        print(out.splitlines()[0] if out else f"sound {row} made")
+    return f"kit:{kit}"
 
 
 # ---------------------------------------------------------------- talking to SuperJam

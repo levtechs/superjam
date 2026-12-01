@@ -106,9 +106,22 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
     let l = change.get("library").cloned().unwrap_or(json!({}));
     let mut conv = crate::convert::Conv::new(&dir);
     let mut lib_errs: Vec<String> = vec![];
+    let mut chk_notes: Vec<String> = vec![];
     let builtin: Vec<String> = crate::track_check::builtin_kits().into_iter().map(|k| k.id).collect();
     for k in items(l.get("kits")) {
-        let kd: KitDef = serde_json::from_value(k.clone()).map_err(|e| anyhow!("library kit {}: {e}", k.get("id").and_then(|x| x.as_str()).unwrap_or("?")))?;
+        let kid = k.get("id").and_then(|x| x.as_str()).unwrap_or("?").to_string();
+        let kd: KitDef = match k.get("folder").and_then(|x| x.as_str()) {
+            // A downloaded kit: one row per file in the folder; rows given as well change those rows.
+            Some(f) => {
+                let mut kd = crate::convert::kit_from_folder(&kid, &song::tracks::resolve_file(Some(&dir), f)).map_err(|e| anyhow!("library kit {kid}: {e}"))?;
+                if let Some(rows) = k.get("rows").filter(|r| r.is_object()) {
+                    let extra: KitDef = serde_json::from_value(json!({"id": kid, "rows": rows})).map_err(|e| anyhow!("library kit {kid}: {e}"))?;
+                    kd.rows.extend(extra.rows);
+                }
+                kd
+            }
+            None => serde_json::from_value(k.clone()).map_err(|e| anyhow!("library kit {kid}: {e}"))?,
+        };
         if builtin.contains(&kd.id) {
             bail!("library kit {}: that is a built-in kit; give yours another id", kd.id);
         }
@@ -139,7 +152,34 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
         lib.kits.insert(id, kd);
     }
     for sm in items(l.get("samplers")) {
-        let sd: SamplerDef = serde_json::from_value(sm.clone()).map_err(|e| anyhow!("library sampler {}: {e}", sm.get("id").and_then(|x| x.as_str()).unwrap_or("?")))?;
+        let sid = sm.get("id").and_then(|x| x.as_str()).unwrap_or("?").to_string();
+        let from = |k: &str| sm.get(k).and_then(|x| x.as_str()).map(|f| song::tracks::resolve_file(Some(&dir), f));
+        let made = if let Some(p) = from("sfz") {
+            let (sd, left) = crate::convert::sampler_from_sfz(&sid, &p).map_err(|e| anyhow!("library sampler {sid}: {e}"))?;
+            if !left.is_empty() {
+                chk_notes.push(format!("sampler {sid}: not used from the SFZ: {}", left.join(", ")));
+            }
+            Some(sd)
+        } else if let Some(p) = from("folder") {
+            Some(crate::convert::sampler_from_folder(&sid, &p).map_err(|e| anyhow!("library sampler {sid}: {e}"))?)
+        } else {
+            None
+        };
+        let sd: SamplerDef = match made {
+            Some(mut sd) => {
+                if let Some(x) = sm.get("release_s").and_then(|x| x.as_f64()) {
+                    sd.release_s = x as f32;
+                }
+                if let Some(x) = sm.get("attack_s").and_then(|x| x.as_f64()) {
+                    sd.attack_s = x as f32;
+                }
+                if let Some(x) = sm.get("oneshot").and_then(|x| x.as_bool()) {
+                    sd.oneshot = x;
+                }
+                sd
+            }
+            None => serde_json::from_value(sm.clone()).map_err(|e| anyhow!("library sampler {sid}: {e}"))?,
+        };
         let mut sd = sd;
         conv.sampler(&mut sd).unwrap_or_else(|e| lib_errs.push(e.to_string()));
         if lib.samplers.get(&sd.id) != Some(&sd) {
@@ -151,6 +191,7 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
         bail!("library instruments can't come in a change yet: make each with create_instrument (the person keeps it) and play it as custom:<id>");
     }
     let mut chk = Checker::new(ctx, lib.clone());
+    chk.warnings.extend(chk_notes);
     for k in lib.kits.values().filter(|k| lib0.kits.get(&k.id) != Some(k)) {
         if let Err(e) = chk.check_kit(k) {
             lib_errs.push(e.to_string());
@@ -366,7 +407,7 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
 
     // Recordings that are not WAVs become WAVs in the project's sounds folder (once per file).
     conv.song(&mut song, &mut errs);
-    lines.extend(conv.done.iter().map(|d| format!("Sounds: {d}")));
+    lines.extend(conv.lines().iter().map(|d| format!("Sounds: {d}")));
 
     // Every check before anything is written.
     let t = touched(&old, &song);

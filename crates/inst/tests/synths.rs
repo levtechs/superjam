@@ -200,3 +200,25 @@ fn hz_at(x: &[f32], i: usize) -> f64 {
     }
     RATE as f64 / (ups[1] - ups[0])
 }
+
+#[test]
+fn an_808_drops_into_its_note_fades_while_held_and_slides() {
+    let mut b = inst::synths::find("808").unwrap().instrument().unwrap();
+    b.human = false;
+    let (st, _) = b.render_with(&[note(0.0, 3.0, 33)], RATE, 3.5, 1, false);
+    let at = |s: f64| rms(&st.l[(s * RATE as f64) as usize..((s + 0.1) * RATE as f64) as usize]);
+    // Long: still sounding after a second, but well down by two and a half.
+    let (early, mid, late) = (at(0.05), at(1.0), at(2.5));
+    assert!(mid > early * 0.1, "fades too fast: {early} -> {mid}");
+    assert!(late < early * 0.1, "does not fade while held: {early} -> {late}");
+    // The hit starts above the note and lands on it.
+    let start = hz_at(&st.l, 48);
+    let settled = hz_at(&st.l, (0.3 * RATE as f64) as usize);
+    assert!(start > midi_hz(33.0) * 1.12, "no pitch drop at the hit: {start}");
+    assert!(cents(settled, midi_hz(33.0)).abs() < 25.0, "{settled}");
+    // Overlapping notes slide (one voice, the pitch passes between them).
+    let (st, stats) = b.render_with(&[note(0.0, 0.55, 33), note(0.5, 0.5, 40)], RATE, 1.2, 1, false);
+    assert_eq!(stats.most_voices, 1);
+    let between = hz_at(&st.l, 24000 + 1500);
+    assert!(between > midi_hz(33.5) && between < midi_hz(39.8), "{between}");
+}

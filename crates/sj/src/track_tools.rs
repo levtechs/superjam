@@ -97,13 +97,13 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef { name: "remove_bus", description: "Removes a bus. Tracks that played into it play to master; sends to it go.", schema: schema(json!({"name": {"type": "string"}}), &["name"]) },
         ToolDef {
             name: "add_kit",
-            description: "Adds or replaces a kit in the project's library: named rows, each one sound played as recorded. rows: {\"kick\": {\"file\": \"sounds/kick.wav\", \"gain_db\": -2, \"alt\": [round robins], \"start_s\", \"len_s\", \"pan\", \"semitones\", \"choke\": \"hat\", \"vel_amount\"}}. A track plays it as kit:<id>. Not a draft: using it is.",
-            schema: schema(json!({"id": {"type": "string"}, "rows": {"type": "object"}}), &["id", "rows"]),
+            description: "Adds or replaces a kit in the project's library: named rows, each one sound played as recorded. rows: {\"kick\": {\"file\": \"sounds/kick.wav\", \"gain_db\": -2, \"alt\": [round robins], \"start_s\", \"len_s\", \"pan\", \"semitones\", \"choke\": \"hat\", \"vel_amount\"}}. Or folder: a folder of sounds (a downloaded kit), one row per file named from the file name (\"Kick 01.wav\" -> kick-01); rows given as well change those rows. MP3, M4A, AIFF, FLAC and CAF files become WAVs in the project's sounds folder. A track plays it as kit:<id>. Not a draft: using it is.",
+            schema: schema(json!({"id": {"type": "string"}, "rows": {"type": "object"}, "folder": {"type": "string", "description": "A folder of sound files: one row per file."}}), &["id"]),
         },
         ToolDef {
             name: "add_sampler",
-            description: "Adds or replaces a sampler: zones of keys, each a recording moved in pitch from its root. zones: [{\"file\", \"root\": 60, \"lo\", \"hi\", \"vel_lo\", \"vel_hi\", \"gain_db\", \"start_s\", \"len_s\"}]. A track plays it as sampler:<id>.",
-            schema: schema(json!({"id": {"type": "string"}, "zones": {"type": "array"}, "release_s": {"type": "number"}, "attack_s": {"type": "number"}, "oneshot": {"type": "boolean"}}), &["id", "zones"]),
+            description: "Adds or replaces a sampler: zones of keys, each a recording moved in pitch from its root. zones: [{\"file\", \"root\": 60, \"lo\", \"hi\", \"vel_lo\", \"vel_hi\", \"gain_db\", \"start_s\", \"len_s\"}]. Or sfz: an SFZ file (a downloaded instrument; its regions become zones), or folder: sound files named by their note (C4.wav, \"Piano A#3 v80.wav\" with v80 a velocity layer, 60.wav), each covering the keys halfway to its neighbours. Non-WAV files become WAVs in the project's sounds folder. A track plays it as sampler:<id>.",
+            schema: schema(json!({"id": {"type": "string"}, "zones": {"type": "array"}, "sfz": {"type": "string", "description": "Path of an .sfz file."}, "folder": {"type": "string", "description": "A folder of sounds named by note."}, "release_s": {"type": "number"}, "attack_s": {"type": "number"}, "oneshot": {"type": "boolean"}}), &["id"]),
         },
         ToolDef {
             name: "list_blocks",
@@ -385,7 +385,7 @@ fn edit(ctx: &Ctx, name: &str, a: &Value) -> Result<Out> {
             let mut clip: Clip = serde_json::from_value(v).map_err(|e| anyhow!("track {}, section {sid}, clip {id}: {e}", song.tracks[i].name))?;
             let mut conv = crate::convert::Conv::new(&ctx.session.dir);
             conv.clip(&mut clip).map_err(|e| anyhow!("track {}, section {sid}, {e}", song.tracks[i].name))?;
-            converted = conv.done;
+            converted = conv.lines();
             let t = &mut song.tracks[i];
             let list = t.parts.entry(sid.clone()).or_default();
             let replaced = match list.iter().position(|c| c.id() == id) {
@@ -556,7 +556,7 @@ fn add_kit(ctx: &Ctx, a: &Value) -> Result<Out> {
     let rows = k.rows.keys().cloned().collect::<Vec<_>>().join(", ");
     let had = lib.kits.insert(id.clone(), k).is_some();
     lib.save(&ctx.session.dir)?;
-    Ok(Out { text: format!("{} kit {id} (rows {rows}). Tracks play it as kit:{id}.{}", if had { "Replaced" } else { "Added" }, conv_note(&conv.done)), data: Some(json!({"id": id, "rows": rows, "converted": conv.done})), ..Default::default() })
+    Ok(Out { text: format!("{} kit {id} (rows {rows}). Tracks play it as kit:{id}.{}", if had { "Replaced" } else { "Added" }, conv_note(&conv.lines())), data: Some(json!({"id": id, "rows": rows, "converted": conv.done})), ..Default::default() })
 }
 
 fn add_sampler(ctx: &Ctx, a: &Value) -> Result<Out> {
@@ -591,13 +591,19 @@ fn add_sampler(ctx: &Ctx, a: &Value) -> Result<Out> {
     let mut lib = Library::load(&ctx.session.dir);
     Checker::new(ctx, lib.clone()).check_sampler(&sm)?;
     let n = sm.zones.len();
-    let (lo, hi) = (sm.zones.iter().map(|z| z.lo).min().unwrap_or(0), sm.zones.iter().map(|z| z.hi).max().unwrap_or(127));
+    let (lo, hi) = (sm.zones.iter().map(|z| z.root).min().unwrap_or(60), sm.zones.iter().map(|z| z.root).max().unwrap_or(60));
     let had = lib.samplers.insert(id.clone(), sm).is_some();
     lib.save(&ctx.session.dir)?;
     let left_txt = if left.is_empty() { String::new() } else { format!(" Not used: {}.", left.join(", ")) };
-    let conv_txt = if conv.done.len() > 3 { format!(" Also: converted {} files to WAV.", conv.done.len()) } else { conv_note(&conv.done) };
+    let conv_txt = if conv.done.len() > 3 {
+        let mut l = vec![format!("converted {} files to WAV", conv.done.len())];
+        l.extend(conv.lines().into_iter().filter(|x| x.starts_with("copied")));
+        conv_note(&l)
+    } else {
+        conv_note(&conv.lines())
+    };
     Ok(Out {
-        text: format!("{} sampler {id} ({n} zones, keys {} to {}). Tracks play it as sampler:{id}.{left_txt}{conv_txt}", if had { "Replaced" } else { "Added" }, song::theory::key_name(lo), song::theory::key_name(hi)),
+        text: format!("{} sampler {id} ({n} zones, recorded from {} to {}). Tracks play it as sampler:{id}.{left_txt}{conv_txt}", if had { "Replaced" } else { "Added" }, song::theory::key_name(lo), song::theory::key_name(hi)),
         data: Some(json!({"id": id, "zones": n, "not_used": left, "converted": conv.done})),
         ..Default::default()
     })

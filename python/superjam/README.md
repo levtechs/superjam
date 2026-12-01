@@ -28,6 +28,9 @@ song.order = ["build-1", "drop-1"]
 
 hits = sj.kit("hits", kick="out/kick.wav", clap={"file": "out/clap.wav", "gain_db": -2})   # your own WAVs
 chops = sj.slices("hook", "stems/vocals.wav", [(12.30, 12.71, "hap"), (12.71, 13.05, "py")])
+drums = sj.kit("808", folder="~/Downloads/808 Kit")          # a downloaded kit: one row per file (kick-01, ...)
+keys = sj.sampler("keys", sfz="~/Downloads/Piano/piano.sfz")  # a downloaded instrument (SFZ)
+pad = sj.sampler("pad", folder="~/Downloads/Pad")            # files named by note: C4.wav, "Pad A#3 v80.wav"
 song.bus("Verb", fx=[sj.fx("room", 0.6)])
 
 kick = song.track("Kick", sound="kit:club", role="drums")
@@ -88,7 +91,8 @@ number. `role` (drums, bass, guitar, keys, lead, voice, fx; anything else gives 
 Notes go into one clip per section (`clip="main"`). Pass another `clip=` name to keep layers apart, and
 `t.clip_sound(section, clip, sound)` to play that layer with another sound.
 
-**Recordings (`t.audio`, remixing).** Files must be WAV (convert an mp3 first: `ffmpeg -i in.mp3 out.wav`).
+**Recordings (`t.audio`, remixing).** WAV, or MP3, M4A, AAC, AIFF, FLAC or CAF: SuperJam turns those into a WAV in
+the project's `sounds` folder when the change goes in (once per file) and says so in its answer.
 `start` and `length` are seconds of the *source file*. `bpm=` is the tempo the recording was played at: it is
 stretched to the section's tempo, so `length` source seconds take `length * bpm / tempo` of song time.
 `semitones=` shifts the pitch without changing the length. A clip plays to its end even across later sections, so
@@ -130,7 +134,15 @@ For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for 
 
 `sound=` takes:
 - a built-in instrument or synth (`sj call list_sounds {}` lists them all, with their rows and controls),
-- `"kit:club"` and other built-in kits (rows: kick, clap, snare, hat, open-hat, crash, impact, riser-4s, siren …),
+- `"kit:club"` (rows: kick, clap, snare, hat, open-hat, crash, impact, riser-4s, siren …) and `"kit:house"`
+  (909-style: kick, kick-long, clap, snare, rim, hat, open-hat, ride, crash, shaker, tom-lo/mid/hi, cowbell),
+- synths, among them `"808"`: a sub that drops into its note, with `decay` (seconds to fade), `punch` (the
+  drop), `drive`, `cutoff`, `glide`. It is mono: overlapping notes slide (`sound:glide` moves the slide time),
+- `sj.sound(row, code, length=, kit="sounds", **controls)`: an effect or drum of your own from a Faust program
+  (no pitch; `gate` is a trigger). It is checked (sounds, ends within `length`, no DC, sane peak), rendered and
+  added as a row of `kit:<kit>`; a failed check raises with the reason. Keyword arguments set its controls, so
+  one program gives several rows (`sj.sound("boom-low", BOOM, length=1.5, tune=40)`). Starting programs:
+  `get_guide("Making instruments")`, section "Sounds",
 - `"custom:<id>"`, an instrument you made with `create_instrument`,
 - what `sj.kit(...)`, `sj.sampler(...)` and `sj.slices(...)` return: your own WAVs as named rows (played as
   recorded), as pitched zones (`sj.sampler("brass", "out/brass-C4.wav", root="C4")`), or as cut pieces of one

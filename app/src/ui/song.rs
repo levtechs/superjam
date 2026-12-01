@@ -501,6 +501,7 @@ impl St {
                         }
                     }
                 });
+                self.versions_menu(ui, &view, song.rev);
             });
             if let Some((name, src, at, srcl, thin, chords)) = add {
                 let bars = chords.as_ref().map(|c| c.split('|').count() as u32).unwrap_or_else(|| song.sections.iter().find(|x| x.id == src).map(|x| x.bars).unwrap_or(4).min(4));

@@ -18,7 +18,7 @@ pub const CLUB_ROWS: [&str; 25] = [
 
 /// Folders holding the kits that ship with SuperJam (`<dir>/<id>/kit.json`): the app bundle's Resources or the
 /// repository's `assets/kits`.
-fn kit_dirs() -> Vec<PathBuf> {
+pub fn kit_dirs() -> Vec<PathBuf> {
     let mut c: Vec<PathBuf> = vec![];
     if let Ok(d) = std::env::var("SJ_ASSETS") {
         c.push(PathBuf::from(d).join("kits"));

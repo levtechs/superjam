@@ -87,16 +87,18 @@ all in memory and shared by everything in the process (the window, `sj`, an MCP 
 - **Clips.** Every clip in every placed occurrence is rendered once per what it reads: the clip itself, its
   sound and that sound's library entry and sample files (by mtime), the section's tempo and meter and its
   `sound:` curves, the seed. A section that plays four times with the same tempo renders its clips once.
-  1280 MB cap.
+  512 MB cap. A track with no blocks keeps nothing else: it is put together from its clips on every render
+  (a copy, tens of ms), so a chorus heard four times is held once.
 - **Pieces.** A track's sound after its blocks is made in pieces: each placed occurrence, split into parts of
   at most 16 s. A piece runs fresh blocks from 5 s before it and crosses into the next over 10 ms, so a long
   echo or reverb carries across. A piece's key is the blocks (their settings and block files), the clips
   that reach into it and where, the `fx:` curves near it, and the occurrence starts and tempos. After a
   change only the pieces whose key changed run again; the track's last render is kept (3 GB cap) and the new
-  pieces and their seams are written into a copy of it. A test checks that pieces match one long run of the
+  pieces and their seams are written into a copy of it. The last render is kept piece by piece (one channel
+  when both sides are the same, nothing for a silent piece), 1 GB cap. A test checks that pieces match one long run of the
   block within 1e-4.
-- **Level, pan, ducking** go on after the pieces, over the whole track (about 20 ms a track), so changing
-  them runs no block. The finished track is kept by everything above plus those (1.5 GB cap).
+- **Level, pan, ducking** go on after the pieces, only where the track has sound, so changing them runs no
+  block. The finished track is not kept: it is made again from the kept pieces on every render.
 - **Buses** run in the same pieces, keyed by their input, so a bus re-runs only where what reaches it
   changed. A change to a track sent to a bus everywhere (its level) runs the whole bus again.
 - **Meters** (loudness per section per track) are kept by a hash of the section's audio.
@@ -137,5 +139,34 @@ So a one-note change is under 1 s in the window (0.2-0.9 s) and about 1-1.6 s th
 target of well under 1 s is met in the window but not in `render_song`, where the fixed 0.6 s floor is the
 mixer, not the tracks.
 
-Memory: peak resident about 6 GB in the bench (cold render of both paths plus all caches); the caps above
-bound it.
+### Memory
+
+Measured with `/usr/bin/time -l` on the bench (`ONLY=window` or `ONLY=song` runs one path alone):
+
+| | before | after |
+| --- | --- | --- |
+| both paths (`WINDOW_FIRST=1`), peak resident | 6.2 GB | 4.0 GB (footprint 4.6 GB) |
+| window path alone | - | 3.8 GB |
+| render_song alone | - | 4.5 GB |
+
+What changed:
+- A song with tracks no longer gets 11 full-length silent band stems (about 1.2 GB for this song): a source
+  with nothing to play is an empty stem, and the mixer reads an empty stem as silence. A song without tracks
+  still gets them, so it renders exactly as before.
+- Each track is held once between renders (its kept pieces), not twice (pieces and the finished track).
+- Silence is never written: a track starts as fresh zeroed memory, which the system gives no memory until it
+  is written, and every step after (level, pan, ducking, the sum, the meters) reads only the stretches that
+  hold sound.
+- The window's path (`add_tracks`, `track_render::render_mix`) makes four tracks at a time and lets each go
+  as soon as it is in the mix. `render_song` keeps every track, because it measures and returns them
+  (`track_stems`), so it peaks higher.
+- Caches by bytes, least recently used first: clips 512 MB, kept track pieces 1 GB, bus pieces 192 MB,
+  decoded files 256 MB. Re-render times stay as in the table above (nothing changed 0.5-1.1 s, one note
+  0.7-2.7 s, under a load of 20-37 from other builds).
+
+The target of about 2 GB is not met. Between renders the caches hold about 1.6 GB for this song (the 15
+tracks' sound after their blocks is about 0.9 GB of it), and about 1.6 GB more stays in use that these caches
+do not count: the stretched audio (`stretch.rs`, 12 files), the synths' compiled code, the memory the system
+keeps after it is freed. Getting under 2 GB would need keeping the kept pieces smaller (16-bit, which
+changes the sound slightly) or not keeping the tracks with blocks (a change then runs every block again, 2-5
+s).

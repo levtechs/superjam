@@ -1,0 +1,62 @@
+{
+ "id": "house",
+ "name": "House",
+ "description": "A drum machine for house, garage and techno: round kick, clap, snare, metallic hats and ride, rim, shaker, toms, cowbell, crash. Made in tools/make_house_kit.py (CC0).",
+ "rows": {
+  "kick": {
+   "file": "kick.wav"
+  },
+  "kick-long": {
+   "file": "kick-long.wav"
+  },
+  "clap": {
+   "file": "clap.wav",
+   "gain_db": -1
+  },
+  "snare": {
+   "file": "snare.wav"
+  },
+  "rim": {
+   "file": "rim.wav",
+   "gain_db": -5
+  },
+  "hat": {
+   "file": "hat.wav",
+   "gain_db": -7,
+   "choke": "hat"
+  },
+  "open-hat": {
+   "file": "open-hat.wav",
+   "gain_db": -8,
+   "choke": "hat"
+  },
+  "ride": {
+   "file": "ride.wav",
+   "gain_db": -9
+  },
+  "crash": {
+   "file": "crash.wav",
+   "gain_db": -7
+  },
+  "shaker": {
+   "file": "shaker.wav",
+   "gain_db": -10
+  },
+  "tom-lo": {
+   "file": "tom-lo.wav",
+   "gain_db": -3
+  },
+  "tom-mid": {
+   "file": "tom-mid.wav",
+   "gain_db": -3
+  },
+  "tom-hi": {
+   "file": "tom-hi.wav",
+   "gain_db": -3
+  },
+  "cowbell": {
+   "file": "cowbell.wav",
+   "gain_db": -8
+  }
+ }
+}
