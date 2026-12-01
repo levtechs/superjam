@@ -80,16 +80,19 @@ WAVs into SuperJam; the person could change nothing in it. That is what this sec
 
 | You want | In SuperJam |
 |---|---|
-| A drum pattern, fills, rolls that speed up | A track with a kit (`kit:club`, or your own WAVs via `sj.kit`), `pattern()`, `hit()` in a loop over `grid()` |
-| Risers, impacts, sirens, horns, sweeps, reverse cymbals | Rows of `kit:club`, or your own WAV as a kit row or an audio clip |
+| A drum pattern, fills, rolls that speed up | A track with a kit (`kit:club`, `kit:house`, your own WAVs via `sj.kit`, or a downloaded kit folder via `sj.kit(folder=...)`), `pattern()`, `hit()` in a loop over `grid()` |
+| Risers, impacts, sirens, horns, sweeps, reverse cymbals | Rows of `kit:club`; a one-shot you design yourself with `create_sound` (a small Faust program that becomes a row of a project kit); or your own WAV as a kit row or an audio clip |
 | Vocal chops, a hook repeated and pitched up | `sj.slices()` on the separated vocal, then `hit()`; pitch with `semitones` per clip or a sampler |
-| Bass, leads, supersaws, pads, plucks, piano, organ, brass | Built-in instruments and synths (`sj call list_sounds {}`), `custom:<id>` from `create_instrument`, or one note you rendered, played from `sj.sampler()` |
+| Bass, 808s, leads, supersaws, pads, plucks, piano, organ, brass | Built-in instruments and synths with controls you can curve (`sj call list_sounds '{}'`: `supersaw`, `reese`, `wobble`, `sub`, `808`, `pluck`, `pad`, `brass-stab`, `fm-piano`, `growl`, ...), `custom:<id>` from `create_instrument`, a downloaded SFZ or a folder of notes (`sj.sampler(sfz=...)`, `folder=`), or one note you rendered, played from `sj.sampler()` |
 | A wobble, a filter opening over 8 bars, a volume build | Curves: `sound:<control>`, `fx:<block>.<option>`, `level`, `send:<bus>` |
 | Sidechain pumping | `duck(by="Kick", ...)` |
 | Reverb or delay throws | A bus with the effect and `send()` per track (or a `send:` curve) |
 | A sample sped up, slowed, reversed, a tape stop | An audio clip with `semitones`, `bpm`, `reverse`, `speed=(1, 0)` |
 | An effect no block has | `create_block` (a small Faust program, section 7); only as a last resort render it into a WAV, and say so with `made_by` |
-| Loudness for the club | Effects on the master and `export(loudness=...)`, judged from `render()` numbers |
+| Effects (filter sweep, echo, hall, drive, width, limit, bitcrush, gate) | `sj.fx(...)` on a track, bus or the master; `sj call list_blocks '{}'` lists every block with its slider and options, which are also the curve names |
+| A whole lineup of tracks to start from | `add_lineup` (band, club, jazz, hip-hop), or make each track yourself |
+| Loudness for the club | `song.master(fx=[sj.fx("limit", ...)])` and `export(loudness=...)`, judged from `render()` numbers |
+| Your own analysis of the mix (loudness per track, bands, clashes) | `measure_tracks`, and `render_song {stems: true}` for one WAV per track and bus if you must look closer |
 
 The one place for a whole rendered WAV: a stretch that truly needs sample-level processing SuperJam cannot express.
 Keep it as short as the effect needs, keep the notes around it as events, and tell the person which part is baked.
@@ -104,8 +107,9 @@ package and run it with `sj run`. It is the same timeline you would write in num
 
 - Work in rounds: change the script, `sj run` it, read `render()`, fix. Each run sends only what changed.
 - Fix the music in the script (a velocity, a level, a curve, a note), never by processing the exported WAV.
-- Keep the script and your WAVs in the work folder next to the project; the files your sounds use are copied into
-  the project, so the person keeps them.
+- Keep the script and your WAVs in the work folder next to the project. Every sound file a clip, kit row or
+  sampler names is copied into the project's `sounds/` folder when it is applied, so the project stands on its own.
+  MP3, M4A, AIFF, FLAC and CAF are converted to WAV for you.
 - Small edits later (the person asks to move one hit): use the single tools (`set_clip`, `set_track`,
   `set_curve`) or run the script again with the change. Never rebuild everything for one note.
 
@@ -145,7 +149,9 @@ package and run it with `sj run`. It is the same timeline you would write in num
 
 | Job | `sj guide` topic | Tools |
 |---|---|---|
-| Any tracks: notes, hits, audio clips, effects, sends, ducking, curves | `README.md` of the package (`sj package`) | `sj run`, `get_tracks`, `apply_song_change`, `add_track`, `set_track`, `remove_track`, `set_clip`, `remove_clip`, `set_curve`, `add_bus`, `set_bus`, `add_kit`, `add_sampler`, `list_sounds`, `review_draft`, `keep_draft` |
+| Any tracks: notes, hits, audio clips, effects, sends, ducking, curves | `README.md` of the package (`sj package`), guide topic Tracks | `sj run`, `get_tracks`, `apply_song_change`, `add_track`, `set_track`, `remove_track`, `add_lineup`, `set_clip`, `remove_clip`, `set_curve`, `add_bus`, `set_bus` (`master` too), `remove_bus`, `add_kit`, `add_sampler`, `list_sounds`, `list_blocks`, `review_draft`, `keep_draft` |
+| A one-shot sound of your own (a drum, a zap, a riser) | Making instruments ("Sounds") | `create_sound` |
+| Measure the tracks: loudness, bands, width, clashes | Tracks | `measure_tracks`, `render_song` (`stems: true`), `export_song_wav` (`track` for one stem) |
 | The band lanes (drums, bass, guitar, keys, lead: grooves, comping, bass styles) | Songs | `set_song`, `set_section` (`copy_from`), `find_grooves`, `set_drums`, `set_bass`, `set_part`, `remove_from_song`, `set_tempo`, `set_key`, `render_song`, `undo_song` |
 | Turn the person's recording into a song | Recordings | `read_recording`, `keep_phrase`, `bass_from_take`, `set_take` |
 | An effect (a "block": one small Faust program, one slider) | Workflow, then Contract, Manifest, Checks, Measurements, Faust essentials, Words to signal | `search_library`, `get_faust_doc`, `create_block`, `revise_block`, `render_and_measure`, `probe_block`, `set_slider`, `set_option`, `move_block`, `remove_block` |
@@ -159,8 +165,9 @@ package and run it with `sj run`. It is the same timeline you would write in num
 ## 8. Working without ears
 
 Work in rounds: change, render, read, fix. `render_song` takes about a second for every 20 s of song. It returns
-the loudness of each section, each part's level, the balance against pink noise, warnings, the WAV path and a
-picture. Open the picture (on the command line, read the PNG path it prints). It is a spectrogram with the section borders, one lane per part showing where it actually
+the loudness of each section, each part's level, a Tracks block (each track's peak and loudness per section), the
+balance against pink noise, warnings, the WAV path and a picture. `measure_tracks` goes further per track: bands,
+width, crest and which tracks fight in the same band. Open the picture (on the command line, read the PNG path it prints). It is a spectrogram with the section borders, one lane per part showing where it actually
 plays, and a loudness bar per section. Look at the picture every round: the lanes catch parts that play where
 they should not, or do not play where they should. The guide's "Reading the render" says what the numbers
 should look like (for example, choruses louder than verses, a steady low end, some width).
@@ -186,8 +193,8 @@ unless you have a reason not to.
   the verse.
 - **Grooves come from `find_grooves`** (ids like `drummer3/session1/24`). Pick one within about 10 bpm of the
   section's tempo.
-- **`export_song_wav` brings the song up to -16 LUFS**, so the exported file is louder than the render's
-  numbers. A ringing ending adds a few seconds after the last bar.
+- **`export_song_wav` brings the song up to -16 LUFS** unless you pass `loudness` (a club master is around -9
+  to -10), so the exported file is louder than the render's numbers. A ringing ending adds a few seconds after the last bar.
 - **Command-line JSON**: put the whole argument in single quotes. For Faust code or anything long, build the
   JSON in a file with a script and pass `"$(cat args.json)"`. Hand-escaping quotes inside Faust code is where
   calls break.
@@ -195,6 +202,8 @@ unless you have a reason not to.
   (`'rock 120 driving'`, `'half time ballad 70'`).
 - **Most answers end with "Song draft pending ... The human decides"**. That is normal; it is not a request to
   `accept_song`.
+- **Positions in the package count from 1** (`sj.at("drop-1", 1, 1)` is the first beat), like the person counts.
+  The single tools' `at_bar` on `set_take` counts from 0. Clips play to their end even past their section.
 - **Renders are big** (about 30 MB for a 2-minute WAV) and pile up in `renders/`. In a project of your own,
   delete old ones when you are done with them.
 
