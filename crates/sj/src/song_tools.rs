@@ -561,6 +561,7 @@ fn set_key(song: &mut Song, a: &Value, dir: &std::path::Path) -> Result<(String,
         sec.move_key(semis, flats)?;
         takes += sec.takes.len();
     }
+    let free = move_tracks_key(song, &moved, semis);
     if only.is_none() {
         song.key = match (&want, song.key_set) {
             (Some(k), true) => k.clone(),
@@ -578,7 +579,50 @@ fn set_key(song: &mut Song, a: &Value, dir: &std::path::Path) -> Result<(String,
         1 => ". The recorded playing was pitch-shifted to match, its timing unchanged".to_string(),
         n => format!(". The {n} recorded takes were pitch-shifted to match, their timing unchanged"),
     };
+    let rec = match free {
+        0 => rec,
+        1 => format!("{rec}. 1 track moved with it (notes and audio; kit hits stay)"),
+        n => format!("{rec}. {n} tracks moved with it (notes and audio; kit hits and drum tracks stay)"),
+    };
     Ok((format!("{what} {by}{keys}{rec}"), "render_song to hear it; set_key back (or undo_song) gives back exactly what was there".into()))
+}
+
+/// Moves the free tracks with the key in these sections: notes by pitch and audio clips (pitch-shifted, timing
+/// unchanged). Kit hits, and tracks whose role is drums, percussion or fx, stay. Returns the tracks moved.
+pub fn move_tracks_key(song: &mut Song, sections: &[String], semis: i32) -> usize {
+    use song::tracks::{Clip, Key};
+    let mut moved = 0;
+    for t in song.tracks.iter_mut() {
+        if matches!(t.role.trim().to_ascii_lowercase().as_str(), "drums" | "percussion" | "fx") {
+            continue;
+        }
+        let mut any = false;
+        for id in sections {
+            let Some(clips) = t.parts.get_mut(id) else { continue };
+            for c in clips.iter_mut() {
+                match c {
+                    Clip::Notes(n) => {
+                        let sound = if n.sound.trim().is_empty() { t.sound.as_str() } else { n.sound.as_str() };
+                        if sound.trim().starts_with("kit:") {
+                            continue;
+                        }
+                        for x in n.notes.iter_mut() {
+                            if let Key::Pitch(p) = &mut x.key {
+                                *p = (*p as i32 + semis).clamp(0, 127) as u8;
+                                any = true;
+                            }
+                        }
+                    }
+                    Clip::Audio(a) => {
+                        a.semitones += semis as f32;
+                        any = true;
+                    }
+                }
+            }
+        }
+        moved += any as usize;
+    }
+    moved
 }
 
 /// Keeps each idea's key (in ideas.json) in step with its section after a song change: when the

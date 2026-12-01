@@ -204,8 +204,16 @@ unless you have a reason not to.
   `accept_song`.
 - **Positions in the package count from 1** (`sj.at("drop-1", 1, 1)` is the first beat), like the person counts.
   The single tools' `at_bar` on `set_take` counts from 0. Clips play to their end even past their section.
-- **Renders are big** (about 30 MB for a 2-minute WAV) and pile up in `renders/`. In a project of your own,
-  delete old ones when you are done with them.
+- **Renders are big** (about 30 MB for a 2-minute WAV). SuperJam keeps only the last 3 automatic renders, so a
+  path from an older `render_song` may be gone; `song.render(name="check-2")` keeps one as `renders/check-2.wav`.
+- **`sj.open(whole_song=True)` makes the script the whole song**: sections, tracks and buses it does not name are
+  removed, including the starter jam a new project opens with. With `False` the script only adds and changes.
+- **Measure in SuperJam before writing your own analysis.** `measure_tracks` gives loudness per track and section,
+  bands, width and what masks what. Write numpy analysis only for what it cannot tell you, and say what was missing
+  in your report: that is how SuperJam learns.
+- **Two-way blocks** (weight, tilt, bell: `lighter..heavier`) take sliders from -1 to 1; the others 0 to 1.
+  Choice options (filter `mode`, slopes) take the choice's number (0, 1, 2); `list_sounds` shows them.
+- **Tempo, bars, meter and chords belong to sections** (`song.section("drop", tempo=170)`), not to the song.
 
 ## 10. Reporting
 
