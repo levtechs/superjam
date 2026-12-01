@@ -650,6 +650,11 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // A project double-clicked in Finder (or dropped on the Dock icon) while SuperJam is open.
+        if let Some(dir) = crate::open_docs::take().pop() {
+            let ctx = ui.ctx().clone();
+            self.open_project(&ctx, dir);
+        }
         self.draw(ui);
     }
 

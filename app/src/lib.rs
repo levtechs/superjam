@@ -4,6 +4,7 @@
 pub mod brand;
 pub mod builder;
 pub mod engine;
+pub mod open_docs;
 pub mod settings;
 pub mod ui;
 pub mod widgets;
@@ -21,11 +22,22 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    open_docs::install();
     eframe::run_native(
         "SuperJam",
         native,
         Box::new(move |cc| {
+            let mut opts = opts;
             cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            open_docs::set_waker(&cc.egui_ctx);
+            // Opened by double-clicking a project in Finder: the Mac has said which one by now.
+            if let Some(dir) = open_docs::take().pop() {
+                if let Err(e) = sj::session::set_current(&dir) {
+                    eprintln!("superjam: could not note {} as the open project: {e:#}", dir.display());
+                }
+                opts.session = Some(dir);
+                opts.home = false;
+            }
             Ok(Box::new(App::new(&cc.egui_ctx, opts)?))
         }),
     )
