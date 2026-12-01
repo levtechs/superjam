@@ -170,3 +170,31 @@ do not count: the stretched audio (`stretch.rs`, 12 files), the synths' compiled
 keeps after it is freed. Getting under 2 GB would need keeping the kept pieces smaller (16-bit, which
 changes the sound slightly) or not keeping the tracks with blocks (a change then runs every block again, 2-5
 s).
+
+### A real project: happy2's remix (30 tracks, 4 buses, 4:54)
+
+`PROJECT=<folder.sj> [TRACK=<name>] target/debug/examples/track_rerender` times the window's whole-song path
+on a real project: cold, nothing changed, then three edits that each make one note of TRACK (default
+"Organ Bass") quieter. Measured on a copy of "Happy Hype Remix.sj", under a load of 25-35 from other builds:
+
+| | before | after |
+| --- | --- | --- |
+| cold | 26.3 s | 19.5-22.6 s |
+| nothing changed | 16.9 s | 0.8-1.0 s |
+| one note of Organ Bass | 12.5-22.5 s | 0.8-1.1 s (0.9 on a quieter machine) |
+| peak resident | 4.17 GB | 3.85-3.93 GB |
+
+Why it was slow: the kept pieces of the tracks with blocks (about 20 here, about 110 MB each at full
+length) and the bus pieces did not fit their caches, so every render ran most blocks and all four buses
+over the whole song again. What changed:
+- Kept pieces (tracks and buses) are stored as 16-bit numbers with a scale per piece (and one side when both
+  sides are the same), half the room of before. What plays is always made from the kept copy, so a render
+  from the cache sounds exactly like the first one. The rounding is about 90 dB under each piece's loudest
+  moment.
+- The bus pieces' cache is 512 MB (was 192 MB); the bus pieces' keys and their read-back run on all cores.
+- The window's path no longer keeps each bus at full length after the mix.
+
+Where the 0.8 s goes now: about 0.5 s putting the 30 tracks back together from their kept pieces (level, pan,
+ducking, the sum), about 0.35 s for the buses (summing their inputs, recognising unchanged pieces by their
+sound, reading them back). Going lower would mean keeping the summed mix and patching only the changed
+pieces into it.

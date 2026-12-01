@@ -53,6 +53,8 @@ pub struct Editor {
     more: bool,
     /// The path typed in a row's "Use a sound file" menu.
     file_path: String,
+    /// Where the grid should scroll to once, in ticks: the first note when the editor opens.
+    scroll_to: Option<i64>,
 }
 
 impl Editor {
@@ -76,6 +78,7 @@ impl Editor {
             used: vec![],
             more: false,
             file_path: String::new(),
+            scroll_to: None,
         }
     }
 
@@ -92,6 +95,9 @@ impl Editor {
         self.audio = clips.iter().filter_map(|c| if let Clip::Audio(a) = c { Some(a.clone()) } else { None }).collect();
         self.curves = t.curves.get(&self.section).cloned().unwrap_or_default();
         if !self.loaded {
+            // A part whose notes start late (bar 9 of 16) opens where they are, not on empty bars.
+            let first = self.notes.iter().map(|n| n.at).chain(self.audio.iter().map(|a| a.at)).min().unwrap_or(0);
+            self.scroll_to = (first >= TPQ * 4).then_some(first);
             let (lo, hi) = self.notes.iter().fold((127u8, 0u8), |m, n| match n.key {
                 Key::Pitch(k) => (m.0.min(k), m.1.max(k)),
                 _ => m,
@@ -289,7 +295,13 @@ impl St {
         let below = VEL_H + ed.curves.len() as f32 * CURVE_H + if ed.audio.is_empty() { 0.0 } else { 30.0 } + 24.0;
         let fit = (grid_max - below) / rows.len() as f32;
         let row_h = if is_kit { fit.clamp(15.0, 22.0) } else { fit.clamp(9.0, 13.0) };
-        egui::ScrollArea::both().id_salt("editor-grid").auto_shrink([false, true]).max_height(grid_max).show(ui, |ui| {
+        let mut area = egui::ScrollArea::both().id_salt(("editor-grid", &ed.track, &ed.section)).auto_shrink([false, true]).max_height(grid_max);
+        if let Some(at) = ed.scroll_to.take() {
+            // Lands a bar before the first note, so the start of the phrase is in view.
+            let bar = sec.bar_ticks().max(TPQ);
+            area = area.horizontal_scroll_offset(((at / bar - 1).max(0) * bar) as f32 * px_tick);
+        }
+        area.show(ui, |ui| {
             let curves_h = ed.curves.len() as f32 * CURVE_H;
             let audio_h = if ed.audio.is_empty() { 0.0 } else { 30.0 };
             let total_h = rows.len() as f32 * row_h + VEL_H + audio_h + curves_h + 8.0;
@@ -301,17 +313,20 @@ impl St {
             let tick_of = |x: f32| ((x - grid.left()) / px_tick).round() as i64;
             let p = ui.painter().clone();
             let v = ui.visuals().clone();
+            // The names stay at the left edge while the grid scrolls under them (painted after the notes).
+            let kx = ui.clip_rect().left().max(outer.left());
+            let mut key_shapes: Vec<egui::Shape> = Vec::new();
             // Rows and their names.
             for (i, k) in rows.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(grid.left(), grid.top() + i as f32 * row_h), vec2(grid_w, row_h));
                 let black = matches!(k, Key::Pitch(p) if matches!(p % 12, 1 | 3 | 6 | 8 | 10));
                 p.rect_filled(r, 0.0, if black { v.extreme_bg_color.gamma_multiply(0.75) } else { v.extreme_bg_color });
                 p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(0.5, v.faint_bg_color));
-                let kr = Rect::from_min_size(pos2(outer.left(), r.top()), vec2(KEYS_W - 2.0, row_h));
-                p.rect_filled(kr, 0.0, if black { Color32::from_gray(30) } else { Color32::from_gray(52) });
+                let kr = Rect::from_min_size(pos2(kx, r.top()), vec2(KEYS_W - 2.0, row_h));
+                key_shapes.push(egui::Shape::rect_filled(kr, 0.0, if black { Color32::from_gray(30) } else { Color32::from_gray(52) }));
                 let show = is_kit || matches!(k, Key::Pitch(p) if p % 12 == 0) || row_h > 16.0;
                 if show {
-                    p.text(kr.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, k.label(), egui::FontId::proportional(10.0), v.text_color());
+                    key_shapes.push(ui.fonts_mut(|f| egui::Shape::text(f, kr.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, k.label(), egui::FontId::proportional(10.0), v.text_color())));
                 }
                 // The row's name: right-click for a sound file of its own; a file dropped on it goes there.
                 let to = match k {
@@ -370,11 +385,14 @@ impl St {
                 let h = n.vel as f32 / 127.0 * (vel.height() - 2.0);
                 p.line_segment([pos2(x + 1.0, vel.bottom()), pos2(x + 1.0, vel.bottom() - h)], Stroke::new(2.5, if ed.selected == Some(i) { Color32::WHITE } else { colour }));
             }
+            p.extend(key_shapes);
             p.rect_stroke(vel, 0.0, Stroke::new(0.5, Color32::from_gray(70)), egui::StrokeKind::Inside);
-            p.text(pos2(outer.left() + 4.0, vel.center().y), egui::Align2::LEFT_CENTER, "How hard", egui::FontId::proportional(10.0), v.weak_text_color());
+            p.text(pos2(kx + 4.0, vel.center().y), egui::Align2::LEFT_CENTER, "How hard", egui::FontId::proportional(10.0), v.weak_text_color());
 
             // The grid: add, move, lengthen, remove.
-            let resp = ui.interact(grid, ui.id().with("editor-notes"), Sense::click_and_drag());
+            // Not under the names: a right-click there is the row's menu, not "remove this note".
+            let hit = Rect::from_min_max(pos2(grid.left().max(kx + KEYS_W), grid.top()), grid.max);
+            let resp = ui.interact(hit, ui.id().with("editor-notes"), Sense::click_and_drag());
             let hit = |pos: Pos2, notes: &[Note]| notes.iter().enumerate().rev().find(|(_, n)| note_rect(n).is_some_and(|r| r.expand(1.0).contains(pos))).map(|(i, _)| i);
             // Where the press began: by the time a drag starts the pointer has already left a short note.
             let origin = ui.input(|i| i.pointer.press_origin());
@@ -520,9 +538,9 @@ impl St {
                 p.rect_filled(lane, 0.0, v.extreme_bg_color);
                 p.text(pos2(outer.left() + 4.0, lane.top() + 2.0), egui::Align2::LEFT_TOP, param_words(&cv.param), egui::FontId::proportional(9.5), v.text_color());
                 let (mut lo, mut hi) = param_range(&cv.param);
-                for pt in &cv.points {
-                    lo = lo.min(pt.value);
-                    hi = hi.max(pt.value);
+                for v in cv.points.iter().map(|pt| pt.value).chain(cv.lfos.iter().flat_map(|l| [l.lo, l.hi])) {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
                 }
                 let y_of = |val: f32| lane.bottom() - (val - lo) / (hi - lo).max(1e-6) * lane.height();
                 let val_of = |y: f32| (lo + (lane.bottom() - y) / lane.height() * (hi - lo)).clamp(lo, hi);
@@ -537,11 +555,20 @@ impl St {
                     line.insert(0, pos2(lane.left(), f.y));
                     line.push(pos2(lane.right(), l.y));
                 }
+                if !cv.lfos.is_empty() {
+                    // A wobble: read the curve every two pixels.
+                    line = (0..=(lane.width() / 2.0) as usize)
+                        .filter_map(|k| {
+                            let x = lane.left() + k as f32 * 2.0;
+                            cv.value_at((x - grid.left()) as f64 / px_tick as f64).map(|val| pos2(x, y_of(val)))
+                        })
+                        .collect();
+                }
                 p.add(egui::Shape::line(line, Stroke::new(1.5, BRAND)));
                 for pt in &cv.points {
                     p.circle_filled(pos2(x_of(pt.at), y_of(pt.value)), 4.0, Color32::WHITE);
                 }
-                let cresp = ui.interact(lane, ui.id().with(("editor-curve", ci)), Sense::click_and_drag()).on_hover_text("Drag a dot to move it, double-click to add one, right-click a dot to remove it.");
+                let cresp = ui.interact(lane, ui.id().with(("editor-curve", ci)), Sense::click_and_drag()).on_hover_text("Drag a dot to move it, double-click to add one, right-click a dot to remove it, right-click elsewhere to make it wobble in time.");
                 let hit_pt = |pos: Pos2, pts: &[Point]| pts.iter().position(|pt| pos2(x_of(pt.at), y_of(pt.value)).distance(pos) < 7.0);
                 if cresp.drag_started() {
                     if let Some(i) = ui.input(|i| i.pointer.press_origin()).or(cresp.interact_pointer_pos()).and_then(|pos| hit_pt(pos, &cv.points)) {
@@ -572,10 +599,23 @@ impl St {
                         }
                     }
                 }
+                // Right-click off the dots: a menu to make the setting wobble in time.
+                let menu_ok = ui.id().with(("editor-curve-wobble", ci));
+                if cresp.secondary_clicked() {
+                    let on_dot = ui.input(|i| i.pointer.press_origin()).or(cresp.interact_pointer_pos()).and_then(|pos| hit_pt(pos, &cv.points)).is_some();
+                    ui.data_mut(|d| d.insert_temp(menu_ok, !on_dot));
+                }
+                if ui.data(|d| d.get_temp::<bool>(menu_ok)).unwrap_or(false) {
+                    cresp.context_menu(|ui| {
+                        if wobble_menu(ui, cv, ticks) {
+                            commit_curve = Some(ci);
+                        }
+                    });
+                }
                 if cresp.secondary_clicked() {
                     if let Some(i) = ui.input(|i| i.pointer.press_origin()).or(cresp.interact_pointer_pos()).and_then(|pos| hit_pt(pos, &cv.points)) {
                         cv.points.remove(i);
-                        if cv.points.is_empty() {
+                        if cv.points.is_empty() && cv.lfos.is_empty() {
                             remove_curve = Some(ci);
                         } else {
                             commit_curve = Some(ci);
@@ -600,7 +640,7 @@ impl St {
                     if ui.add_enabled(!have, egui::Button::new(param_words(&prm))).clicked() {
                         let (lo, hi) = param_range(&prm);
                         let mid = if prm == "level" || prm.starts_with("send:") { 0.0f32.clamp(lo, hi) } else { (lo + hi) / 2.0 };
-                        ed.curves.push(Curve { param: prm, points: vec![Point { at: 0, value: mid, shape: Shape::Lin }, Point { at: ticks, value: mid, shape: Shape::Lin }] });
+                        ed.curves.push(Curve { param: prm, points: vec![Point { at: 0, value: mid, shape: Shape::Lin }, Point { at: ticks, value: mid, shape: Shape::Lin }], lfos: vec![] });
                         commit_curve = Some(ed.curves.len() - 1);
                         ui.close();
                     }
@@ -645,7 +685,7 @@ impl St {
             self.track_call("set_curve", json!({ "track": track, "section": section, "param": param, "points": [] }), format!("{} stays put again in {part}.", param_words(&param)), format!("a moving setting in {part}"));
         } else if let Some(i) = commit_curve {
             if let Some(c) = ed.curves.get(i) {
-                self.track_call("set_curve", json!({ "track": track, "section": section, "param": c.param, "points": c.points }), format!("{} moves in {part} now.", param_words(&c.param)), format!("a moving setting in {part}"));
+                self.track_call("set_curve", json!({ "track": track, "section": section, "param": c.param, "points": c.points, "lfos": c.lfos }), format!("{} moves in {part} now.", param_words(&c.param)), format!("a moving setting in {part}"));
             }
         }
     }
@@ -793,4 +833,49 @@ mod tests {
         assert_eq!(v["at"], 960);
         assert_eq!(v["reverse"], true);
     }
+}
+
+/// The right-click menu of a curve lane: wobble the setting in time with the song, across the whole part.
+/// Returns true when the curve changed.
+fn wobble_menu(ui: &mut egui::Ui, cv: &mut Curve, ticks: i64) -> bool {
+    use song::tracks::{Lfo, LfoShape};
+    let mut changed = false;
+    ui.label("Wobble in time with the song");
+    let (lo, hi) = param_range(&cv.param);
+    let (wlo, whi) = if cv.param == "level" || cv.param.starts_with("send:") {
+        (hi.min(0.0) - 18.0, hi.min(0.0))
+    } else {
+        (lo + (hi - lo) * 0.15, lo + (hi - lo) * 0.85)
+    };
+    let shape = cv.lfos.first().map(|l| l.shape).unwrap_or_default();
+    for (words, every) in [("Once a beat", 960), ("Twice a beat", 480), ("Four times a beat", 240), ("Eight times a beat", 120)] {
+        let on = cv.lfos.len() == 1 && cv.lfos[0].every == every;
+        if ui.selectable_label(on, words).clicked() {
+            let (l, h) = cv.lfos.first().map(|l| (l.lo, l.hi)).unwrap_or((wlo, whi));
+            cv.lfos = vec![Lfo { from: 0, to: ticks.max(1), every, shape, lo: l, hi: h, phase: 0.0 }];
+            changed = true;
+            ui.close();
+        }
+    }
+    if !cv.lfos.is_empty() {
+        ui.separator();
+        for (words, s) in [("Smooth", LfoShape::Sine), ("Up and down", LfoShape::Tri), ("Falling", LfoShape::Saw), ("Rising", LfoShape::Ramp), ("On and off", LfoShape::Square)] {
+            if ui.selectable_label(shape == s, words).clicked() {
+                cv.lfos.iter_mut().for_each(|l| l.shape = s);
+                changed = true;
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Stop wobbling").clicked() {
+            cv.lfos.clear();
+            if cv.points.is_empty() {
+                let mid = (wlo + whi) / 2.0;
+                cv.points = vec![Point { at: 0, value: mid, shape: Shape::Lin }];
+            }
+            changed = true;
+            ui.close();
+        }
+    }
+    changed
 }

@@ -283,6 +283,16 @@ fn main() {
                         h.step();
                     }
                 }
+                "hover-at" => {
+                    let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                    if v.len() != 2 {
+                        return Err("hover-at needs X Y".into());
+                    }
+                    h.hover_at(egui::pos2(v[0], v[1]));
+                    for _ in 0..40 {
+                        h.step();
+                    }
+                }
                 "click-at" => {
                     let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
                     if v.len() != 2 {
@@ -340,6 +350,11 @@ fn main() {
                     settle(&mut h, 0.3);
                 }
                 "key" => {
+                    // "Cmd+Z" holds Command (Ctrl elsewhere) with the key.
+                    let (cmd, rest) = match rest.strip_prefix("Cmd+") {
+                        Some(r) => (true, r),
+                        None => (false, rest),
+                    };
                     let k = match rest {
                         "Space" => egui::Key::Space,
                         "Enter" => egui::Key::Enter,
@@ -347,7 +362,11 @@ fn main() {
                         "Tab" => egui::Key::Tab,
                         other => egui::Key::from_name(other).ok_or_else(|| format!("no such key '{other}'"))?,
                     };
-                    h.key_press(k);
+                    if cmd {
+                        h.key_press_modifiers(egui::Modifiers::COMMAND, k);
+                    } else {
+                        h.key_press(k);
+                    }
                     settle(&mut h, 0.3);
                 }
                 "type" => {

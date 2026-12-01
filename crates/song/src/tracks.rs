@@ -298,10 +298,72 @@ pub enum Shape {
 /// One setting moving over a section: `level` (dB), `pan` (-1..1), `send:<bus>` (dB), `fx:<name>` (the block's
 /// slider), `fx:<name>.<option>` (an option in its own unit) or `sound:<control>` (a control of the track's Faust
 /// instrument).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Curve {
     pub param: String,
+    #[serde(default)]
     pub points: Vec<Point>,
+    /// Wobbles in time with the song; inside an lfo's stretch it wins over the points.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lfos: Vec<Lfo>,
+}
+
+/// A setting going up and down in time with the song from `from` to `to` (ticks in the section, like points),
+/// one cycle every `every` ticks (`TPQ / 2` is an eighth note), between `lo` and `hi`. Cycles count from the
+/// section's start, so they stay on the beat; `phase` (0..1) moves where in the cycle the section starts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Lfo {
+    pub from: i64,
+    pub to: i64,
+    pub every: i64,
+    #[serde(default)]
+    pub shape: LfoShape,
+    pub lo: f32,
+    pub hi: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub phase: f32,
+}
+
+/// How an lfo moves through one cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LfoShape {
+    /// Smooth, starting at `lo`, at `hi` half way.
+    Sine,
+    /// Straight up from `lo` to `hi` half way, straight back down.
+    #[default]
+    Tri,
+    /// Falls: jumps to `hi`, slides down to `lo`.
+    Saw,
+    /// Rises: slides up from `lo`, drops back.
+    Ramp,
+    /// `hi` for the first half, `lo` for the second.
+    Square,
+}
+
+impl Lfo {
+    /// The value at `tick` (in the section), whether or not it is inside the lfo's stretch.
+    pub fn value_at(&self, tick: f64) -> f32 {
+        let x = (tick / self.every.max(1) as f64 + self.phase as f64).rem_euclid(1.0);
+        let u = match self.shape {
+            LfoShape::Sine => 0.5 - 0.5 * (std::f64::consts::TAU * x).cos(),
+            LfoShape::Tri => 1.0 - (2.0 * x - 1.0).abs(),
+            LfoShape::Saw => 1.0 - x,
+            LfoShape::Ramp => x,
+            LfoShape::Square => {
+                if x < 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        };
+        self.lo + (self.hi - self.lo) * u as f32
+    }
+
+    pub fn covers(&self, tick: f64) -> bool {
+        tick >= self.from as f64 && tick < self.to as f64
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -335,7 +397,11 @@ impl<'de> Deserialize<'de> for Point {
 
 impl Curve {
     /// The value at `tick`; before the first point it holds the first value, after the last the last.
+    /// Inside an lfo's stretch the lfo gives the value. A curve with only lfos has no value outside them.
     pub fn value_at(&self, tick: f64) -> Option<f32> {
+        if let Some(l) = self.lfos.iter().rev().find(|l| l.covers(tick)) {
+            return Some(l.value_at(tick));
+        }
         let p = &self.points;
         let first = p.first()?;
         if tick <= first.at as f64 {
@@ -489,6 +555,36 @@ pub fn next_track_id(tracks: &[Track]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lfos_wobble_in_time_and_win_over_points() {
+        let cv: Curve = serde_json::from_str(
+            r#"{"param":"fx:filter.cutoff","points":[[0,100]],"lfos":[{"from":960,"to":2880,"every":480,"shape":"tri","lo":200,"hi":1000}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cv.value_at(0.0), Some(100.0));
+        assert_eq!(cv.value_at(2880.0), Some(100.0));
+        // Cycles count from the section's start: tick 960 is the start of a cycle.
+        assert_eq!(cv.value_at(960.0), Some(200.0));
+        assert_eq!(cv.value_at(960.0 + 240.0), Some(1000.0));
+        assert_eq!(cv.value_at(960.0 + 120.0), Some(600.0));
+        assert_eq!(cv.value_at(1440.0), Some(200.0));
+        let back: Curve = serde_json::from_str(&serde_json::to_string(&cv).unwrap()).unwrap();
+        assert_eq!(back, cv);
+        assert!(!serde_json::to_string(&Curve { param: "pan".into(), points: vec![], lfos: vec![] }).unwrap().contains("lfos"));
+
+        let l = |shape, phase| Lfo { from: 0, to: 9600, every: 960, shape, lo: 0.0, hi: 1.0, phase };
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(near(l(LfoShape::Sine, 0.0).value_at(0.0), 0.0) && near(l(LfoShape::Sine, 0.0).value_at(480.0), 1.0) && near(l(LfoShape::Sine, 0.0).value_at(240.0), 0.5));
+        assert!(near(l(LfoShape::Saw, 0.0).value_at(0.0), 1.0) && near(l(LfoShape::Saw, 0.0).value_at(720.0), 0.25));
+        assert!(near(l(LfoShape::Ramp, 0.0).value_at(0.0), 0.0) && near(l(LfoShape::Ramp, 0.0).value_at(720.0), 0.75));
+        assert!(near(l(LfoShape::Square, 0.0).value_at(100.0), 1.0) && near(l(LfoShape::Square, 0.0).value_at(500.0), 0.0));
+        assert!(near(l(LfoShape::Ramp, 0.25).value_at(0.0), 0.25) && near(l(LfoShape::Ramp, 0.0).value_at(-240.0), 0.75));
+        // A curve with only a wobble has no value outside it.
+        let only = Curve { param: "pan".into(), points: vec![], lfos: vec![Lfo { from: 0, to: 960, every: 480, shape: LfoShape::Sine, lo: -1.0, hi: 1.0, phase: 0.0 }] };
+        assert_eq!(only.value_at(960.0), None);
+        assert!(serde_json::from_str::<Curve>(r#"{"param":"pan","lfos":[{"from":0,"to":960,"every":480,"shape":"wiggle","lo":0,"hi":1}]}"#).unwrap_err().to_string().contains("sine"));
+    }
 
     #[test]
     fn notes_and_points_read_and_write_as_arrays() {

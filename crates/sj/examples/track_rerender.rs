@@ -131,7 +131,37 @@ fn song(dir: &Path) -> Song {
     Song { title: "bench".into(), key: "Am".into(), seed: 7, sections, order, tracks, buses, dir: Some(dir.to_path_buf()), ..Default::default() }
 }
 
+/// PROJECT=<folder.sj> TRACK=<name>: the window's whole-song path on a real project, cold, unchanged, then one
+/// note of TRACK moved (three times, each a different note).
+fn project(p: &std::path::Path) {
+    let s = song::store::load(p).unwrap().expect("no song in the project");
+    let perf = song::perform(&s).unwrap();
+    println!("song: {:.0} s, {} tracks, {} buses", perf.total_s, s.tracks.len(), s.buses.len());
+    let d2 = p.to_path_buf();
+    let resolve = move |id: &str| sj::song_tools::track_block(&d2, id);
+    let window_path = |s: &Song| {
+        let t1 = Instant::now();
+        let perf = song::perform(s).unwrap();
+        let mut stems = song::render::stems(s, &perf, render::RATE).unwrap();
+        song::render::add_tracks(s, &perf, &mut stems, Some(&resolve)).unwrap();
+        t1.elapsed().as_secs_f64()
+    };
+    println!("cold                 {:>6.2} s", window_path(&s));
+    println!("nothing changed      {:>6.2} s", window_path(&s));
+    let name = std::env::var("TRACK").unwrap_or_else(|_| "Organ Bass".into());
+    let mut cur = s.clone();
+    for i in 0..3 {
+        let t = cur.tracks.iter_mut().find(|t| t.name == name || t.id == name).expect("no such track");
+        let c = t.parts.values_mut().flat_map(|v| v.iter_mut()).filter_map(|c| if let Clip::Notes(n) = c { Some(n) } else { None }).find(|n| n.notes.len() > i).expect("no notes");
+        c.notes[i].vel = c.notes[i].vel.saturating_sub(17).max(1);
+        println!("one note of {name} #{i} {:>6.2} s", window_path(&cur));
+    }
+}
+
 fn main() {
+    if let Some(p) = std::env::var_os("PROJECT") {
+        return project(std::path::Path::new(&p));
+    }
     let dir = std::env::args().nth(1).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("sj-track-rerender"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

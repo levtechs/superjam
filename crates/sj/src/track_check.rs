@@ -32,6 +32,23 @@ pub fn kit_dirs() -> Vec<PathBuf> {
 }
 
 /// The kits that ship with SuperJam (rows only matter here; their files are found by the renderer).
+/// Checks a ready-made block's option value from a change: a choice is its number (0, 1, ...), a knob stays in its
+/// range. Without this a slope of 24 would quietly become the last choice. Blocks made in the project pass as they are.
+pub fn option_value(block: &str, opt: &str, v: f32) -> Result<()> {
+    let Some(o) = crate::guide::recipe(block).and_then(|r| r.parsed().options.into_iter().find(|o| o.id == opt)) else { return Ok(()) };
+    if !o.choices.is_empty() {
+        if v.fract() != 0.0 || v < 0.0 || v as usize >= o.choices.len() {
+            let list: Vec<String> = o.choices.iter().enumerate().map(|(i, c)| format!("{i} = {c}")).collect();
+            bail!("block {block}: option {opt} is a choice by its number: {} (got {v})", list.join(", "));
+        }
+    } else if let (Some(lo), Some(hi)) = (o.min, o.max) {
+        if !(lo..=hi).contains(&v) {
+            bail!("block {block}: option {opt} runs from {lo} to {hi}{} (got {v})", if o.unit.is_empty() { String::new() } else { format!(" {}", o.unit) });
+        }
+    }
+    Ok(())
+}
+
 pub fn builtin_kits() -> Vec<KitDef> {
     let rows = |names: &[&str]| names.iter().map(|r| (r.to_string(), KitRow { file: String::new(), vel_amount: 1.0, ..Default::default() })).collect::<BTreeMap<_, _>>();
     let mut out = vec![KitDef { id: "naked-drums".into(), rows: rows(&NAKED_ROWS) }];
@@ -243,6 +260,7 @@ impl Checker {
                 if !opts.contains(k) {
                     bail!("{owner}: block {} has no option '{k}'.{}", f.block, if opts.is_empty() { " It has no options".to_string() } else { format!(" Options: {}", opts.join(", ")) });
                 }
+                option_value(&f.block, k, f.options[k]).map_err(|e| anyhow!("{owner}: {e}"))?;
             }
             let lo = self.slider_min(&f.block);
             if let Some(s) = f.slider {
@@ -259,8 +277,10 @@ impl Checker {
 
     fn check_curve(&self, owner: &str, c: &Curve, fx: &BTreeMap<String, (Vec<String>, f32)>, song: &Song, sec: &Section, sound: Option<&str>) -> Result<()> {
         let p = c.param.as_str();
+        // Every value the curve can take: its points and the lows and highs of its wobbles.
+        let vals: Vec<f32> = c.points.iter().map(|x| x.value).chain(c.lfos.iter().flat_map(|l| [l.lo, l.hi])).collect();
         let ok = if p == "level" || p == "pan" {
-            if p == "pan" && c.points.iter().any(|x| !(-1.0..=1.0).contains(&x.value)) {
+            if p == "pan" && vals.iter().any(|x| !(-1.0..=1.0).contains(x)) {
                 bail!("{owner}: pan runs from -1 (left) to 1 (right)");
             }
             true
@@ -281,7 +301,7 @@ impl Checker {
                 if !opts.contains(&o.to_string()) {
                     bail!("{owner}: block {name} has no option '{o}'.{}", if opts.is_empty() { " It has no options".to_string() } else { format!(" Options: {}", opts.join(", ")) });
                 }
-            } else if c.points.iter().any(|x| !(*lo..=1.0).contains(&x.value)) {
+            } else if vals.iter().any(|x| !(*lo..=1.0).contains(x)) {
                 bail!("{owner}: curve {p} moves the slider, which runs from {lo} to 1");
             }
             true
@@ -294,8 +314,8 @@ impl Checker {
                         if cs.is_empty() { "It has none a curve can move".to_string() } else { format!("Controls: {}", cs.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ")) }
                     )
                 };
-                if let Some(x) = c.points.iter().find(|x| !(k.min..=k.max).contains(&x.value)) {
-                    bail!("{owner}: {name}'s {ctl} runs from {} to {} (got {})", k.min, k.max, x.value);
+                if let Some(x) = vals.iter().find(|x| !(k.min..=k.max).contains(*x)) {
+                    bail!("{owner}: {name}'s {ctl} runs from {} to {} (got {})", k.min, k.max, x);
                 }
             }
             !ctl.trim().is_empty()
@@ -305,10 +325,24 @@ impl Checker {
         if !ok {
             bail!("{owner}: '{p}' is not a curve setting. Use level, pan, send:<bus>, fx:<block>, fx:<block>.<option> or sound:<control>");
         }
-        if c.points.is_empty() {
+        if c.points.is_empty() && c.lfos.is_empty() {
             bail!("{owner}: curve {p} has no points (give [] in set_curve to remove it)");
         }
         let lo = -(sec.bar_ticks() as i64);
+        for l in &c.lfos {
+            if l.every <= 0 {
+                bail!("{owner}: a wobble on curve {p} needs a cycle length above 0 (every, in ticks: {} is a beat)", song::model::TPQ);
+            }
+            if l.from >= l.to {
+                bail!("{owner}: a wobble on curve {p} starts at tick {} and must end after it (to {})", l.from, l.to);
+            }
+            if l.from < lo || l.to > sec.ticks() as i64 {
+                bail!("{owner}: a wobble on curve {p} runs from {} to {}, outside the section (0 to {})", l.from, l.to, sec.ticks());
+            }
+            if !(0.0..=1.0).contains(&l.phase) {
+                bail!("{owner}: a wobble's phase on curve {p} runs from 0 to 1 (got {})", l.phase);
+            }
+        }
         for w in c.points.windows(2) {
             if w[1].at < w[0].at {
                 bail!("{owner}: the points of curve {p} go in order of time");

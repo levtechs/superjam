@@ -39,6 +39,10 @@ pub const RECIPES: &[Recipe] = &[
     recipe!("limit"),
     recipe!("bitcrush"),
     recipe!("gate"),
+    recipe!("lowcut"),
+    recipe!("highcut"),
+    recipe!("bell"),
+    recipe!("shelf"),
 ];
 
 impl Recipe {

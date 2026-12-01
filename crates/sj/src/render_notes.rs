@@ -11,6 +11,59 @@ use serde_json::{json, Value};
 use song::Song;
 use song::Performance;
 
+/// The song as it was just before the safety limiter (its soft clip worked backwards).
+pub fn before_limiter(audio: &Stem) -> Stem {
+    const KNEE: f32 = 0.89;
+    let undo = |y: f32| -> f32 {
+        let a = y.abs();
+        if a <= KNEE {
+            return y;
+        }
+        let u = ((a - KNEE) / (1.0 - KNEE)).min(0.999_999) as f64;
+        let x = (KNEE as f64 + (1.0 - KNEE as f64) * u.atanh()) as f32;
+        x.copysign(y)
+    };
+    Stem { l: audio.l.iter().map(|y| undo(*y)).collect(), r: audio.r.iter().map(|y| undo(*y)).collect() }
+}
+
+/// How far apart the sections are in loudness before and after the safety limiter, and the pair whose gap
+/// the limiter closed the most. `secs` is (label, start_s, len_s). Returns a short text (empty when the
+/// limiter took less than 0.5 dB of difference) and the numbers.
+pub fn contrast(audio: &Stem, rate: u32, secs: &[(String, f64, f64)]) -> (String, Value) {
+    let pre = before_limiter(audio);
+    let lu = |s: &Stem, a: f64, l: f64| -> f32 {
+        let a0 = (a * rate as f64).round() as usize;
+        let a1 = ((a + l) * rate as f64).round() as usize;
+        let v = song::balance::lufs_of(s, rate, a0, a1);
+        if v.is_finite() { v } else { -120.0 }
+    };
+    let rows: Vec<(String, f32, f32)> = secs.iter().map(|(n, a, l)| (n.clone(), lu(&pre, *a, *l), lu(audio, *a, *l))).collect();
+    let data = json!(rows.iter().map(|(n, b, a)| json!({"section": n, "before_limiter_lufs": b, "after_lufs": a})).collect::<Vec<_>>());
+    let Some(top) = rows.iter().filter(|r| r.1 > -60.0).max_by(|x, y| x.1.total_cmp(&y.1)) else { return (String::new(), data) };
+    let worst = rows
+        .iter()
+        .filter(|r| r.0 != top.0 && r.1 > -60.0 && top.1 - r.1 > 0.5)
+        .map(|r| (r, (top.1 - r.1) - (top.2 - r.2)))
+        .max_by(|x, y| x.1.total_cmp(&y.1));
+    let Some((other, lost)) = worst else { return (String::new(), data) };
+    if lost < 0.5 {
+        return (String::new(), data);
+    }
+    let (most, _) = limiter(audio, rate);
+    let pinned = if most > 4.4 { " (it was working at its limit, so the real difference is likely larger)" } else { "" };
+    let text = format!(
+        "\nContrast: {} is {:.1} dB louder than {} before the safety limiter, {:.1} dB after: the limiter took {:.1} dB of the difference{pinned}. To keep it, lower the master level (set_bus master level_db) by about {:.0} dB so the limiter lets go, or bring the loudest tracks in {} down rather than the rest up.\n",
+        top.0,
+        top.1 - other.1,
+        other.0,
+        top.2 - other.2,
+        lost,
+        most.max(lost).max(1.0).ceil(),
+        top.0
+    );
+    (text, data)
+}
+
 /// The safety limiter at the very end is a soft clip that remembers nothing, so the level before it can be
 /// worked out from the level after it. Returns the most it took off (dB) and for how long it took off more
 /// than half a dB (seconds).

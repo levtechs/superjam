@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::Section;
-use crate::tracks::{KitRow, Point, Shape, Zone};
+use crate::tracks::{KitRow, Lfo, LfoShape, Point, Shape, Zone};
 
 const R: u32 = 48_000;
 
@@ -223,7 +223,7 @@ fn level_curve_pan_and_mute() {
     let d = tmp("curve");
     let mut s = song(&d, 1);
     let mut t = track("t1", "", vec![dc(&d)]);
-    t.curves.insert("a".into(), vec![Curve { param: "level".into(), points: vec![Point { at: 0, value: 0.0, shape: Shape::Lin }, Point { at: 1920, value: -12.0, shape: Shape::Lin }] }]);
+    t.curves.insert("a".into(), vec![Curve { param: "level".into(), points: vec![Point { at: 0, value: 0.0, shape: Shape::Lin }, Point { at: 1920, value: -12.0, shape: Shape::Lin }], lfos: vec![] }]);
     s.tracks.push(t);
     let l = mix(&s).stereo.l;
     assert!((l[100] - 0.5).abs() < 3e-3);
@@ -383,7 +383,7 @@ fn sound_curves_move_a_synth_control() {
     let mut s = song(&d, 1);
     s.tracks.push(track("t1", "wobble", vec![notes("n", vec![note(0, 3840, Key::Pitch(40), 100)])]));
     let still = mix(&s).stereo;
-    let curve = Curve { param: format!("sound:{}", ctl.name), points: vec![Point { at: 0, value: ctl.min, shape: Shape::Lin }, Point { at: 3840, value: ctl.max, shape: Shape::Lin }] };
+    let curve = Curve { param: format!("sound:{}", ctl.name), points: vec![Point { at: 0, value: ctl.min, shape: Shape::Lin }, Point { at: 3840, value: ctl.max, shape: Shape::Lin }], lfos: vec![] };
     s.tracks[0].curves.insert("a".into(), vec![curve]);
     let moved = mix(&s);
     assert!(moved.notes.is_empty(), "{:?}", moved.notes);
@@ -392,7 +392,7 @@ fn sound_curves_move_a_synth_control() {
     // A kit has no controls: the curve is left out with a note, the sound stays.
     let mut k = song(&d, 1);
     let mut t = track("t2", "kit:naked-drums", vec![notes("n", vec![note(0, 240, Key::Row("BD".into()), 100)])]);
-    t.curves.insert("a".into(), vec![Curve { param: "sound:cutoff".into(), points: vec![Point { at: 0, value: 1.0, shape: Shape::Lin }] }]);
+    t.curves.insert("a".into(), vec![Curve { param: "sound:cutoff".into(), points: vec![Point { at: 0, value: 1.0, shape: Shape::Lin }], lfos: vec![] }]);
     k.tracks.push(t);
     let m = mix(&k);
     assert!(m.notes.iter().any(|n| n.contains("only a synth")), "{:?}", m.notes);
@@ -548,5 +548,95 @@ fn blocks_run_in_pieces_that_match_one_long_run_and_only_changed_pieces_run_agai
     let c = go(&s);
     assert_eq!(runs() - before, 1);
     assert_eq!(c.stereo.l[20 * R as usize], b.stereo.l[20 * R as usize]);
-    assert!(c.stereo.l[38 * R as usize].abs() < b.stereo.l[38 * R as usize].abs() + 1e-6);
+    let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    // The quieter clip plays from 35 s for one second over the long one; after it the sound is as before.
+    let (q, after) = ((35.2 * R as f64) as usize..(35.8 * R as f64) as usize, 38 * R as usize..39 * R as usize);
+    assert!(rms(&c.stereo.l[q.clone()]) < rms(&b.stereo.l[q]) * 0.9);
+    assert!((rms(&c.stereo.l[after.clone()]) - rms(&b.stereo.l[after])).abs() < 1e-3);
+}
+
+fn filter_block() -> BlockDef {
+    let dir = tmp("filter-block");
+    let c = pedal::faust::compile(
+        r#"import("stdfaust.lib");
+process = fi.lowpass(2, hslider("cutoff", 200, 50, 12000, 1));"#,
+        "filter",
+        &dir,
+    )
+    .unwrap_or_else(|e| panic!("the filter did not compile: {}", e.message));
+    let m: pedal::manifest::Manifest = serde_json::from_str(
+        r#"{"id":"filter","name":"Filter","description":"A low pass.","target":"guitar","match_loudness":false,
+            "slider":{},"params":[{"param":"cutoff","points":[[0,100],[1,8000]]}]}"#,
+    )
+    .unwrap();
+    BlockDef::from_parts(m, &c).unwrap()
+}
+
+/// The strongest repeat of how loud `x` is (in 1 ms windows), in seconds, looked for between `lo_s` and `hi_s`.
+fn wobble_period(x: &[f32], lo_s: f64, hi_s: f64) -> (f64, f32) {
+    let w = R as usize / 1000;
+    let env: Vec<f32> = x.chunks(w).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt()).collect();
+    let mean = env.iter().sum::<f32>() / env.len() as f32;
+    let e: Vec<f32> = env.iter().map(|v| v - mean).collect();
+    let corr = |lag: usize| e.iter().zip(&e[lag..]).map(|(a, b)| a * b).sum::<f32>() / (e.len() - lag) as f32;
+    let zero = corr(0);
+    let (lag, c) = ((lo_s * 1000.0) as usize..=(hi_s * 1000.0) as usize).map(|l| (l, corr(l))).fold((0, f32::MIN), |a, b| if b.1 > a.1 { b } else { a });
+    (lag as f64 / 1000.0, c / zero)
+}
+
+#[test]
+fn an_lfo_wobbles_a_filter_in_time_with_the_song() {
+    let _one_at_a_time = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let d = tmp("lfo-filter");
+    // Noise, so the filter's opening shows as loudness.
+    let mut seed = 1u32;
+    let noise: Vec<f32> = (0..12 * R as usize)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        })
+        .collect();
+    wav(&d.join("noise.wav"), &noise);
+    let def = filter_block();
+    let resolve = move |_: &str| -> Result<(BlockDef, String)> { Ok((def.clone(), "filter-1".into())) };
+    // (tempo, ticks a cycle, cycle in seconds): 1/8 and 1/16 at 120, 1/32 at 175.
+    for (tempo, every, shape) in [(120.0, 480, LfoShape::Tri), (120.0, 240, LfoShape::Sine), (175.0, 120, LfoShape::Tri)] {
+        let mut s = song(&d, 4);
+        s.sections[0].tempo = tempo;
+        let mut t = track("t", "", vec![Clip::Audio(audio("n", "noise.wav"))]);
+        t.fx.push(Fx { block: "filter".into(), slider: Some(0.5), ..Default::default() });
+        let lfo = Lfo { from: 0, to: 4 * 4 * 960, every, shape, lo: 0.02, hi: 1.0, phase: 0.0 };
+        t.curves.insert("a".into(), vec![Curve { param: "fx:filter".into(), points: vec![], lfos: vec![lfo] }]);
+        s.tracks.push(t);
+        let perf = crate::perform::perform(&s).unwrap();
+        let m = render(&s, &perf, R, Some(&resolve)).unwrap().unwrap();
+        let cycle = every as f64 / 960.0 * 60.0 / tempo;
+        let body = &m.stereo.l[R as usize / 2..(perf.placed[0].len_s * R as f64) as usize - R as usize / 2];
+        let (found, strength) = wobble_period(body, cycle * 0.6, cycle * 1.4);
+        assert!((found - cycle).abs() < 0.0015 + cycle * 0.02, "{tempo} bpm every {every}: repeats every {found:.4} s, the cycle is {cycle:.4} s");
+        assert!(strength > 0.5, "{tempo} bpm every {every}: the wobble is weak ({strength:.2})");
+        // How loud it gets moves a lot: the filter really opens and closes.
+        let w = R as usize / 1000;
+        let env: Vec<f32> = body.chunks(w).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt()).collect();
+        let (lo, hi) = env.iter().fold((f32::MAX, 0f32), |a, v| (a.0.min(*v), a.1.max(*v)));
+        assert!(hi > lo * 3.0, "{tempo} bpm every {every}: loudness only moves from {lo} to {hi}");
+    }
+}
+
+#[test]
+fn an_lfo_on_level_moves_without_steps() {
+    let d = tmp("lfo-level");
+    wav(&d.join("tone.wav"), &vec![0.5; 8 * R as usize]);
+    let mut s = song(&d, 2);
+    let mut t = track("t", "", vec![Clip::Audio(audio("c", "tone.wav"))]);
+    let lfo = Lfo { from: 0, to: 2 * 4 * 960, every: 240, shape: LfoShape::Tri, lo: -24.0, hi: 0.0, phase: 0.0 };
+    t.curves.insert("a".into(), vec![Curve { param: "level".into(), points: vec![], lfos: vec![lfo] }]);
+    s.tracks.push(t);
+    let m = mix(&s);
+    let x = &m.stereo.l[R as usize / 4..3 * R as usize];
+    let (found, _) = wobble_period(x, 0.08, 0.18);
+    assert!((found - 0.125).abs() < 0.002, "repeats every {found}");
+    // No jumps bigger than a straight ramp would make: the gain moves at most 24 dB in 1/32 of a second.
+    let biggest = x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+    assert!(biggest < 0.003, "a step of {biggest}");
 }

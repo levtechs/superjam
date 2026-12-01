@@ -85,6 +85,7 @@ number. `role` (drums, bass, guitar, keys, lead, voice, fx; anything else gives 
 | `t.audio(pos, file, start, length, gain_db, fade_in, fade_out, semitones, bpm, reverse, speed=(a, b), loop_bars)` | A piece of a recording |
 | `t.fx(block, slider, **options)`, `t.send(bus, db)`, `t.duck(by=track, depth, release)` | Effects, sends, ducking |
 | `t.curve(param).set(pos, v)` / `.ramp(start, end, from, to, "lin"|"exp")` | Change over time |
+| `t.curve(param).lfo(start, end, every="1/8", shape="tri", lo, hi, phase=0)` | Wobble in time with the song |
 | `t.clear(section)` | Empty the track in that section (before writing it again) |
 | `t.set(level_db=, pan=, sound=, out=, fx=[...], sends={bus: db}, ...)` | Change settings; `fx=` replaces the chain |
 
@@ -105,6 +106,17 @@ swell into a drop, place it so it ends on the downbeat. Use `sj.slices` for chop
 between real fader values like -20 to -8, not offsets), `pan`, `send:<bus>`, `fx:<block>` (its slider), `fx:<block>.<option>`,
 `sound:<control>` (a control of a synth, e.g. `sound:cutoff`). A ramp across sections is split for you.
 
+**Wobbles (lfo).** `.lfo(start, end, every, shape, lo, hi)` moves any curve param up and down in time: `every` is a
+length (`"1/16"`, `"1/8t"`, `"1 bar"`, beats), `shape` is sine, tri, saw (falls), ramp (rises) or square. Cycles
+count from each section's start, so they stay on the beat; inside the lfo it wins over points. A wobble bass:
+
+```python
+wob = song.track("Wob", sound="supersaw", fx=[sj.fx("filter", 0.6, mode=0)])
+wob.note(sj.at("drop-1", 1), "F#1", len="4 bars")
+wob.curve("fx:filter.cutoff").lfo(sj.at("drop-1", 1), sj.at("drop-1", 5), every="1/8", lo=150, hi=2500)
+wob.curve("fx:filter.cutoff").lfo(sj.at("drop-1", 5), sj.at("drop-1", 9), every="1/16t", shape="sine", lo=150, hi=4000)
+```
+
 **Buses.** `song.bus(name, fx=[...], level_db=, out=)` makes a return or a group; `t.send(bus, db)` feeds a return,
 `t.set(out=bus)` routes a track through a group.
 
@@ -113,7 +125,7 @@ through (the same blocks as tracks; they arrive as drafts the person keeps or no
 put there before, the person's own master blocks stay). SuperJam's own safety limiter still sits after it, and
 `render()` says how many dB it took off and for how long.
 
-**Movement blocks.** The slider is the amount (`fx:<block>` moves it, 0 is off); each option can be a curve
+**Movement and EQ blocks.** The slider is the amount (`fx:<block>` moves it, 0 is off); each option can be a curve
 `fx:<block>.<option>`:
 
 | Block | Slider | Options |
@@ -126,6 +138,13 @@ put there before, the person's own master blocks stay). SuperJam's own safety li
 | `limit` | louder | `ceiling` -6-0 dB, `release` 20-600 ms |
 | `bitcrush` | more crushed | `bits` 2-16, `rate` 500-48000 Hz |
 | `gate` | choppier | `step` 20-1000 ms, `duty` 0.1-0.9 |
+| `lowcut` | more cut (1 = cut exactly at `freq`) | `freq` 20-1000 Hz (-3 dB there), `slope` 0 = 12 / 1 = 24 / 2 = 48 dB per octave |
+| `highcut` | more cut (1 = cut exactly at `freq`) | `freq` 1000-20000 Hz (-3 dB there), `slope` 0 = 12 / 1 = 24 / 2 = 48 dB per octave (a little steeper near the top) |
+| `bell` | two-way: -1 = -12 dB, 1 = +12 dB | `freq` 30-16000 Hz (the centre), `q` 0.3-8 (higher is narrower) |
+| `shelf` | two-way: -1 = -12 dB, 1 = +12 dB | `freq` 30-16000 Hz (half the gain there), `kind` 0 = low / 1 = high |
+
+A choice is given by its number (`slope=2` for 48 dB per octave); a wrong number or an option out of its range is
+refused with the list. A clean high-pass on a kick or vocal: `sj.fx("lowcut", 1, freq=40, slope=2)`.
 
 For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for a fade in or out of the effect, move
 `fx:filter`. A reverb return is a bus with `reverb` at slider 1 and tracks sending to it.
@@ -165,5 +184,10 @@ For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for 
 - Render WAVs: SuperJam keeps the last 3 automatic renders. To keep one for your own analysis, name it:
   `song.render(name="check-2")` keeps `<project>/renders/check-2.wav`. Before writing your own analysis, try
   `sj call measure_tracks` (loudness per track and section, bands, what masks what).
+- `sj call measure_tracks '{"by":"bar","section":["drop-1"],"tracks":["Kick","Sub"]}'`: loudness per bar per track.
+- `sj call measure_tracks '{"bands":"low","section":"drop-1"}'`: the low end in 1/3 octaves (25-250 Hz) per track and
+  which tracks fill the same band ("Kick and Sub both fill 40-63 Hz in drop-1").
+- `song.render()` also says when the safety limiter squeezed your loudest section toward the others (contrast before
+  and after the limiter) and how much to lower the master.
 
 Errors come back as `superjam.SuperJamError` with SuperJam's own words; nothing is half applied.

@@ -570,15 +570,17 @@ fn note_chunk(c: &NoteClip, curves: &[Curve], snd: &Sound, p: &Placed, ctx: &Ctx
 }
 
 /// The `sound:<control>` curves of one section as control moves in seconds from the chunk's start (which is
-/// `first` ticks from the section's start), read every 10 ms so that step and curved shapes come through.
+/// `first` ticks from the section's start), read every 10 ms (every 64 frames with an lfo) so that step and
+/// curved shapes come through.
 fn sound_moves(curves: &[Curve], p: &Placed, first: i64, end_s: f64) -> Vec<inst::Move> {
     let mut out = Vec::new();
     for c in curves {
         let Some(control) = c.param.strip_prefix("sound:") else { continue };
-        if c.points.is_empty() {
+        if c.points.is_empty() && c.lfos.is_empty() {
             continue;
         }
-        let step = 0.01;
+        // A wobble needs many readings a cycle (a 1/32 at 175 is 43 ms): every 64 frames at 48 kHz.
+        let step = if c.lfos.is_empty() { 0.01 } else { BLOCK as f64 / 48_000.0 };
         let n = (end_s / step).ceil() as usize + 1;
         let ticks_per_s = p.tempo / 60.0 * TPQ as f64;
         let points = (0..n).filter_map(|i| {
@@ -808,9 +810,12 @@ fn pieces(ctx: &Ctx) -> Vec<(usize, usize)> {
 /// Pieces the blocks have run on, since the program started (for tests).
 pub(crate) static FX_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn fx_pieces() -> &'static Mutex<Lru<Arc<Stem>>> {
-    static C: OnceLock<Mutex<Lru<Arc<Stem>>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(Lru::new(192 << 20)))
+/// A bus's pieces after its blocks: each piece's length and its sound (`None` when silent).
+type BusPiece = Arc<(usize, Option<Body>)>;
+
+fn fx_pieces() -> &'static Mutex<Lru<BusPiece>> {
+    static C: OnceLock<Mutex<Lru<BusPiece>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(Lru::new(512 << 20)))
 }
 
 struct FxSpec {
@@ -884,7 +889,9 @@ fn run_blocks(specs: &[FxSpec], curves: &BTreeMap<String, Vec<Curve>>, moving: b
                         }
                     }
                 }
-                if first {
+                // A wobble moves faster than the slider's smoothing would follow: jump to each reading
+                // (64 frames apart, so it moves in small steps rather than lagging behind).
+                if first || curves.get(&p.id).is_some_and(|cs| cs.iter().any(|c| !c.lfos.is_empty() && c.param == format!("fx:{label}"))) {
                     b.snap();
                 }
             }
@@ -964,16 +971,15 @@ fn run_fx(st: &mut Stem, fx: &[Fx], curves: &BTreeMap<String, Vec<Curve>>, ctx: 
     let xf = (XF_S * r) as usize;
     let base = hash_of(&[&json(&fx.iter().filter(|f| !f.bypass).collect::<Vec<_>>()), &stamps, &ctx.rate, &n]);
     let ps = pieces(ctx);
-    let keys: Vec<u64> = ps
-        .iter()
-        .map(|&(a, b)| {
-            let s0 = a.saturating_sub(pre);
-            let e = (b + xf).min(n);
-            let nr: Vec<_> = near(ctx, curves, s0, e).into_iter().map(|(id, st, tp, cs)| (id, st, tp, cs.map(|v| v.iter().filter(|c| c.param.starts_with("fx:")).collect::<Vec<_>>()))).collect();
-            hash_of(&[&base, &a, &b, &json(&nr), &audio_hash(&st.l[s0..e], &st.r[s0..e])])
-        })
-        .collect();
-    let cached: Vec<Option<Arc<Stem>>> = {
+    let inp: &Stem = st;
+    let keys: Vec<u64> = on_threads(ps.len(), |i| {
+        let (a, b) = ps[i];
+        let s0 = a.saturating_sub(pre);
+        let e = (b + xf).min(n);
+        let nr: Vec<_> = near(ctx, curves, s0, e).into_iter().map(|(id, st, tp, cs)| (id, st, tp, cs.map(|v| v.iter().filter(|c| c.param.starts_with("fx:")).collect::<Vec<_>>()))).collect();
+        hash_of(&[&base, &a, &b, &json(&nr), &audio_hash(&inp.l[s0..e], &inp.r[s0..e])])
+    });
+    let cached: Vec<Option<BusPiece>> = {
         let mut c = fx_pieces().lock().unwrap();
         keys.iter().map(|k| c.get(*k)).collect()
     };
@@ -993,12 +999,23 @@ fn run_fx(st: &mut Stem, fx: &[Fx], curves: &BTreeMap<String, Vec<Curve>>, ctx: 
         let mut c = fx_pieces().lock().unwrap();
         for (j, res) in made.into_iter().enumerate() {
             let i = missing[j];
-            let piece = Arc::new(res?);
-            c.put(keys[i], piece.clone(), (piece.l.len() + piece.r.len()) * 4);
+            let res = res?;
+            let len = res.l.len();
+            let piece = Arc::new((len, Body::of(&res.l, &res.r)));
+            c.put(keys[i], piece.clone(), piece.1.as_ref().map_or(64, |b| b.bytes()));
             got[i] = Some(piece);
         }
     }
-    let got: Vec<Arc<Stem>> = got.into_iter().map(|g| g.expect("every piece is made")).collect();
+    // One piece read back at a time (what plays is what is kept, made now or before).
+    let got: Vec<BusPiece> = got.into_iter().map(|g| g.expect("every piece is made")).collect();
+    let got: Vec<Arc<Stem>> = on_threads(got.len(), |i| {
+        let g = &got[i];
+        let mut s = Stem { l: vec![0.0; g.0], r: vec![0.0; g.0] };
+        if let Some(b) = &g.1 {
+            b.write(&mut s.l, &mut s.r);
+        }
+        Arc::new(s)
+    });
     assemble(st, &ps, &got, xf);
     Ok(())
 }
@@ -1108,22 +1125,37 @@ struct Last {
     bodies: Vec<Option<Arc<Body>>>,
 }
 
-/// One piece's stretch of a track, kept as one channel when both sides are the same.
+/// One piece's stretch of sound as kept between renders: 16 bits a sample against the piece's own peak (the error
+/// is 96 dB under that peak, as on a CD), one channel when both sides are the same. What is played is always read
+/// back from this, so a piece sounds the same whether it was just made or kept from before.
 struct Body {
-    l: Vec<f32>,
+    scale: f32,
+    l: Vec<i16>,
     /// `None`: the same as `l`.
-    r: Option<Vec<f32>>,
+    r: Option<Vec<i16>>,
 }
 
 impl Body {
     fn of(l: &[f32], r: &[f32]) -> Option<Body> {
-        if l.iter().chain(r).all(|&x| x == 0.0) {
+        let peak = l.iter().chain(r).fold(0f32, |m, v| m.max(v.abs()));
+        if peak == 0.0 || !peak.is_finite() {
             return None;
         }
-        Some(Body { l: l.to_vec(), r: if l == r { None } else { Some(r.to_vec()) } })
+        let scale = peak / 32767.0;
+        let q = |s: &[f32]| s.iter().map(|v| (v / scale).round().clamp(-32767.0, 32767.0) as i16).collect::<Vec<i16>>();
+        Some(Body { scale, l: q(l), r: if l == r { None } else { Some(q(r)) } })
+    }
+    fn len(&self) -> usize {
+        self.l.len()
+    }
+    /// Writes the piece over `l` and `r` (as long as the shorter).
+    fn write(&self, l: &mut [f32], r: &mut [f32]) {
+        let s = self.scale;
+        l.iter_mut().zip(&self.l).for_each(|(d, v)| *d = *v as f32 * s);
+        r.iter_mut().zip(self.r.as_ref().unwrap_or(&self.l)).for_each(|(d, v)| *d = *v as f32 * s);
     }
     fn bytes(&self) -> usize {
-        (self.l.len() + self.r.as_ref().map_or(0, |r| r.len())) * 4
+        (self.l.len() + self.r.as_ref().map_or(0, |r| r.len())) * 2
     }
 }
 
@@ -1342,8 +1374,7 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Posted>
             None => {
                 let l = last.as_ref().expect("a piece not made comes from the last render");
                 if let Some(bd) = &l.bodies[i] {
-                    st.l[a..a + bd.l.len()].copy_from_slice(&bd.l);
-                    st.r[a..a + bd.l.len()].copy_from_slice(bd.r.as_ref().unwrap_or(&bd.l));
+                    bd.write(&mut st.l[a..a + bd.len()], &mut st.r[a..a + bd.len()]);
                 }
                 heads.push(l.heads[i].clone());
                 tails.push(l.tails[i].clone());
@@ -1383,6 +1414,12 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Posted>
             }
         })
         .collect();
+    // What plays is what is kept: a piece made now is read back from its kept form too.
+    for (i, &(a, b)) in ps.iter().enumerate() {
+        if let (Some(bd), true) = (&bodies[i], last.is_none() || missing.contains(&i) || (i > 0 && missing.contains(&(i - 1)))) {
+            bd.write(&mut st.l[a..b], &mut st.r[a..b]);
+        }
+    }
     let sounding: Vec<(usize, usize)> = ps.iter().zip(&bodies).filter(|(_, b)| b.is_some()).map(|(&p, _)| p).fold(Vec::new(), |mut v: Vec<(usize, usize)>, (a, b)| {
         match v.last_mut() {
             Some(l) if l.1 == a => l.1 = b,
@@ -1455,7 +1492,12 @@ fn send_gain(curves: &BTreeMap<String, Vec<Curve>>, bus: &str, fixed_db: f32, ct
         let len = (ctx.frames - at).min(BLOCK);
         let (p, tick) = ctx.at(at);
         let g = db(curve_value(curves, &param, p, tick).unwrap_or(fixed_db));
-        v[at..at + len].fill(g);
+        let (p1, tick1) = ctx.at((at + BLOCK).min(ctx.frames - 1));
+        let g1 = db(curve_value(curves, &param, p1, tick1).unwrap_or(fixed_db));
+        // A straight line to the next reading, so a wobbling send has no steps.
+        for (j, x) in v[at..at + len].iter_mut().enumerate() {
+            *x = g + (g1 - g) * j as f32 / BLOCK as f32;
+        }
         at += len;
     }
     Ok(v)
@@ -1657,7 +1699,9 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
             Some(j) if b.out != "master" => add_scaled(inputs[j].get_or_insert_with(empty), &st, &Err(1.0)),
             _ => add_scaled(&mut master, &st, &Err(1.0)),
         }
-        bus_out.push((b.name.clone(), Arc::new(st)));
+        if keep {
+            bus_out.push((b.name.clone(), Arc::new(st)));
+        }
     }
     let mut ducks: Vec<DuckMeter> = song.tracks.iter().filter_map(|t| duck_meter(&t.id, false, t.duck.as_ref()?, &ctx)).collect();
     ducks.extend(song.buses.iter().filter_map(|b| duck_meter(&b.name, true, b.duck.as_ref()?, &ctx)));

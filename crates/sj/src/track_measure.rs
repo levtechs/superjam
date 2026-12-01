@@ -20,10 +20,13 @@ const NEAR_DB: f32 = 6.0;
 pub fn defs() -> Vec<ToolDef> {
     vec![ToolDef {
         name: "measure_tracks",
-        description: "Renders the song's own tracks in memory (no file) and measures each track in each section: loudness (LUFS over the section), peak, crest (peak over average, dB), width (0 mono, 1 wide) and six bands (sub <60 Hz, low 60-250, low-mid 250-1k, mid 1-4k, high 4-10k, air >10k) in dB against the track's own mean band. Then lists clashes: two tracks loud in the same band in the same section, with the usual fix. Measures the first time each section plays. Use it instead of your own analysis loop.",
+        description: "Renders the song's own tracks in memory (no file) and measures each track in each section: loudness (LUFS over the section), peak, crest (peak over average, dB), width (0 mono, 1 wide) and six bands (sub <60 Hz, low 60-250, low-mid 250-1k, mid 1-4k, high 4-10k, air >10k) in dB against the track's own mean band. Then lists clashes: two tracks loud in the same band in the same section, with the usual fix. Short by default (detail: true for every number); by: \"bar\" gives loudness per bar, bands: \"low\" the low end in 1/3 octaves with who fills what. Measures the first time each section plays; naming sections or tracks renders less. Use it instead of your own analysis scripts.",
         schema: json!({"type": "object", "properties": {
             "section": {"description": "A section id or a list of them; all when left out."},
             "tracks": {"type": "array", "items": {"type": "string"}, "description": "Track names; all when left out."},
+            "by": {"type": "string", "enum": ["bar"], "description": "\"bar\": loudness of every bar of each track (LUFS), a table per section."},
+            "bands": {"type": "string", "enum": ["low"], "description": "\"low\": the low end in 1/3 octaves (25-250 Hz) per track and all together, and where two tracks both fill a band (kick against sub)."},
+            "detail": {"type": "boolean", "description": "Peak, crest, width and six bands for every track, and every clash. Left out: one line a section."},
             "as": {"type": "string", "description": "Your short name."}
         }}),
     }]
@@ -175,6 +178,125 @@ fn r1(x: f32) -> f64 {
     (x as f64 * 10.0).round() / 10.0
 }
 
+/// Runs `f` over `0..n` on every core, results in order.
+fn par<T: Send + Clone, F: Fn(usize) -> T + Sync>(n: usize, empty: T, f: F) -> Vec<T> {
+    let mut out = vec![empty; n];
+    if n == 0 {
+        return out;
+    }
+    let threads = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4).min(n);
+    let size = n.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for (ci, chunk) in out.chunks_mut(size).enumerate() {
+            let f = &f;
+            sc.spawn(move || {
+                for (k, slot) in chunk.iter_mut().enumerate() {
+                    *slot = f(ci * size + k);
+                }
+            });
+        }
+    });
+    out
+}
+
+/// The 1/3-octave bands of the low end, by their middle (Hz).
+pub const LOW: [f32; 11] = [25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0];
+/// A track fills a low band when it carries at least this share of what all the tracks put there.
+const FILL: f32 = 0.25;
+/// A low band matters when the song has this much in it, against its loudest low band in that section (dB).
+const MATTERS_DB: f32 = 15.0;
+
+fn hz(x: f32) -> String {
+    if x.fract() == 0.0 { format!("{x:.0}") } else { format!("{x:.1}") }
+}
+
+/// Power in each low band (one sixth of an octave either side of its middle), of the mid of `l`/`r`.
+fn low_bands(l: &[f32], r: &[f32], rate: u32) -> [f32; 11] {
+    let m: Vec<f32> = l.iter().zip(r).map(|(a, b)| 0.5 * (a + b)).collect();
+    let sp = spectrum(&m, rate);
+    let k = 2f32.powf(1.0 / 6.0);
+    LOW.map(|c| sp.band(c / k, c * k))
+}
+
+/// The ITU K-weighting filter (two biquads), so loudness per bar is in LUFS like the rest.
+struct KWeight {
+    b: [[f64; 3]; 2],
+    a: [[f64; 3]; 2],
+}
+
+impl KWeight {
+    fn new(rate: u32) -> Self {
+        let fs = rate as f64;
+        let (f0, g, q) = (1681.974450955533, 3.999843853973347, 0.7071752369554196);
+        let k = (std::f64::consts::PI * f0 / fs).tan();
+        let vh = 10f64.powf(g / 20.0);
+        let vb = vh.powf(0.4996667741545416);
+        let a0 = 1.0 + k / q + k * k;
+        let shelf_b = [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0];
+        let shelf_a = [1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0];
+        let (f0, q) = (38.13547087602444, 0.5003270373238773);
+        let k = (std::f64::consts::PI * f0 / fs).tan();
+        let d = 1.0 + k / q + k * k;
+        KWeight { b: [shelf_b, [1.0, -2.0, 1.0]], a: [shelf_a, [1.0, 2.0 * (k * k - 1.0) / d, (1.0 - k / q + k * k) / d]] }
+    }
+
+    /// Sum of squares of the weighted signal in each window of `win` samples.
+    fn energy(&self, x: &[f32], win: &[(usize, usize)]) -> Vec<f64> {
+        let mut y = Vec::with_capacity(x.len());
+        let mut s = [[0f64; 2]; 2];
+        for &v in x {
+            let mut u = v as f64;
+            for st in 0..2 {
+                let (b, a) = (&self.b[st], &self.a[st]);
+                let out = b[0] * u + s[st][0];
+                s[st][0] = b[1] * u - a[1] * out + s[st][1];
+                s[st][1] = b[2] * u - a[2] * out;
+                u = out;
+            }
+            y.push(u);
+        }
+        win.iter().map(|&(a, b)| y[a.min(y.len())..b.min(y.len())].iter().map(|v| v * v).sum()).collect()
+    }
+}
+
+/// Loudness of each bar of `l`/`r` (LUFS, not gated; -70 for silence). `bars` are sample ranges in the slice.
+fn bar_lufs(l: &[f32], r: &[f32], rate: u32, bars: &[(usize, usize)]) -> Vec<f32> {
+    let kw = KWeight::new(rate);
+    let (el, er) = (kw.energy(l, bars), kw.energy(r, bars));
+    bars.iter().zip(el.iter().zip(&er)).map(|(&(a, b), (x, y))| {
+        let n = b.saturating_sub(a).max(1) as f64;
+        let ms = (x + y) / n;
+        if ms < 1e-10 { -70.0 } else { (-0.691 + 10.0 * ms.log10()).max(-70.0) as f32 }
+    }).collect()
+}
+
+/// The song cut to what was asked: the order up to the last asked section (later ones cannot change it), and
+/// only the asked tracks with the tracks that duck them.
+fn trimmed(song: &Song, secs: Option<&BTreeSet<String>>, tracks: Option<&BTreeSet<String>>) -> Song {
+    let mut s = song.clone();
+    if let Some(w) = secs {
+        // Where the last asked section first plays; nothing after it is needed.
+        if let Some(end) = w.iter().filter_map(|id| s.order.iter().position(|x| x == id)).max() {
+            if end + 1 < s.order.len() {
+                s.order.truncate(end + 1);
+                s.ending = "stop".into();
+            }
+        }
+    }
+    if let Some(w) = tracks {
+        let mut keep: BTreeSet<String> = w.clone();
+        loop {
+            let more: Vec<String> = s.tracks.iter().filter(|t| keep.contains(&t.name)).filter_map(|t| t.duck.as_ref()).filter_map(|d| s.tracks.iter().find(|x| x.name == d.by || x.id == d.by)).map(|x| x.name.clone()).filter(|n| !keep.contains(n)).collect();
+            if more.is_empty() {
+                break;
+            }
+            keep.extend(more);
+        }
+        s.tracks.retain(|t| keep.contains(&t.name));
+    }
+    s
+}
+
 pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let t0 = std::time::Instant::now();
     let song = store::load(&ctx.session.dir)?.ok_or_else(|| anyhow!("there is no song yet. Start with set_song and set_section, or send a whole song with apply_song_change"))?;
@@ -183,6 +305,17 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     }
     let want_secs = names(a.get("section"));
     let want_tracks = names(a.get("tracks"));
+    let by_bar = match a.get("by").and_then(|v| v.as_str()) {
+        None | Some("section") => false,
+        Some("bar") => true,
+        Some(x) => bail!("by is \"bar\" (loudness per bar) or left out (per section), not \"{x}\""),
+    };
+    let low = match a.get("bands").and_then(|v| v.as_str()) {
+        None | Some("six") => false,
+        Some("low") => true,
+        Some(x) => bail!("bands is \"low\" (the low end in 1/3 octaves, 25-250 Hz) or left out, not \"{x}\""),
+    };
+    let detail = a.get("detail").and_then(|v| v.as_bool()).unwrap_or(false);
     if let Some(w) = &want_secs {
         for s in w {
             if song.section(s).is_none() {
@@ -197,11 +330,12 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             }
         }
     }
-    let perf = song::perform(&song)?;
+    let part = trimmed(&song, want_secs.as_ref(), want_tracks.as_ref());
+    let perf = song::perform(&part)?;
     let dir = ctx.session.dir.clone();
     let resolve = move |id: &str| crate::song_tools::track_block(&dir, id);
     let rate = render::RATE;
-    let mix = song::track_render::render(&song, &perf, rate, Some(&resolve))?.ok_or_else(|| anyhow!("the song has no free tracks"))?;
+    let mix = song::track_render::render(&part, &perf, rate, Some(&resolve))?.ok_or_else(|| anyhow!("the song has no free tracks"))?;
     let t_render = t0.elapsed().as_secs_f32();
     let places: Vec<&song::Placed> = perf.placed.iter().filter(|p| p.nth == 0 && want_secs.as_ref().is_none_or(|w| w.contains(&p.id))).collect();
     if places.is_empty() {
@@ -210,64 +344,193 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let stems: Vec<(String, &kit::Stem)> = mix
         .tracks
         .iter()
-        .filter_map(|(id, s)| song.tracks.iter().find(|t| &t.id == id).map(|t| (t.name.clone(), s.as_ref())))
+        .filter_map(|(id, s)| part.tracks.iter().find(|t| &t.id == id).map(|t| (t.name.clone(), s.as_ref())))
         .filter(|(n, _)| want_tracks.as_ref().is_none_or(|w| w.contains(n)))
         .collect();
-    // Every (section, track) measured on its own thread.
-    let jobs: Vec<(usize, usize)> = (0..places.len()).flat_map(|p| (0..stems.len()).map(move |t| (p, t))).collect();
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(jobs.len().max(1));
-    let mut results: Vec<Option<Meter>> = vec![None; jobs.len()];
-    std::thread::scope(|sc| {
-        let chunks: Vec<_> = results.chunks_mut(jobs.len().div_ceil(threads)).enumerate().collect();
-        let size = jobs.len().div_ceil(threads);
-        for (ci, chunk) in chunks {
-            let (jobs, places, stems) = (&jobs, &places, &stems);
-            sc.spawn(move || {
-                for (k, slot) in chunk.iter_mut().enumerate() {
-                    let (p, t) = jobs[ci * size + k];
-                    let pl = places[p];
-                    let s = stems[t].1;
-                    let a = ((pl.start_s * rate as f64) as usize).min(s.l.len());
-                    let b = (((pl.start_s + pl.len_s) * rate as f64) as usize).min(s.l.len());
-                    *slot = measure(&s.l[a..b], &s.r[a..b], rate, &stems[t].0);
-                }
-            });
-        }
-    });
+    let span = |pl: &song::Placed, len: usize| {
+        let a = ((pl.start_s * rate as f64) as usize).min(len);
+        let b = (((pl.start_s + pl.len_s) * rate as f64) as usize).min(len);
+        (a, b)
+    };
+    let sum_name = if want_tracks.is_some() { "(these together)" } else { "(all together)" };
     let mut text = String::new();
-    let mut secs_json = vec![];
-    let mut all_clashes = vec![];
-    for (pi, pl) in places.iter().enumerate() {
-        let ms: Vec<Meter> = (0..stems.len()).filter_map(|t| results[pi * stems.len() + t].clone()).collect();
-        text.push_str(&format!("{} ({} bars at {:.0} bpm):\n", pl.id, pl.bars, pl.tempo));
-        if ms.is_empty() {
-            text.push_str("  silent\n");
+    let mut data = serde_json::Map::new();
+    data.insert("rev".into(), json!(song.rev));
+
+    if by_bar {
+        // Loudness per bar: one row per track that sounds in the section, then all of them together.
+        let n = places.len() * (stems.len() + 1);
+        let rows = par(n, Vec::new(), |j| {
+            let (p, t) = (j / (stems.len() + 1), j % (stems.len() + 1));
+            let pl = places[p];
+            let st = if t < stems.len() { stems[t].1 } else { &mix.stereo };
+            let (a, b) = span(pl, st.l.len());
+            let bar = (b - a) as f64 / pl.bars.max(1) as f64;
+            let bars: Vec<(usize, usize)> = (0..pl.bars as usize).map(|i| ((i as f64 * bar) as usize, ((i + 1) as f64 * bar) as usize)).collect();
+            bar_lufs(&st.l[a..b], &st.r[a..b], rate, &bars)
+        });
+        let mut secs = vec![];
+        text.push_str("Loudness per bar (LUFS, '.' for silence):\n");
+        for (pi, pl) in places.iter().enumerate() {
+            let w = stems.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0).max(sum_name.len());
+            text.push_str(&format!("{} ({} bars at {:.0} bpm)\n  {:w$} {}\n", pl.id, pl.bars, pl.tempo, "bar", (1..=pl.bars).map(|b| format!("{b:>4}")).collect::<String>()));
+            let mut tr = serde_json::Map::new();
+            for t in 0..=stems.len() {
+                let v = &rows[pi * (stems.len() + 1) + t];
+                if t < stems.len() && v.iter().all(|x| *x <= -69.9) {
+                    continue;
+                }
+                let name = if t < stems.len() { stems[t].0.as_str() } else { sum_name };
+                text.push_str(&format!("  {name:w$} {}\n", v.iter().map(|x| if *x <= -69.9 { format!("{:>4}", ".") } else { format!("{:>4.0}", x) }).collect::<String>()));
+                tr.insert(if t < stems.len() { name.to_string() } else { "all".into() }, json!(v.iter().map(|x| r1(*x)).collect::<Vec<_>>()));
+            }
+            secs.push(json!({"id": pl.id, "bars": pl.bars, "start_s": pl.start_s, "tracks": tr}));
         }
-        let w = ms.iter().map(|m| m.track.chars().count()).max().unwrap_or(0);
-        for m in &ms {
-            let bands: Vec<String> = BANDS.iter().zip(m.bands).map(|((n, _, _), v)| format!("{n} {v:+.0}")).collect();
-            text.push_str(&format!("  {:w$}  {:.1} LUFS, peak {:.1}, crest {:.0}, width {:.2} | {}\n", m.track, m.lufs, m.peak_db, m.crest_db, m.width, bands.join(" ")));
-        }
-        let quiet: Vec<&str> = stems.iter().map(|(n, _)| n.as_str()).filter(|n| !ms.iter().any(|m| &m.track == n)).collect();
-        if !quiet.is_empty() && !ms.is_empty() {
-            text.push_str(&format!("  silent here: {}\n", quiet.join(", ")));
-        }
-        let cl = clashes(&song, &pl.id, &ms);
-        secs_json.push(json!({
-            "id": pl.id, "start_s": pl.start_s, "len_s": pl.len_s,
-            "tracks": ms.iter().map(|m| json!({
-                "name": m.track, "lufs": r1(m.lufs), "peak_db": r1(m.peak_db), "crest_db": r1(m.crest_db), "width": (m.width as f64 * 100.0).round() / 100.0,
-                "bands": BANDS.iter().zip(m.bands).map(|((n, _, _), v)| (n.to_string(), json!(r1(v)))).collect::<serde_json::Map<_, _>>(),
-                "band_share": BANDS.iter().zip(m.share).map(|((n, _, _), v)| (n.to_string(), json!((v as f64 * 100.0).round() / 100.0))).collect::<serde_json::Map<_, _>>(),
-            })).collect::<Vec<_>>(),
-        }));
-        all_clashes.extend(cl);
+        data.insert("bars".into(), json!(secs));
     }
-    if all_clashes.is_empty() {
-        text.push_str("Clashes: none (no two tracks loud in the same band of a section).\n");
-    } else {
-        text.push_str("Clashes:\n");
-        // The same clash in several sections is one line naming them all.
+
+    if low {
+        // The low end in 1/3 octaves: each track against the loudest low band of all of them together.
+        let n = places.len() * (stems.len() + 1);
+        let pw = par(n, [0f32; 11], |j| {
+            let (p, t) = (j / (stems.len() + 1), j % (stems.len() + 1));
+            let st = if t < stems.len() { stems[t].1 } else { &mix.stereo };
+            let (a, b) = span(places[p], st.l.len());
+            if b <= a { [0.0; 11] } else { low_bands(&st.l[a..b], &st.r[a..b], rate) }
+        });
+        text.push_str(&format!("Low end in 1/3 octaves (dB against the loudest low band of {}; '.' is more than 40 dB down):\n", &sum_name[1..sum_name.len() - 1]));
+        let mut secs = vec![];
+        let mut fills: Vec<(String, String, String, String)> = vec![]; // section, a, b, range
+        for (pi, pl) in places.iter().enumerate() {
+            let row = |t: usize| &pw[pi * (stems.len() + 1) + t];
+            let sum = row(stems.len());
+            let top = sum.iter().cloned().fold(0f32, f32::max).max(1e-20);
+            let w = stems.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0).max(sum_name.len());
+            text.push_str(&format!("{}\n  {:w$} {}\n", pl.id, "Hz", LOW.iter().map(|c| format!("{:>5}", hz(*c))).collect::<String>()));
+            let cell = |p: f32| {
+                let d = pdb(p) - pdb(top);
+                if d < -40.0 { format!("{:>5}", ".") } else { format!("{:>5.0}", d) }
+            };
+            let mut tr = serde_json::Map::new();
+            for t in 0..=stems.len() {
+                let v = row(t);
+                if t < stems.len() && v.iter().all(|p| pdb(*p) - pdb(top) < -40.0) {
+                    continue;
+                }
+                let name = if t < stems.len() { stems[t].0.as_str() } else { sum_name };
+                text.push_str(&format!("  {name:w$} {}\n", v.iter().map(|p| cell(*p)).collect::<String>()));
+                tr.insert(if t < stems.len() { name.to_string() } else { "all".into() }, json!(v.iter().map(|p| r1(pdb(*p) - pdb(top))).collect::<Vec<_>>()));
+            }
+            // Who fills each band that matters: tracks with a quarter or more of what the tracks put there.
+            let mut by_pair: Vec<((usize, usize), Vec<usize>)> = vec![];
+            for b in 0..11 {
+                if pdb(sum[b]) - pdb(top) < -MATTERS_DB {
+                    continue;
+                }
+                let total: f32 = (0..stems.len()).map(|t| row(t)[b]).sum::<f32>().max(1e-20);
+                let full: Vec<usize> = (0..stems.len()).filter(|&t| row(t)[b] / total >= FILL).collect();
+                for i in 0..full.len() {
+                    for j in i + 1..full.len() {
+                        match by_pair.iter_mut().find(|(p, _)| *p == (full[i], full[j])) {
+                            Some((_, bs)) => bs.push(b),
+                            None => by_pair.push(((full[i], full[j]), vec![b])),
+                        }
+                    }
+                }
+            }
+            let mut fj = vec![];
+            for ((x, y), bs) in by_pair {
+                // Bands next to each other read as one range.
+                let mut ranges: Vec<(usize, usize)> = vec![];
+                for b in bs {
+                    match ranges.last_mut() {
+                        Some(r) if r.1 + 1 == b => r.1 = b,
+                        _ => ranges.push((b, b)),
+                    }
+                }
+                let txt: Vec<String> = ranges.iter().map(|(a, b)| if a == b { format!("{} Hz", hz(LOW[*a])) } else { format!("{}-{} Hz", hz(LOW[*a]), hz(LOW[*b])) }).collect();
+                let range = txt.join(" and ");
+                fj.push(json!({"tracks": [stems[x].0, stems[y].0], "hz": ranges.iter().map(|(a, b)| [LOW[*a], LOW[*b]]).collect::<Vec<_>>()}));
+                fills.push((pl.id.clone(), stems[x].0.clone(), stems[y].0.clone(), range));
+            }
+            secs.push(json!({"id": pl.id, "tracks": tr, "both_fill": fj}));
+        }
+        if fills.is_empty() {
+            text.push_str(&format!("No two tracks both fill a low band (each a quarter or more of it).\n"));
+        } else {
+            text.push_str("Both fill the same low band (each carries a quarter or more of it):\n");
+            let mut lines: Vec<(Vec<&str>, &(String, String, String, String))> = vec![];
+            for f in &fills {
+                match lines.iter_mut().find(|(_, x)| x.1 == f.1 && x.2 == f.2 && x.3 == f.3) {
+                    Some((s, _)) => s.push(&f.0),
+                    None => lines.push((vec![&f.0], f)),
+                }
+            }
+            for (secs, f) in lines {
+                let (tx, ty) = (part.tracks.iter().find(|t| t.name == f.1), part.tracks.iter().find(|t| t.name == f.2));
+                let tip = match (tx, ty) {
+                    (Some(x), Some(y)) => {
+                        let main = |t: &Track| is_kick(t) || is_bass(t);
+                        let (p, q) = if main(x) && !main(y) { (y, x) } else { (x, y) };
+                        format!(" Try: {}.", fix(0, p, q))
+                    }
+                    _ => String::new(),
+                };
+                text.push_str(&format!("- {} and {} both fill {} in {}.{tip}\n", f.1, f.2, f.3, secs.join(", ")));
+            }
+        }
+        data.insert("low".into(), json!({"hz": LOW, "sections": secs}));
+    }
+
+    if !by_bar && !low {
+        let jobs: Vec<(usize, usize)> = (0..places.len()).flat_map(|p| (0..stems.len()).map(move |t| (p, t))).collect();
+        let results = par(jobs.len(), None, |j| {
+            let (p, t) = jobs[j];
+            let s = stems[t].1;
+            let (a, b) = span(places[p], s.l.len());
+            measure(&s.l[a..b], &s.r[a..b], rate, &stems[t].0)
+        });
+        let mut secs_json = vec![];
+        let mut all_clashes = vec![];
+        for (pi, pl) in places.iter().enumerate() {
+            let mut ms: Vec<Meter> = (0..stems.len()).filter_map(|t| results[pi * stems.len() + t].clone()).collect();
+            if detail {
+                text.push_str(&format!("{} ({} bars at {:.0} bpm):\n", pl.id, pl.bars, pl.tempo));
+                if ms.is_empty() {
+                    text.push_str("  silent\n");
+                }
+                let w = ms.iter().map(|m| m.track.chars().count()).max().unwrap_or(0);
+                for m in &ms {
+                    let bands: Vec<String> = BANDS.iter().zip(m.bands).map(|((n, _, _), v)| format!("{n} {v:+.0}")).collect();
+                    text.push_str(&format!("  {:w$}  {:.1} LUFS, peak {:.1}, crest {:.0}, width {:.2} | {}\n", m.track, m.lufs, m.peak_db, m.crest_db, m.width, bands.join(" ")));
+                }
+            } else {
+                // One line a section: the tracks loudest first, with the band each one lives in.
+                let mut by = ms.clone();
+                by.sort_by(|a, b| b.lufs.total_cmp(&a.lufs));
+                let faint = by.iter().filter(|m| m.lufs <= -40.0).count();
+                let mut parts: Vec<String> = by.iter().filter(|m| m.lufs > -40.0).map(|m| {
+                    let bi = (0..6).max_by(|a, b| m.share[*a].total_cmp(&m.share[*b])).unwrap_or(0);
+                    format!("{} {:.0} {}", m.track, m.lufs, BANDS[bi].0)
+                }).collect();
+                if faint > 0 {
+                    parts.push(format!("{faint} more below -40"));
+                }
+                text.push_str(&format!("{} ({} bars): {}\n", pl.id, pl.bars, if parts.is_empty() { "silent".to_string() } else { parts.join(", ") }));
+            }
+            ms.retain(|m| m.lufs > -70.0 || detail);
+            let cl = clashes(&song, &pl.id, &ms);
+            secs_json.push(json!({
+                "id": pl.id, "start_s": pl.start_s, "len_s": pl.len_s,
+                "tracks": ms.iter().map(|m| json!({
+                    "name": m.track, "lufs": r1(m.lufs), "peak_db": r1(m.peak_db), "crest_db": r1(m.crest_db), "width": (m.width as f64 * 100.0).round() / 100.0,
+                    "bands": BANDS.iter().zip(m.bands).map(|((n, _, _), v)| (n.to_string(), json!(r1(v)))).collect::<serde_json::Map<_, _>>(),
+                    "band_share": BANDS.iter().zip(m.share).map(|((n, _, _), v)| (n.to_string(), json!((v as f64 * 100.0).round() / 100.0))).collect::<serde_json::Map<_, _>>(),
+                })).collect::<Vec<_>>(),
+            }));
+            all_clashes.extend(cl);
+        }
+        // The same clash in several sections is one line naming them all; low bands and the widest spread first.
         let mut lines: Vec<(Vec<&str>, &Clash)> = vec![];
         for c in &all_clashes {
             match lines.iter_mut().find(|(_, x)| x.a == c.a && x.b == c.b && x.bands == c.bands && x.fix == c.fix) {
@@ -275,22 +538,37 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
                 None => lines.push((vec![&c.section], c)),
             }
         }
-        for (secs, c) in lines {
-            text.push_str(&format!("- {}, {}: {} and {} are both loud. Try: {}.\n", secs.join(", "), c.bands.join(" and "), c.a, c.b, c.fix));
+        let rank = |c: &Clash| BANDS.iter().position(|b| b.0 == c.bands[0]).unwrap_or(9);
+        lines.sort_by_key(|(s, c)| (rank(c), std::cmp::Reverse(s.len())));
+        let show = if detail { lines.len() } else { 8.min(lines.len()) };
+        if lines.is_empty() {
+            text.push_str("Clashes: none (no two tracks loud in the same band of a section).\n");
+        } else {
+            text.push_str(&format!("Clashes ({}, lowest bands first):\n", lines.len()));
+            for (secs, c) in &lines[..show] {
+                text.push_str(&format!("- {}, {}: {} and {} are both loud. Try: {}.\n", secs.join(", "), c.bands.join(" and "), c.a, c.b, c.fix));
+            }
+            if show < lines.len() {
+                text.push_str(&format!("  {} more with detail: true.\n", lines.len() - show));
+            }
         }
+        data.insert("sections".into(), json!(secs_json));
+        data.insert("clashes".into(), json!(all_clashes.iter().map(|c| json!({"section": c.section, "bands": c.bands, "tracks": [c.a, c.b], "fix": c.fix})).collect::<Vec<_>>()));
     }
     if !mix.notes.is_empty() {
         text.push_str(&format!("Notes: {}\n", mix.notes.join("; ")));
     }
-    text.push_str(&format!("Bands are dB against the track's own mean band. First time each section plays; measured in {:.1} s ({:.1} s rendering).", t0.elapsed().as_secs_f32(), t_render));
-    let data = json!({
-        "rev": song.rev,
-        "sections": secs_json,
-        "clashes": all_clashes.iter().map(|c| json!({"section": c.section, "bands": c.bands, "tracks": [c.a, c.b], "fix": c.fix})).collect::<Vec<_>>(),
-        "notes": mix.notes,
-        "seconds": t0.elapsed().as_secs_f32(),
-    });
-    Ok(Out { text, data: Some(data), ..Default::default() })
+    let how = if by_bar || low {
+        String::new()
+    } else if detail {
+        "Loudness in LUFS; bands are dB against the track's own mean band. ".into()
+    } else {
+        "Each track: LUFS and the band it lives in. detail: true gives peak, crest, width and six bands; by: \"bar\" gives loudness per bar; bands: \"low\" splits 25-250 Hz. ".into()
+    };
+    text.push_str(&format!("{how}First time each section plays; measured in {:.1} s ({:.1} s rendering).", t0.elapsed().as_secs_f32(), t_render));
+    data.insert("notes".into(), json!(mix.notes));
+    data.insert("seconds".into(), json!(t0.elapsed().as_secs_f32()));
+    Ok(Out { text, data: Some(Value::Object(data)), ..Default::default() })
 }
 
 #[cfg(test)]
@@ -320,5 +598,39 @@ mod tests {
         assert_eq!(c.len(), 1, "{c:?}");
         assert_eq!(c[0].bands, vec!["sub"]);
         assert!(c[0].fix.contains("duck Bass under Kick"), "{}", c[0].fix);
+    }
+
+    #[test]
+    fn low_thirds_and_bars() {
+        // A 50 Hz tone lands in the 50 Hz third, far above 125 Hz.
+        let s = sine(50.0, 2.0, 0.5);
+        let b = low_bands(&s, &s, 48000);
+        let top = (0..b.len()).max_by(|x, y| b[*x].total_cmp(&b[*y])).unwrap();
+        assert_eq!(top, 3, "{b:?}");
+        assert!(b[3] - b[7] > 20.0, "{b:?}");
+        // Bar 2 is silent, bar 1 is loud.
+        let mut t = sine(1000.0, 1.0, 0.5);
+        t.extend(vec![0.0; 48000]);
+        let l = bar_lufs(&t, &t, 48000, &[(0, 48000), (48000, 96000)]);
+        assert!(l[0] > -15.0 && l[0] < 0.0, "{l:?}");
+        assert!(l[1] < -40.0 || !l[1].is_finite(), "{l:?}");
+    }
+
+    #[test]
+    fn contrast_names_what_the_limiter_took() {
+        // Quiet half, then a half pushed into the soft clip.
+        let clip = |x: f32| -> f32 {
+            let k = 0.89;
+            if x.abs() <= k { x } else { (k + (1.0 - k) * ((x.abs() - k) / (1.0 - k)).tanh()).copysign(x) }
+        };
+        let mut l = sine(200.0, 2.0, 0.2);
+        l.extend(sine(200.0, 2.0, 1.6).into_iter().map(clip));
+        let st = kit::Stem { l: l.clone(), r: l };
+        let (text, data) = crate::render_notes::contrast(&st, 48000, &[("verse".into(), 0.0, 2.0), ("drop".into(), 2.0, 2.0)]);
+        assert!(text.contains("drop is") && text.contains("louder than verse"), "{text}");
+        let rows = data.as_array().unwrap();
+        let gap = |k: &str| rows[1][k].as_f64().unwrap() - rows[0][k].as_f64().unwrap();
+        assert!((gap("before_limiter_lufs") - 18.1).abs() < 0.5, "{data}");
+        assert!(gap("after_lufs") < gap("before_limiter_lufs") - 1.0, "{data}");
     }
 }

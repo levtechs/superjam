@@ -498,7 +498,7 @@ impl St {
                 }
             }
             for cv in curves {
-                let (mn, mx) = cv.points.iter().fold((f32::MAX, f32::MIN), |m, p| (m.0.min(p.value), m.1.max(p.value)));
+                let (mn, mx) = cv.points.iter().map(|p| p.value).chain(cv.lfos.iter().flat_map(|l| [l.lo, l.hi])).fold((f32::MAX, f32::MIN), |m, v| (m.0.min(v), m.1.max(v)));
                 let span = (mx - mn).max(1e-6);
                 let y = |val: f32| if mx - mn < 1e-6 { cell.center().y } else { cell.bottom() - 3.0 - (val - mn) / span * (cell.height() - 6.0) };
                 let mut pts: Vec<egui::Pos2> = vec![];
@@ -512,6 +512,15 @@ impl St {
                 }
                 if pts.len() == 1 {
                     pts.push(egui::pos2(cell.right(), pts[0].y));
+                }
+                if !cv.lfos.is_empty() {
+                    // A wobble: read the curve every pixel across the cell.
+                    pts = (0..=cell.width() as usize)
+                        .filter_map(|k| {
+                            let x = cell.left() + k as f32;
+                            cv.value_at(((x - cell.left()) / cell.width() * ticks) as f64).map(|val| egui::pos2(x, y(val)))
+                        })
+                        .collect();
                 }
                 cp.add(egui::Shape::line(pts, Stroke::new(1.0, Color32::from_white_alpha((150.0 * alpha) as u8))));
             }

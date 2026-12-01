@@ -390,7 +390,7 @@ def _dry() -> bool:
 
 class _CurveB:
     def __init__(self, owner, param):
-        self.owner, self.param, self.pts = owner, param, []
+        self.owner, self.param, self.pts, self.lfos = owner, param, [], []
 
     def point(self, pos: Pos, value: float, shape: str = "lin"):
         """A point at `pos`; `shape` says how the value moves on to the next point: step, lin or exp."""
@@ -408,6 +408,19 @@ class _CurveB:
         frequencies (cutoff); lin for dB levels."""
         self.pts.append((start, float(frm), shape))
         self.pts.append((end, float(to), "step"))
+        return self
+
+    def lfo(self, start: Pos, end: Pos, every="1/8", shape: str = "tri", lo: float = 0.0, hi: float = 1.0,
+            phase: float = 0.0):
+        """Wobble between `lo` and `hi` from `start` to `end`, one cycle every `every` (a length: '1/16', '1/8t',
+        '1 bar', beats), in time with the song: cycles count from each section's start. `shape`: sine, tri,
+        saw (falls), ramp (rises) or square. `phase` (0..1) moves where the cycle starts. Inside it, it wins over
+        points; may cross sections like ramp."""
+        if shape not in ("sine", "tri", "saw", "ramp", "square"):
+            raise SuperJamError(f"lfo shape is sine, tri, saw, ramp or square, not '{shape}'")
+        if not 0.0 <= float(phase) <= 1.0:
+            raise SuperJamError(f"lfo phase runs from 0 to 1, not {phase}")
+        self.lfos.append((start, end, _dur(every), shape, float(lo), float(hi), float(phase)))
         return self
 
 
@@ -842,37 +855,76 @@ class Song:
     def _curves(self, owner: _Owner) -> dict:
         out: dict[str, list] = {}
         for c in owner._curves:
-            if not c.pts:
-                continue
-            pts = sorted(c.pts, key=lambda q: self.seconds(q[0]) if q[0].section in self.order else 0.0)
-            secs = {p[0].section for p in pts}
-            if len(secs) == 1:
-                sid = pts[0][0].section
-                out.setdefault(sid, []).append({"param": c.param, "points": [
-                    [self._ticks_edge(p[0]), p[1], p[2]] for p in sorted(pts, key=lambda q: self._ticks_edge(q[0]))]})
-                continue
-            # Across sections: follow the song order from the first point to the last.
-            abs_pts = [(self.seconds(p[0]), p[1], p[2]) for p in pts]
-            t0, t1 = abs_pts[0][0], abs_pts[-1][0]
-            for sid, st, ln in self._starts():
-                if st + ln <= t0 or st >= t1:
-                    continue
-                if any(x.get("param") == c.param for x in out.get(sid, [])):
-                    raise SuperJamError(f"curve '{c.param}' on '{owner.name}' crosses section '{sid}' twice (it "
-                                        f"repeats in the order); a curve in a section applies to every repeat")
-                s = self._sec(sid)
-                tps = s["tempo"] / 60.0 * TPQ
-                inside = [p for p in abs_pts if st <= p[0] < st + ln]
-                plist = []
-                if t0 < st:
-                    plist.append([0, _interp(abs_pts, st), _shape_at(abs_pts, st)])
-                for a, v, sh in inside:
-                    plist.append([int(round((a - st) * tps)), v, sh])
-                if t1 >= st + ln:
-                    end_t = int(round(ln * tps))
-                    plist.append([end_t, _interp(abs_pts, st + ln), "step"])
-                out.setdefault(sid, []).append({"param": c.param, "points": plist})
+            self._curve_points(c, owner, out)
+            for start, end, every, shape, lo, hi, phase in c.lfos:
+                for sid, frm, to in self._spans(start, end):
+                    s = self._sec(sid)
+                    ev = int(round(every.resolve(s["meter"])))
+                    if ev <= 0:
+                        raise SuperJamError(f"lfo on '{c.param}' needs a cycle longer than 0")
+                    lf = {"from": frm, "to": to, "every": ev, "shape": shape, "lo": lo, "hi": hi}
+                    if phase:
+                        lf["phase"] = phase
+                    entry = next((x for x in out.get(sid, []) if x["param"] == c.param), None)
+                    if entry is None:
+                        entry = {"param": c.param, "points": []}
+                        out.setdefault(sid, []).append(entry)
+                    entry.setdefault("lfos", []).append(lf)
         return out
+
+    def _spans(self, start: Pos, end: Pos) -> list:
+        """(section, from tick, to tick) for each section a stretch from `start` to `end` covers."""
+        if start.section == end.section or start.section not in self.order:
+            a, b = self._ticks_edge(start), self._ticks_edge(end)
+            if b <= a:
+                raise SuperJamError(f"lfo from {start!r} to {end!r} ends before it starts")
+            return [(start.section, a, b)]
+        t0, t1 = self.seconds(start), self.seconds(end)
+        if t1 <= t0:
+            raise SuperJamError(f"lfo from {start!r} to {end!r} ends before it starts")
+        out, seen = [], set()
+        for sid, st, ln in self._starts():
+            if st + ln <= t0 or st >= t1 or sid in seen:
+                continue
+            seen.add(sid)
+            tps = self._sec(sid)["tempo"] / 60.0 * TPQ
+            a = int(round(max(0.0, t0 - st) * tps))
+            b = int(round((min(t1, st + ln) - st) * tps))
+            if b > a:
+                out.append((sid, a, b))
+        return out
+
+    def _curve_points(self, c, owner, out: dict):
+        if not c.pts:
+            return
+        pts = sorted(c.pts, key=lambda q: self.seconds(q[0]) if q[0].section in self.order else 0.0)
+        secs = {p[0].section for p in pts}
+        if len(secs) == 1:
+            sid = pts[0][0].section
+            out.setdefault(sid, []).append({"param": c.param, "points": [
+                [self._ticks_edge(p[0]), p[1], p[2]] for p in sorted(pts, key=lambda q: self._ticks_edge(q[0]))]})
+            return
+        # Across sections: follow the song order from the first point to the last.
+        abs_pts = [(self.seconds(p[0]), p[1], p[2]) for p in pts]
+        t0, t1 = abs_pts[0][0], abs_pts[-1][0]
+        for sid, st, ln in self._starts():
+            if st + ln <= t0 or st >= t1:
+                continue
+            if any(x.get("param") == c.param for x in out.get(sid, [])):
+                raise SuperJamError(f"curve '{c.param}' on '{owner.name}' crosses section '{sid}' twice (it "
+                                    f"repeats in the order); a curve in a section applies to every repeat")
+            s = self._sec(sid)
+            tps = s["tempo"] / 60.0 * TPQ
+            inside = [p for p in abs_pts if st <= p[0] < st + ln]
+            plist = []
+            if t0 < st:
+                plist.append([0, _interp(abs_pts, st), _shape_at(abs_pts, st)])
+            for a, v, sh in inside:
+                plist.append([int(round((a - st) * tps)), v, sh])
+            if t1 >= st + ln:
+                end_t = int(round(ln * tps))
+                plist.append([end_t, _interp(abs_pts, st + ln), "step"])
+            out.setdefault(sid, []).append({"param": c.param, "points": plist})
 
     def _ticks_edge(self, p: Pos) -> int:
         # Curves may end exactly at the section's end.

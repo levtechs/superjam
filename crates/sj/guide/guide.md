@@ -563,6 +563,9 @@ nothing else can hold it, and then say how it was made in `made_by`.
 - **Curves** (`set_curve`, or `curves.<section>`): `param` is `level`, `pan`, `send:<bus>`, `fx:<block>` (its
   slider), `fx:<block>.<option>` or `sound:<control>` (the controls `list_sounds` names, in their own units).
   `points`: `[[tick, value], [tick, value, "step"|"lin"|"exp"], ...]`, ticks from the section's start.
+  `lfos` wobble a curve in time with the song: `[{"from": tick, "to": tick, "every": 480, "shape": "tri", "lo": 200,
+  "hi": 3000}]` (every in ticks, 960 a beat, so 480 = 1/8; shapes sine, tri, saw falling, ramp rising, square;
+  `phase` 0-1); cycles count from the section's start, and inside an lfo it wins over the points.
 - **Buses** (`add_bus`): a group tracks play into (`out`) or a return they send to (`sends`), with blocks, level,
   `duck` and curves of its own.
 - **Master**: `set_bus {"bus": "master", "fx": [...], "level_db": -2}`, or `master` in a change (`song.master(...)` in
@@ -595,6 +598,11 @@ Checking the mix without ears: `measure_tracks {section?, tracks?}` renders the 
 section and track, loudness, peak, crest, width and six bands (sub, low, low-mid, mid, high, air) against the track's
 own average, then the clashes: two tracks loud in the same band of a section, with the fix to try (duck, cut low on
 one, move it an octave). Use it instead of writing your own analysis; a 4-minute song takes a few seconds.
+The default answer is one line per section; `detail: true` gives every number. `by: "bar"` gives loudness per bar per
+track; `bands: "low"` gives the low end in 1/3 octaves (25-250 Hz) per track and names tracks that fill the same band
+(kick fundamental against the sub). Name the sections (and tracks) you need: only those are rendered.
+`render_song` also says when the safety limiter closed the gap between the loudest section and the others, and by how
+much to lower the master.
 `render_song` adds, for a song with tracks: each track's and bus's peak and loudness per section (in LUFS, the same
 scale as the section rows), the curves that played and how far each moved, how deep each duck pushed, and how much the
 safety limiter took off. `render_song {"stems": true}` also writes each track and bus as its own WAV;

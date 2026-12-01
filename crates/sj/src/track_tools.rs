@@ -89,8 +89,8 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef { name: "remove_clip", description: "Removes one clip from a track's section.", schema: schema(json!({"track": track.clone(), "section": sec.clone(), "clip": {"type": "string"}}), &["track", "section", "clip"]) },
         ToolDef {
             name: "set_curve",
-            description: "Moves one setting over a section: param level (dB), pan, send:<bus> (dB), fx:<block> (its slider 0-1), fx:<block>.<option> or sound:<control>. points: [[tick, value], [tick, value, \"step\"|\"lin\"|\"exp\"], ...]; [] removes the curve.",
-            schema: schema(json!({"track": track, "bus": {"type": "string"}, "section": sec, "param": {"type": "string"}, "points": {"type": "array"}}), &["section", "param", "points"]),
+            description: "Moves one setting over a section: param level (dB), pan, send:<bus> (dB), fx:<block> (its slider 0-1), fx:<block>.<option> or sound:<control>. points: [[tick, value], [tick, value, \"step\"|\"lin\"|\"exp\"], ...]; [] removes the curve. lfos: wobbles in time with the song, [{\"from\": tick, \"to\": tick, \"every\": ticks a cycle (480 = 1/8), \"shape\": \"sine\"|\"tri\"|\"saw\"|\"ramp\"|\"square\", \"lo\", \"hi\", \"phase\": 0-1}]; inside one it wins over the points.",
+            schema: schema(json!({"track": track, "bus": {"type": "string"}, "section": sec, "param": {"type": "string"}, "points": {"type": "array"}, "lfos": {"type": "array"}}), &["section", "param", "points"]),
         },
         ToolDef { name: "add_bus", description: "Adds a bus: a group tracks play into (out) or a return they send to (sends), with its own blocks.", schema: schema(bus_props.clone(), &["name"]) },
         ToolDef { name: "set_bus", description: "Changes a bus; only what you give changes. name \"master\" sets the master chain everything plays through: fx (blocks made from recipes, drafts the person keeps or not; ones an agent put on before and leaves out come off) and level_db (-24 to 12).", schema: schema(bus_props, &["name"]) },
@@ -420,7 +420,8 @@ fn edit(ctx: &Ctx, name: &str, a: &Value) -> Result<Out> {
             }
             let param = need_s(a, "param")?;
             let points = a.get("points").cloned().unwrap_or(json!([]));
-            let curve: Curve = serde_json::from_value(json!({"param": param, "points": points})).map_err(|e| anyhow!("curve {param}: {e}"))?;
+            let lfos = a.get("lfos").cloned().unwrap_or(json!([]));
+            let curve: Curve = serde_json::from_value(json!({"param": param, "points": points, "lfos": lfos})).map_err(|e| anyhow!("curve {param}: {e}"))?;
             let (owner, curves) = match (s(a, "track").filter(|x| !x.is_empty()), s(a, "bus").filter(|x| !x.is_empty())) {
                 (Some(t), _) => {
                     let i = track_idx(&song, &t)?;
@@ -434,7 +435,7 @@ fn edit(ctx: &Ctx, name: &str, a: &Value) -> Result<Out> {
             };
             let list = curves.entry(sid.clone()).or_default();
             list.retain(|c| c.param != param);
-            let gone = curve.points.is_empty();
+            let gone = curve.points.is_empty() && curve.lfos.is_empty();
             if !gone {
                 list.push(curve);
             }

@@ -1805,6 +1805,9 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         ));
         rows.push(json!({"section": p.id, "start_s": p.start_s, "len_s": p.len_s, "measures": m, "heard_lufs": levels}));
     }
+    let secs_at: Vec<(String, f64, f64)> = r.perf.placed.iter().map(|p| (song::picture::repeat_label(&p.id, p.nth), p.start_s, p.len_s)).collect();
+    let (ct, cd) = crate::render_notes::contrast(&r.audio, rate, &secs_at);
+    t.push_str(&ct);
     let (tt, td) = track_text(&r);
     t.push_str(&tt);
     let free = !song.tracks.is_empty();
@@ -1868,7 +1871,7 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         };
         (
             format!("Check: {spread}The section meant to hit hardest should be the loudest, each track should sound where its section needs it, the low end steady, and the curves and ducks above should move as you meant."),
-            "Next: change the numbers in your script and run it again (or set_track / set_clip / set_curve for one thing), then render again; undo_song steps back.".to_string(),
+            "Next: change the numbers in your script and run it again (or set_track / set_clip / set_curve for one thing), then render again; undo_song steps back. To look closer: measure_tracks with by \"bar\" (loudness per bar) or bands \"low\" (which tracks share the low end).".to_string(),
         )
     } else {
         (
@@ -1879,7 +1882,7 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     t.push_str(&format!(
         "\nThe picture: the spectrogram over time with a border and name at each section, one lane per part showing where it plays, and a loudness bar per section. {check}\n{next}"
     ));
-    let mut data = json!({"rev": song.rev, "seconds": dur, "render_s": r.seconds_to_render, "wav": path.display().to_string(), "sections": rows, "tracks": td, "balance": bd, "limiter": lim_data});
+    let mut data = json!({"rev": song.rev, "seconds": dur, "render_s": r.seconds_to_render, "wav": path.display().to_string(), "sections": rows, "tracks": td, "balance": bd, "limiter": lim_data, "contrast": cd});
     for (k, v) in extra {
         data[k] = v;
     }
