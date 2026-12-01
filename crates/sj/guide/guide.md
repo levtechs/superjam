@@ -303,8 +303,8 @@ song moves. Chords, written notes and the bass follow, drums stay, recorded take
 kept), a kept idea's key follows, and moving back gives back exactly what was there.
 
 Reading the render:
-- Choruses 2 to 4 LU louder than verses. Less: raise chorus intensity and comping velocity or lower the
-  verse ones. More: the verse is too thin.
+- Choruses 2 to 4 LU louder than verses. Less: raise the chorus parts' `level_db` (or lower the verse's);
+  intensity and velocity change how it is played more than how loud it is. More: the verse is too thin.
 - The lanes: every part plays where it should and stops where it should. A gap in the drums lane at a
   section start means the groove starts on a sparse bar; give `start_bar` or leave it unset.
 - Low end steady between sections (within 3 dB) unless the arrangement drops out on purpose.
