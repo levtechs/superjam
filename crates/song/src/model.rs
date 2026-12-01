@@ -41,6 +41,11 @@ pub struct Song {
     /// relative to it. Not saved.
     #[serde(skip)]
     pub dir: Option<std::path::PathBuf>,
+    /// Free tracks, played on top of the band lanes (see `tracks.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<crate::tracks::Track>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buses: Vec<crate::tracks::Bus>,
 }
 
 fn ring() -> String {
@@ -49,7 +54,7 @@ fn ring() -> String {
 
 impl Default for Song {
     fn default() -> Self {
-        Song { title: "untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: ring(), rev: 0, parent: 0, note: String::new(), dir: None }
+        Song { title: "untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: ring(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![] }
     }
 }
 

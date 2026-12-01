@@ -151,3 +151,27 @@ A change is one JSON object. The package builds it, and `apply_song_change` (pha
 The paper test gives a fresh agent the remix brief and the package page only, and has it write a whole remix as a
 script. Every place where it reaches for something the package doesn't have, or uses it wrongly, is fixed in the API
 before phase 1.
+
+## 5. Tools (MCP and `sj call`), shared by the window and the package
+
+A track or bus is named by its name or its id. Sections are named by id. Every tool that changes the song makes one
+version, a draft when called by an agent, as today.
+
+| Tool | Arguments | Does |
+|---|---|---|
+| `get_tracks` | `section?` | The free tracks and buses as the JSON of section 1, plus `library` (kits with their rows, samplers) and `sections` (id, bars, tempo, meter, chords) and `order`. The package's `sj.open()` reads this. |
+| `apply_song_change` | `change` (the object of section 2), or `file` (a path to it) | Applies it (section 3). Answers with the summary, warnings and what it would undo. |
+| `add_track` | `name`, `sound?`, `role?`, `out?`, `level_db?`, `pan?`, `color?`, `after?` (a track) | Adds an empty track |
+| `set_track` | `track`, then any of `name` (rename), `sound`, `role`, `out`, `level_db`, `pan`, `mute`, `solo`, `sends`, `fx`, `duck` (null removes), `color`, `index` (move) | Changes only what's given |
+| `remove_track` | `track` | |
+| `set_clip` | `track`, `section`, `clip` (id); for notes: `notes` (arrays) or `text` ("1.1 C4 1/4 90, ..."), `sound?`, `gain_db?`; for audio: `kind: "audio"` and the audio fields | Puts or replaces one clip |
+| `remove_clip` | `track`, `section`, `clip` | |
+| `set_curve` | `track` or `bus`, `section`, `param`, `points` (`[]` removes it) | |
+| `add_bus` / `set_bus` / `remove_bus` | `name`, `fx?`, `level_db?`, `pan?`, `out?`, `mute?`, `duck?` | |
+| `add_kit` | `id`, `rows` ({row: {file, ...}}) | Adds or replaces a kit in the project's library |
+| `add_sampler` | `id`, `zones`, `release_s?`, `attack_s?`, `oneshot?` | |
+| `list_sounds` | | Built-in instruments, custom instruments, built-in and project kits with their rows, samplers |
+| `review_draft` | | The draft against the person's kept song as a tree: paths like `track:Kick`, `track:Kick/drop-1`, `track:Kick/drop-1/main`, `section:drop-1`, `song`, `bus:Reverb` with a one-line change each |
+| `keep_draft` | `paths?` (none keeps all) | Keeps the chosen parts, drops the rest of the draft. Agents only when the person says so. |
+
+`render_song` also answers per track: its loudness per section and its peak.

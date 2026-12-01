@@ -376,7 +376,7 @@ fn need(ctx: &Ctx) -> Result<Song> {
 }
 
 fn new_song() -> Song {
-    Song { title: "Untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None }
+    Song { title: "Untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![] }
 }
 
 fn sec_mut<'a>(song: &'a mut Song, id: &str) -> Result<&'a mut Section> {
