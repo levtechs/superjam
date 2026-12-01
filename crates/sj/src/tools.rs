@@ -157,6 +157,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
     ];
     defs.extend(crate::song_tools::defs());
+    defs.extend(crate::track_tools::defs());
     defs.extend(crate::jam_tools::defs());
     defs.extend(crate::tone_tools::defs());
     defs.extend(crate::inst_tools::defs());
@@ -313,6 +314,7 @@ fn dispatch(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
         "export_wav" => export(ctx, a),
         "transport" => transport(ctx, a, who),
         other if crate::song_tools::has(other) => crate::song_tools::call_by(ctx, other, a, who),
+        other if crate::track_tools::has(other) => crate::track_tools::call_by(ctx, other, a, who),
         other if crate::jam_tools::has(other) => crate::jam_tools::call(ctx, other, a),
         other if crate::tone_tools::has(other) => crate::tone_tools::call(ctx, other, a),
         other if crate::inst_tools::has(other) => crate::inst_tools::call(ctx, other, a, who),
@@ -475,9 +477,13 @@ fn get_state(ctx: &mut Ctx) -> Result<Out> {
     if let Some(sv) = &st.solo {
         text.push_str(&format!("Solo: {sv}\n"));
     }
-    let song_rev = song::store::load(&ctx.session.dir).ok().flatten().map(|s| s.rev);
+    let song_now = song::store::load(&ctx.session.dir).ok().flatten();
+    let song_rev = song_now.as_ref().map(|s| s.rev);
     let song_draft = song::draft::pending(&ctx.session.dir).ok().flatten().map(|(d, _)| d);
     let mut text = text;
+    if let Some(line) = song_now.as_ref().and_then(crate::track_tools::state_line) {
+        text.push_str(&format!("\n{line}"));
+    }
     if let Some(d) = &song_draft {
         text.push_str(&format!("\n{}", song::draft::line(d)));
     }

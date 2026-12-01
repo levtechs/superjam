@@ -182,7 +182,24 @@ pub fn check_block(def: &BlockDef, dry: &Stem, mono: bool, rate: u32) -> Result<
             || d("sustain_ms") / sustain0 >= 0.3
             || d("range_db") >= 3.0
             || (!m.match_loudness && p.level_change_db.abs() >= 3.0);
-        if !changed {
+        // A block on the whole mix or a bus is often meant to be gentle (glue, a little tilt, a
+        // ceiling): there half the marks pass, with a warning, so the person still hears a change.
+        let bus = matches!(m.target.as_str(), "master" | "drums");
+        let gentle = p.max_band_change_db >= 1.5
+            || d("crest_db") >= 1.0
+            || d("punch_db") >= 1.5
+            || d("width") >= 0.08
+            || d("sustain_ms") / sustain0 >= 0.15
+            || d("range_db") >= 1.5
+            || (!m.match_loudness && p.level_change_db.abs() >= 1.5);
+        if !changed && bus && gentle {
+            rep.warns.push(format!(
+                "at slider {} the change is gentle (largest band change {:.1} dB, crest {:+.1} dB): it passes because this goes on the whole mix or a group, but tell the person it is subtle and what to listen for",
+                pct(end),
+                p.max_band_change_db,
+                p.delta.get("crest_db").copied().unwrap_or(0.0),
+            ));
+        } else if !changed {
             rep.fails.push(format!(
                 "at slider {} the sound barely changes: largest band change {:.1} dB, punch {:+.1} dB, crest {:+.1} dB, sustain {:+.0} ms, width {:+.2}. Pass mark (it must be clearly heard): any one of a band moving 3 dB, crest 2 dB, punch 3 dB, width 0.15, sustain 30% or range 3 dB. Use stronger settings at the ends of the slider{}",
                 pct(end),

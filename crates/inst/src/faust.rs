@@ -11,7 +11,7 @@
 //! present is the one that plays; a discarded draft version is deleted.
 
 use crate::util::Rng;
-use crate::{Instrument, Note, midi_hz};
+use crate::{Control, Instrument, Move, Note, midi_hz};
 use anyhow::{Context, Result, anyhow, bail};
 use pedal::host::{Dsp, DspModule, MAX_FRAMES};
 use serde::{Deserialize, Serialize};
@@ -215,6 +215,10 @@ pub struct Custom {
     freq: i32,
     gain: Option<i32>,
     gate: i32,
+    /// One voice only: a note that starts while another is held slides to it (`legato` goes to 1 for the
+    /// program, which glides) instead of starting again.
+    pub mono: bool,
+    legato: Option<i32>,
     /// Adds the small human spread of timing and loudness (on by default).
     pub human: bool,
 }
@@ -256,7 +260,42 @@ impl Custom {
         let freq = info.find("freq").ok_or_else(|| anyhow!("the program has no `freq` control (write `freq = hslider(\"freq\", 440, 20, 20000, 0.01);` and use it: Faust leaves out a control the sound does not use)"))?.index;
         let gate = info.find("gate").ok_or_else(|| anyhow!("the program has no `gate` control (write `gate = button(\"gate\");` and use it: Faust leaves out a control the sound does not use)"))?.index;
         let gain = info.find("gain").map(|p| p.index);
-        Ok(Self { name: name.to_string(), range, module, freq, gain, gate, human: true })
+        let legato = info.find("legato").map(|p| p.index);
+        Ok(Self { name: name.to_string(), range, module, freq, gain, gate, mono: false, legato, human: true })
+    }
+
+    /// The controls other than `freq`, `gain`, `gate` and `legato`: what a curve can move.
+    pub fn control_list(&self) -> Vec<Control> {
+        self.module
+            .info
+            .params
+            .iter()
+            .filter(|p| p.kind != "button" && p.kind != "checkbox")
+            .filter(|p| !matches!(p.shortname.as_str(), "freq" | "gain" | "gate" | "legato"))
+            .map(|p| Control { name: p.shortname.clone(), min: p.min, max: p.max, init: p.init })
+            .collect()
+    }
+
+    /// Finds each moved control: (param index, min, max, the move).
+    fn resolve<'a>(&self, moves: &'a [Move]) -> Result<Vec<(i32, f32, f32, &'a Move)>> {
+        let ok = self.control_list();
+        let mut v = Vec::new();
+        for m in moves {
+            let name = m.control.trim();
+            let found = ok.iter().any(|c| c.name.eq_ignore_ascii_case(name));
+            let p = self.module.info.find(name).filter(|_| found);
+            let Some(p) = p else {
+                let names: Vec<&str> = ok.iter().map(|c| c.name.as_str()).collect();
+                if names.is_empty() {
+                    bail!("{} has no controls a curve can move", self.name);
+                }
+                bail!("{} has no control called '{}'; its controls are {}", self.name, name, names.join(", "));
+            };
+            if !m.points.is_empty() {
+                v.push((p.index, p.min, p.max, m));
+            }
+        }
+        Ok(v)
     }
 
     pub fn has_gain(&self) -> bool {
@@ -269,11 +308,17 @@ impl Custom {
 
     /// Renders and says what happened. `human` adds the timing and loudness spread.
     pub fn render_with(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64, human: bool) -> (kit::Stem, Stats) {
+        self.render_moves(notes, rate, total_s, seed, human, &[]).expect("no moves, nothing to refuse")
+    }
+
+    /// Renders with controls moving (set every 32 samples). Fails on a control the program does not have.
+    pub fn render_moves(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64, human: bool, moves: &[Move]) -> Result<(kit::Stem, Stats)> {
+        let moves = self.resolve(moves)?;
         let frames = (total_s.max(0.0) * rate as f64).round() as usize;
         let mut out = kit::Stem { l: vec![0.0; frames], r: vec![0.0; frames] };
         let mut stats = Stats::default();
         if frames == 0 {
-            return (out, stats);
+            return Ok((out, stats));
         }
         // Events: (sample, 0 = gate off / 1 = gate on, note index). Offs first at the same sample.
         let mut rng = Rng::new(seed ^ 0x6375_7374_6f6d);
@@ -316,6 +361,46 @@ impl Custom {
                     continue;
                 }
                 let key = notes[i].key;
+                if self.mono {
+                    if voices.is_empty() {
+                        match Dsp::new(&self.module, rate) {
+                            Ok(d) => voices.push(Voice::new(d)),
+                            Err(_) => {
+                                stats.trapped = true;
+                                continue;
+                            }
+                        }
+                    }
+                    let v = &mut voices[0];
+                    if v.dead {
+                        continue;
+                    }
+                    let slide = v.active && v.held;
+                    if let Some(l) = self.legato {
+                        v.dsp.set_param(l, if slide { 1.0 } else { 0.0 });
+                    }
+                    v.dsp.set_param(self.freq, midi_hz(key as f64) as f32);
+                    if let Some(g) = self.gain {
+                        v.dsp.set_param(g, gains[i]);
+                    }
+                    if !slide {
+                        if v.active {
+                            v.dsp.set_param(self.gate, 0.0);
+                            v.pending = true;
+                            retrig = true;
+                        } else {
+                            v.dsp.set_param(self.gate, 1.0);
+                        }
+                    }
+                    age += 1;
+                    v.active = true;
+                    v.held = true;
+                    v.note = i;
+                    v.key = key;
+                    v.age = age;
+                    v.quiet = 0;
+                    continue;
+                }
                 // The same key still sounding is struck again; else a free voice; else a new one;
                 // else the voice released longest ago, else the oldest held one.
                 let pick = voices
@@ -371,6 +456,18 @@ impl Custom {
             let mut next = ev.get(ei).map(|e| e.0).unwrap_or(frames).min(frames).min(pos + MAX_FRAMES);
             if retrig {
                 next = next.min(pos + 1);
+            }
+            if !moves.is_empty() {
+                next = next.min(pos + 32);
+                let t = pos as f64 / rate as f64;
+                for (idx, lo, hi, m) in &moves {
+                    if let Some(x) = m.at(t) {
+                        let x = if x.is_finite() { x.clamp(*lo, *hi) } else { *lo };
+                        for v in voices.iter_mut().filter(|v| v.active && !v.dead) {
+                            v.dsp.set_param(*idx, x);
+                        }
+                    }
+                }
             }
             let n = next.saturating_sub(pos).max(1).min(frames - pos);
             let mut sounding = 0;
@@ -429,7 +526,7 @@ impl Custom {
         for v in voices.iter().filter(|v| v.active && !v.held) {
             stats.longest_release_s = stats.longest_release_s.max((frames - v.off_at) as f64 / rate as f64);
         }
-        (out, stats)
+        Ok((out, stats))
     }
 }
 
@@ -462,6 +559,12 @@ impl Instrument for Custom {
     }
     fn render(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64) -> kit::Stem {
         self.render_with(notes, rate, total_s, seed, self.human).0
+    }
+    fn controls(&self) -> Vec<Control> {
+        self.control_list()
+    }
+    fn render_moving(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64, moves: &[Move]) -> Result<kit::Stem> {
+        Ok(self.render_moves(notes, rate, total_s, seed, self.human, moves)?.0)
     }
 }
 

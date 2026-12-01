@@ -1,0 +1,362 @@
+use super::*;
+use crate::model::Section;
+use crate::tracks::{KitRow, Point, Shape, Zone};
+
+const R: u32 = 48_000;
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("sj-track-render-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn wav(path: &Path, x: &[f32]) {
+    let spec = hound::WavSpec { channels: 1, sample_rate: R, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for v in x {
+        w.write_sample(*v).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+fn sine(f: f64, n: usize) -> Vec<f32> {
+    (0..n).map(|i| (std::f64::consts::TAU * f * i as f64 / R as f64).sin() as f32 * 0.5).collect()
+}
+
+/// One empty section of `bars` bars at 120 (two seconds a bar), played once, ending dead.
+fn song(dir: &Path, bars: u32) -> Song {
+    let mut s = Section::new("a");
+    s.bars = bars;
+    s.tempo = 120.0;
+    Song { sections: vec![s], order: vec!["a".into()], ending: "stop".into(), dir: Some(dir.to_path_buf()), ..Default::default() }
+}
+
+fn track(id: &str, sound: &str, clips: Vec<Clip>) -> Track {
+    let mut t = Track { id: id.into(), name: id.into(), sound: sound.into(), out: "master".into(), ..Default::default() };
+    t.parts.insert("a".into(), clips);
+    t
+}
+
+fn note(at: i64, len: i64, key: Key, vel: u8) -> crate::tracks::Note {
+    crate::tracks::Note { at, len, key, vel, glide: 0 }
+}
+
+fn notes(id: &str, ns: Vec<crate::tracks::Note>) -> Clip {
+    Clip::Notes(NoteClip { id: id.into(), notes: ns, ..Default::default() })
+}
+
+fn audio(id: &str, file: &str) -> AudioClip {
+    AudioClip { id: id.into(), file: file.into(), fade_in_s: Some(0.0), fade_out_s: Some(0.0), ..Default::default() }
+}
+
+fn mix(s: &Song) -> FreeMix {
+    let perf = crate::perform::perform(s).unwrap();
+    render(s, &perf, R, None).unwrap().expect("a mix")
+}
+
+fn crossings(x: &[f32]) -> usize {
+    x.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count()
+}
+
+#[test]
+fn kit_rows_round_robin_and_choke() {
+    let d = tmp("kit");
+    wav(&d.join("kick.wav"), &vec![0.5; 1000]);
+    wav(&d.join("kick2.wav"), &vec![0.25; 1000]);
+    wav(&d.join("open.wav"), &vec![0.4; 24000]);
+    wav(&d.join("closed.wav"), &vec![0.1; 1000]);
+    let mut lib = Library::default();
+    let mut k = KitDef { id: "mine".into(), ..Default::default() };
+    k.rows.insert("kick".into(), KitRow { file: "kick.wav".into(), alt: vec!["kick2.wav".into()], vel_amount: 1.0, ..Default::default() });
+    k.rows.insert("open-hat".into(), KitRow { file: "open.wav".into(), choke: "hat".into(), vel_amount: 1.0, ..Default::default() });
+    k.rows.insert("hat".into(), KitRow { file: "closed.wav".into(), choke: "hat".into(), vel_amount: 0.0, ..Default::default() });
+    lib.kits.insert("mine".into(), k);
+    lib.save(&d).unwrap();
+    let mut s = song(&d, 1);
+    let row = |r: &str| Key::Row(r.into());
+    // Kick on beat 2 and beat 3 (the second plays the other file), at full and half velocity; an open hat on
+    // beat 1 cut by a closed hat a quarter second later.
+    s.tracks.push(track("t1", "kit:mine", vec![notes("c1", vec![note(960, 240, row("kick"), 127), note(1920, 240, row("kick"), 127), note(0, 240, row("open-hat"), 127), note(480, 240, row("hat"), 10)])]));
+    let m = mix(&s);
+    let l = &m.stereo.l;
+    // One bar (2 s) and the three seconds a stopped song is left to ring.
+    assert_eq!(l.len(), 5 * R as usize);
+    assert_eq!(l[23_999], 0.0);
+    assert!((l[24_000 + 10] - 0.5).abs() < 1e-6, "{}", l[24_010]);
+    assert!((l[48_000 + 10] - 0.25).abs() < 1e-6, "{}", l[48_010]);
+    // The open hat is on until the closed hat comes in, then gone 5 ms later; the closed hat ignores velocity.
+    assert!((l[100] - 0.4).abs() < 1e-6);
+    assert!((l[12_000 + 400] - 0.1).abs() < 1e-6, "{}", l[12_400]);
+    assert!((l[11_000] - 0.4).abs() < 1e-6);
+    assert_eq!(m.stereo.l, m.stereo.r);
+}
+
+#[test]
+fn sampler_moves_pitch_and_ends_notes() {
+    let d = tmp("sampler");
+    wav(&d.join("a.wav"), &sine(441.0, 2 * R as usize));
+    let mut lib = Library::default();
+    lib.samplers.insert("s".into(), SamplerDef { id: "s".into(), zones: vec![Zone { file: "a.wav".into(), root: 69, lo: 0, hi: 127, vel_lo: 1, vel_hi: 127, ..Default::default() }], release_s: 0.05, attack_s: 0.0, oneshot: false });
+    lib.save(&d).unwrap();
+    let mut s = song(&d, 1);
+    // An octave up, half a second long, from the start.
+    s.tracks.push(track("t1", "sampler:s", vec![notes("c", vec![note(0, 960, Key::Pitch(81), 127)])]));
+    let m = mix(&s);
+    let l = &m.stereo.l;
+    let n = crossings(&l[0..R as usize / 4]);
+    assert!((218..=224).contains(&n), "{n} rises in a quarter second");
+    let after = l[(0.56 * R as f64) as usize..].iter().fold(0f32, |a, v| a.max(v.abs()));
+    assert_eq!(after, 0.0);
+    assert!(l[(0.52 * R as f64) as usize..(0.53 * R as f64) as usize].iter().any(|v| v.abs() > 0.01), "the release rings");
+}
+
+#[test]
+fn audio_clip_reverse_semitones_speed_loop() {
+    let d = tmp("audio");
+    let ramp: Vec<f32> = (0..R as usize).map(|i| i as f32 / R as f32).collect();
+    wav(&d.join("ramp.wav"), &ramp);
+    wav(&d.join("sine.wav"), &sine(300.0, R as usize));
+    let one = |c: AudioClip| {
+        let mut s = song(&d, 2);
+        s.tracks.push(track("t1", "", vec![Clip::Audio(c)]));
+        mix(&s).stereo.l
+    };
+    // As it is, a beat in.
+    let l = one(AudioClip { at: 960, ..audio("c", "ramp.wav") });
+    assert_eq!(l[23_999], 0.0);
+    assert!((l[24_000 + 1000] - 1000.0 / 48000.0).abs() < 1e-5);
+    assert_eq!(l[24_000 + 48_000 + 10], 0.0);
+    // Turned round.
+    let l = one(AudioClip { reverse: true, ..audio("c", "ramp.wav") });
+    assert!((l[1000] - (47_999.0 - 1000.0) / 48000.0).abs() < 1e-5, "{}", l[1000]);
+    // A cut: from 0.25 s, 0.5 s long; then a click guard when the fades are left out.
+    let l = one(AudioClip { src_start_s: 0.25, len_s: Some(0.5), ..audio("c", "ramp.wav") });
+    assert!((l[100] - (12_100.0 / 48000.0)).abs() < 1e-5);
+    assert_eq!(l[24_000 + 5], 0.0);
+    let l = one(AudioClip { fade_in_s: None, ..audio("c", "ramp.wav") });
+    assert!(l[120] < 120.0 / 48000.0 * 0.6);
+    // Up an octave, same length.
+    let l = one(AudioClip { semitones: 12.0, ..audio("c", "sine.wav") });
+    let n = crossings(&l[4800..43_200]);
+    assert!((470..=490).contains(&n), "{n} rises in 0.8 s");
+    assert!(l[(0.99 * R as f64) as usize..R as usize].iter().any(|v| v.abs() > 0.05), "it still plays at the end");
+    // A tape stop: speed 1 down to 0 over the clip's second; the read position is u - u²/2.
+    let l = one(AudioClip { speed: Some([1.0, 0.0]), ..audio("c", "ramp.wav") });
+    assert!((l[24_000] - 0.375).abs() < 1e-3, "{}", l[24_000]);
+    assert!((l[47_000] - 0.4999).abs() < 2e-3, "{}", l[47_000]);
+    // Looped to fill one bar (2 s): the second pass starts again from the beginning.
+    let l = one(AudioClip { len_s: Some(0.5), loop_bars: Some(1.0), ..audio("c", "ramp.wav") });
+    assert!((l[24_000 + 1000] - 1000.0 / 48000.0).abs() < 1e-4, "{}", l[25_000]);
+    assert!((l[72_000 + 1000] - 1000.0 / 48000.0).abs() < 1e-4);
+    assert_eq!(l[96_000 + 10], 0.0);
+    // Played at 60 bpm in a 120 section: stretched to half its length.
+    let l = one(AudioClip { played_bpm: Some(60.0), ..audio("c", "sine.wav") });
+    assert!(l[(0.45 * R as f64) as usize..(0.49 * R as f64) as usize].iter().any(|v| v.abs() > 0.05));
+    assert!(l[(0.51 * R as f64) as usize..].iter().all(|v| v.abs() < 1e-6));
+    // Gain points: 0 dB at the start, -20 dB a beat in.
+    let l = one(AudioClip { file: "ramp.wav".into(), gain_points: vec![[0.0, 0.0], [960.0, -20.0]], ..audio("c", "ramp.wav") });
+    let at = 36_000;
+    assert!((l[at] / (at as f32 / 48000.0) - 0.1).abs() < 1e-3);
+}
+
+#[test]
+fn clips_play_past_their_section() {
+    let d = tmp("past");
+    wav(&d.join("long.wav"), &vec![0.3; 5 * R as usize]);
+    let mut s = song(&d, 1);
+    let mut b = Section::new("b");
+    b.bars = 2;
+    b.tempo = 120.0;
+    s.sections.push(b);
+    s.order.push("b".into());
+    s.tracks.push(track("t1", "", vec![Clip::Audio(audio("c", "long.wav"))]));
+    let l = mix(&s).stereo.l;
+    assert_eq!(l.len(), 9 * R as usize);
+    assert!((l[(4.5 * R as f64) as usize] - 0.3).abs() < 1e-6);
+    assert_eq!(l[(5.5 * R as f64) as usize], 0.0);
+}
+
+fn dc(d: &Path) -> Clip {
+    wav(&d.join("dc.wav"), &vec![0.5; 2 * R as usize]);
+    Clip::Audio(audio("c", "dc.wav"))
+}
+
+#[test]
+fn level_curve_pan_and_mute() {
+    let d = tmp("curve");
+    let mut s = song(&d, 1);
+    let mut t = track("t1", "", vec![dc(&d)]);
+    t.curves.insert("a".into(), vec![Curve { param: "level".into(), points: vec![Point { at: 0, value: 0.0, shape: Shape::Lin }, Point { at: 1920, value: -12.0, shape: Shape::Lin }] }]);
+    s.tracks.push(t);
+    let l = mix(&s).stereo.l;
+    assert!((l[100] - 0.5).abs() < 3e-3);
+    // Half way through the ramp: -6 dB.
+    assert!((l[24_000] - 0.5 * db(-6.0)).abs() < 2e-3, "{}", l[24_000]);
+    assert!((l[60_000] - 0.5 * db(-12.0)).abs() < 1e-3);
+    // Hard left: all of it on the left, at +3 dB.
+    s.tracks[0].curves.clear();
+    s.tracks[0].pan = -1.0;
+    let m = mix(&s);
+    assert!((m.stereo.l[100] - 0.5 * std::f32::consts::SQRT_2).abs() < 1e-4);
+    assert!(m.stereo.r[100].abs() < 1e-6);
+    s.tracks[0].mute = true;
+    assert!(mix(&s).stereo.l.iter().all(|v| *v == 0.0));
+    // A soloed track leaves the others out.
+    s.tracks[0].mute = false;
+    let mut other = track("t2", "", vec![dc(&d)]);
+    other.solo = true;
+    other.level_db = -6.0;
+    s.tracks.push(other);
+    let m = mix(&s);
+    assert!((m.stereo.l[100] - 0.5 * db(-6.0)).abs() < 1e-4);
+}
+
+#[test]
+fn duck_dips_at_each_note() {
+    let d = tmp("duck");
+    wav(&d.join("click.wav"), &vec![0.0; 100]);
+    let mut lib = Library::default();
+    let mut k = KitDef { id: "k".into(), ..Default::default() };
+    k.rows.insert("kick".into(), KitRow { file: "click.wav".into(), vel_amount: 1.0, ..Default::default() });
+    lib.kits.insert("k".into(), k);
+    lib.save(&d).unwrap();
+    let mut s = song(&d, 1);
+    let mut pad = track("pad", "", vec![dc(&d)]);
+    pad.duck = Some(Duck { by: "kick".into(), depth: 0.8, release: 0.5 });
+    s.tracks.push(pad);
+    let mut kick = track("t2", "kit:k", vec![notes("n", vec![note(960, 100, Key::Row("kick".into()), 100)])]);
+    kick.name = "Kick".into();
+    s.tracks.push(kick);
+    let l = mix(&s).stereo.l;
+    assert!((l[23_000] - 0.5).abs() < 1e-6);
+    // 3 ms down, then back over half a beat (0.25 s).
+    let low = 24_000 + 144;
+    assert!((l[low] - 0.5 * 0.2).abs() < 1e-3, "{}", l[low]);
+    assert!((l[low + 6000] - 0.5 * 0.6).abs() < 1e-2, "{}", l[low + 6000]);
+    assert!((l[low + 12_100] - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn bus_with_a_send_and_a_group() {
+    let d = tmp("bus");
+    let mut s = song(&d, 1);
+    let mut t = track("t1", "", vec![dc(&d)]);
+    t.sends.insert("room".into(), -6.0);
+    s.tracks.push(t);
+    s.buses.push(Bus { name: "room".into(), level_db: -6.0, out: "master".into(), ..Default::default() });
+    let l = mix(&s).stereo.l;
+    assert!((l[100] - (0.5 + 0.5 * db(-12.0))).abs() < 1e-4, "{}", l[100]);
+    s.buses[0].mute = true;
+    assert!((mix(&s).stereo.l[100] - 0.5).abs() < 1e-6);
+    // A group: the track goes only through the bus, which feeds another bus.
+    s.buses[0].mute = false;
+    s.buses.push(Bus { name: "all".into(), level_db: -3.0, out: "master".into(), ..Default::default() });
+    s.buses[0].out = "all".into();
+    s.tracks[0].sends.clear();
+    s.tracks[0].out = "room".into();
+    assert!((mix(&s).stereo.l[100] - 0.5 * db(-9.0)).abs() < 1e-4);
+    s.buses[1].out = "room".into();
+    let perf = crate::perform::perform(&s).unwrap();
+    assert!(render(&s, &perf, R, None).is_err());
+}
+
+#[test]
+fn unchanged_tracks_come_from_the_cache() {
+    let d = tmp("cache");
+    let mut s = song(&d, 2);
+    let _ = dc(&d);
+    s.tracks.push(track("t2", "", vec![Clip::Audio(AudioClip { at: 960, ..audio("c", "dc.wav") })]));
+    // A tone, not a steady level, so the loudness reading (which ignores a steady offset) has something to read.
+    wav(&d.join("tone.wav"), &sine(1000.0, 2 * R as usize));
+    s.tracks.insert(0, track("t1", "", vec![Clip::Audio(audio("c", "tone.wav"))]));
+    let a = mix(&s);
+    s.tracks[1].level_db = -3.0;
+    let b = mix(&s);
+    assert!(Arc::ptr_eq(&a.tracks[0].1, &b.tracks[0].1));
+    assert!(!Arc::ptr_eq(&a.tracks[1].1, &b.tracks[1].1));
+    let perf = crate::perform::perform(&s).unwrap();
+    let m = meters(&s, &perf, &b, R);
+    assert_eq!(m.len(), 2);
+    assert!((m[0].peak_db - 20.0 * 0.5f32.log10()).abs() < 1e-3);
+    assert_eq!(m[0].sections.len(), 1);
+    assert!(m[0].sections[0].2 > -20.0 && m[0].sections[0].2 < 0.0);
+}
+
+#[test]
+fn a_song_without_tracks_has_no_mix() {
+    let d = tmp("none");
+    let s = song(&d, 1);
+    let perf = crate::perform::perform(&s).unwrap();
+    assert!(render(&s, &perf, R, None).unwrap().is_none());
+}
+
+#[test]
+fn builtin_kits_are_found() {
+    assert!(builtin_kit_dir("club").is_some());
+    assert_eq!(naked_key("kick"), Some(36));
+    assert_eq!(naked_key("HH"), Some(42));
+    assert_eq!(naked_key("K49"), Some(49));
+}
+
+/// A long song with many tracks: how long the first render and a one-note change take.
+#[test]
+fn many_tracks_timing() {
+    let d = tmp("big");
+    wav(&d.join("loop.wav"), &sine(220.0, 2 * R as usize));
+    wav(&d.join("hit.wav"), &sine(80.0, R as usize / 4));
+    let mut lib = Library::default();
+    let mut k = KitDef { id: "k".into(), ..Default::default() };
+    k.rows.insert("kick".into(), KitRow { file: "hit.wav".into(), vel_amount: 1.0, ..Default::default() });
+    lib.kits.insert("k".into(), k);
+    lib.save(&d).unwrap();
+    let mut s = song(&d, 8);
+    s.sections[0].id = "a".into();
+    // 8 bars at 120 = 16 s, played 19 times: about 5 minutes.
+    s.order = vec!["a".into(); 19];
+    for i in 0..20 {
+        let t = if i % 2 == 0 {
+            track(&format!("t{i}"), "", vec![Clip::Audio(AudioClip { loop_bars: Some(8.0), ..audio("c", "loop.wav") })])
+        } else {
+            track(&format!("t{i}"), "kit:k", vec![notes("n", (0..32).map(|b| note(b * 960, 100, Key::Row("kick".into()), 100)).collect())])
+        };
+        s.tracks.push(t);
+    }
+    let perf = crate::perform::perform(&s).unwrap();
+    let t0 = std::time::Instant::now();
+    render(&s, &perf, R, None).unwrap();
+    let first = t0.elapsed().as_secs_f64();
+    if let Clip::Notes(n) = &mut s.tracks[1].parts.get_mut("a").unwrap()[0] {
+        n.notes[3].vel = 90;
+    }
+    let t0 = std::time::Instant::now();
+    render(&s, &perf, R, None).unwrap();
+    let again = t0.elapsed().as_secs_f64();
+    eprintln!("20 tracks, {:.0} s of song: first {first:.2} s, one note changed {again:.3} s", perf.total_s);
+    assert!(again < first);
+}
+
+
+#[test]
+fn sound_curves_move_a_synth_control() {
+    let d = tmp("soundcurve");
+    let i = inst::load("wobble").expect("wobble loads");
+    let ctl = i.controls().into_iter().next().expect("wobble has a control");
+    let mut s = song(&d, 1);
+    s.tracks.push(track("t1", "wobble", vec![notes("n", vec![note(0, 3840, Key::Pitch(40), 100)])]));
+    let still = mix(&s).stereo;
+    let curve = Curve { param: format!("sound:{}", ctl.name), points: vec![Point { at: 0, value: ctl.min, shape: Shape::Lin }, Point { at: 3840, value: ctl.max, shape: Shape::Lin }] };
+    s.tracks[0].curves.insert("a".into(), vec![curve]);
+    let moved = mix(&s);
+    assert!(moved.notes.is_empty(), "{:?}", moved.notes);
+    let diff = still.l.iter().zip(&moved.stereo.l).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(diff > 1e-3, "the control did not change the sound ({diff})");
+    // A kit has no controls: the curve is left out with a note, the sound stays.
+    let mut k = song(&d, 1);
+    let mut t = track("t2", "kit:naked-drums", vec![notes("n", vec![note(0, 240, Key::Row("BD".into()), 100)])]);
+    t.curves.insert("a".into(), vec![Curve { param: "sound:cutoff".into(), points: vec![Point { at: 0, value: 1.0, shape: Shape::Lin }] }]);
+    k.tracks.push(t);
+    let m = mix(&k);
+    assert!(m.notes.iter().any(|n| n.contains("only a synth")), "{:?}", m.notes);
+    assert!(m.stereo.l.iter().any(|v| v.abs() > 0.01));
+}

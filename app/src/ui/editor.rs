@@ -1,0 +1,684 @@
+//! The editor for one free track in one part: a grid of notes (a kit's named rows, or piano keys), a velocity
+//! strip, its recordings with their settings, and a lane per moving setting. Each finished gesture is saved
+//! once, through `set_clip`, `remove_clip` or `set_curve`, as the person.
+
+use super::St;
+use super::tracks::{SecInfo, TracksView, track_colour};
+use crate::widgets::BRAND;
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use serde_json::{Value, json};
+use song::tracks::{AudioClip, Clip, Curve, Key, Note, Point, Shape, Track};
+
+const TPQ: i64 = song::TPQ as i64;
+const KEYS_W: f32 = 64.0;
+const VEL_H: f32 = 44.0;
+const CURVE_H: f32 = 54.0;
+
+pub const SNAPS: [(&str, i64); 6] = [("1 beat", TPQ), ("1/8", TPQ / 2), ("1/16", TPQ / 4), ("1/32", TPQ / 8), ("triplet 1/8", TPQ / 3), ("off", 1)];
+
+#[derive(Clone, Debug, PartialEq)]
+enum Drag {
+    /// A note being moved: its index, where on it it was picked up (ticks), and its key when picked up.
+    Move { idx: usize, grab: i64 },
+    Resize { idx: usize },
+    Vel { idx: usize },
+    Point { curve: usize, idx: usize },
+    Audio { idx: usize, grab: i64 },
+}
+
+/// The editor's working copy and what the mouse is doing.
+pub struct Editor {
+    pub track: String,
+    pub section: String,
+    /// The notes clip being edited.
+    clip: String,
+    snap: i64,
+    /// Width of one beat on screen.
+    zoom: f32,
+    /// The song version the working copy was read from.
+    rev: u64,
+    loaded: bool,
+    notes: Vec<Note>,
+    audio: Vec<AudioClip>,
+    curves: Vec<Curve>,
+    selected: Option<usize>,
+    drag: Option<Drag>,
+    /// Lowest and highest piano key shown.
+    lo: u8,
+    hi: u8,
+    new_row: String,
+}
+
+impl Editor {
+    pub fn new(track: &str, section: &str) -> Editor {
+        Editor {
+            track: track.into(),
+            section: section.into(),
+            clip: String::new(),
+            snap: TPQ / 4,
+            zoom: 64.0,
+            rev: 0,
+            loaded: false,
+            notes: vec![],
+            audio: vec![],
+            curves: vec![],
+            selected: None,
+            drag: None,
+            lo: 48,
+            hi: 84,
+            new_row: String::new(),
+        }
+    }
+
+    /// Reads the track's clips in the section afresh (when the song changed and nothing is held).
+    fn load(&mut self, t: &Track, rev: u64) {
+        let clips = t.parts.get(&self.section).cloned().unwrap_or_default();
+        let note_clips: Vec<&song::tracks::NoteClip> = clips.iter().filter_map(|c| if let Clip::Notes(n) = c { Some(n) } else { None }).collect();
+        if self.clip.is_empty() || !note_clips.iter().any(|n| n.id == self.clip) {
+            if !(self.loaded && self.clip_is_new(&clips)) {
+                self.clip = note_clips.first().map(|n| n.id.clone()).unwrap_or_else(|| "main".into());
+            }
+        }
+        self.notes = note_clips.iter().find(|n| n.id == self.clip).map(|n| n.notes.clone()).unwrap_or_default();
+        self.audio = clips.iter().filter_map(|c| if let Clip::Audio(a) = c { Some(a.clone()) } else { None }).collect();
+        self.curves = t.curves.get(&self.section).cloned().unwrap_or_default();
+        if !self.loaded {
+            let (lo, hi) = self.notes.iter().fold((127u8, 0u8), |m, n| match n.key {
+                Key::Pitch(k) => (m.0.min(k), m.1.max(k)),
+                _ => m,
+            });
+            if lo <= hi {
+                self.lo = lo.saturating_sub(7).max(12);
+                self.hi = (hi + 7).min(115).max(self.lo + 24);
+            }
+        }
+        self.selected = self.selected.filter(|i| *i < self.notes.len());
+        self.rev = rev;
+        self.loaded = true;
+    }
+
+    /// A clip id the person just made that the song does not have yet.
+    fn clip_is_new(&self, clips: &[Clip]) -> bool {
+        !clips.iter().any(|c| c.id() == self.clip)
+    }
+}
+
+/// Rounds to the nearest step of `snap`.
+pub fn snap_to(t: i64, snap: i64) -> i64 {
+    if snap <= 1 {
+        return t;
+    }
+    ((t as f64 / snap as f64).round() as i64) * snap
+}
+
+/// Rounds down to a step of `snap` (where a click lands).
+pub fn snap_down(t: i64, snap: i64) -> i64 {
+    if snap <= 1 { t } else { t.div_euclid(snap) * snap }
+}
+
+/// The range a moving setting is drawn and dragged in.
+pub fn param_range(param: &str) -> (f32, f32) {
+    match param {
+        "level" => (-40.0, 12.0),
+        "pan" => (-1.0, 1.0),
+        p if p.starts_with("send:") => (-40.0, 6.0),
+        p if p.starts_with("fx:") && !p.contains('.') => (0.0, 1.0),
+        _ => (0.0, 1.0),
+    }
+}
+
+/// The name of a moving setting in plain words.
+pub fn param_words(param: &str) -> String {
+    match param {
+        "level" => "How loud".into(),
+        "pan" => "Left to right".into(),
+        p => {
+            if let Some(b) = p.strip_prefix("send:") {
+                format!("How much goes to {b}")
+            } else if let Some(f) = p.strip_prefix("fx:") {
+                match f.split_once('.') {
+                    Some((fx, opt)) => format!("{fx}: {opt}"),
+                    None => format!("{f} (its slider)"),
+                }
+            } else if let Some(c) = p.strip_prefix("sound:") {
+                format!("The sound's {c}")
+            } else {
+                p.to_string()
+            }
+        }
+    }
+}
+
+impl St {
+    /// The editor window, when open.
+    pub(super) fn editor_window(&mut self, ctx: &egui::Context) {
+        let Some(mut ed) = self.tracks_ui.editor.take() else { return };
+        // While the view is being rebuilt the editor waits (it stays open).
+        let Some(tv) = self.view.as_ref().and_then(|v| v.tracks.clone()) else {
+            self.tracks_ui.editor = Some(ed);
+            return;
+        };
+        let Some(t) = tv.track(&ed.track).cloned() else {
+            // The track went away (removed or undone).
+            eprintln!("DBG notrack");
+            return;
+        };
+        let Some(sec) = tv.secs.get(&ed.section).cloned() else { eprintln!("DBG nosec"); return };
+        if !ed.loaded || (ed.rev != tv.rev && ed.drag.is_none()) {
+            ed.load(&t, tv.rev);
+        }
+        let mut open = true;
+        let title = format!("{} in {}", t.name, crate::builder::part_title(&ed.section));
+        egui::Window::new(RichText::new(&title).strong())
+            .id(egui::Id::new("track-editor"))
+            .open(&mut open)
+            .default_size(vec2(920.0, 520.0))
+            .max_height((ctx.content_rect().height() - 80.0).max(240.0))
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| self.editor_body(ui, &mut ed, &tv, &t, &sec));
+        eprintln!("DBG open={open}");
+        if open {
+            self.tracks_ui.editor = Some(ed);
+        }
+    }
+
+    fn editor_body(&mut self, ui: &mut Ui, ed: &mut Editor, tv: &TracksView, t: &Track, sec: &SecInfo) {
+        // Notes need something to play them: ask for a sound first.
+        if t.sound.is_empty() && t.parts.get(&ed.section).is_none_or(|c| c.iter().all(|c| matches!(c, Clip::Notes(n) if n.sound.is_empty()))) {
+            ui.label(format!("{} has no sound yet. Pick what plays its notes:", t.name));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_salt("editor-sounds").max_height(360.0).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for s in &tv.sounds {
+                        if ui.button(&s.label).clicked() {
+                            self.track_call("set_track", json!({ "track": t.id, "sound": s.name }), format!("{} now plays {}. Click in the grid to add notes.", t.name, s.label), format!("the sound of {}", t.name));
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        let is_kit = tv.is_kit(t);
+        let colour = track_colour(t);
+        // The top line: which notes, snap, zoom, more keys.
+        ui.horizontal(|ui| {
+            let ids: Vec<String> = t.parts.get(&ed.section).map(|c| c.iter().filter(|c| matches!(c, Clip::Notes(_))).map(|c| c.id().to_string()).collect()).unwrap_or_default();
+            if ids.len() > 1 || (!ids.is_empty() && !ids.contains(&ed.clip)) {
+                egui::ComboBox::from_id_salt("editor-clip").selected_text(format!("Notes: {}", ed.clip)).show_ui(ui, |ui| {
+                    for id in &ids {
+                        if ui.selectable_label(*id == ed.clip, id).clicked() && *id != ed.clip {
+                            ed.clip = id.clone();
+                            ed.loaded = false;
+                            ed.load(t, tv.rev);
+                        }
+                    }
+                });
+            }
+            ui.label("Snap");
+            let shown = SNAPS.iter().find(|s| s.1 == ed.snap).map(|s| s.0).unwrap_or("1/16");
+            egui::ComboBox::from_id_salt("editor-snap").selected_text(shown).width(90.0).show_ui(ui, |ui| {
+                for (w, v) in SNAPS {
+                    ui.selectable_value(&mut ed.snap, v, w);
+                }
+            });
+            ui.label("Zoom");
+            ui.add(egui::Slider::new(&mut ed.zoom, 16.0..=240.0).show_value(false));
+            if !is_kit {
+                if ui.small_button("Lower keys").clicked() {
+                    ed.lo = ed.lo.saturating_sub(12).max(0);
+                }
+                if ui.small_button("Higher keys").clicked() {
+                    ed.hi = (ed.hi + 12).min(127);
+                }
+            } else {
+                ui.add(egui::TextEdit::singleline(&mut ed.new_row).hint_text("another row").desired_width(80.0));
+            }
+            ui.label(RichText::new("Click to add a note, drag to move it, drag its end to make it longer, right-click to remove it.").weak().small());
+        });
+        let mut rows: Vec<Key> = if is_kit {
+            let mut r = tv.rows_of(t);
+            if r.is_empty() {
+                r = ["kick", "snare", "clap", "hat", "open hat"].iter().map(|s| s.to_string()).collect();
+            }
+            let extra = ed.new_row.trim().to_string();
+            if !extra.is_empty() && !r.contains(&extra) {
+                r.push(extra);
+            }
+            r.into_iter().map(Key::Row).collect()
+        } else {
+            (ed.lo..=ed.hi).rev().map(Key::Pitch).collect()
+        };
+        if rows.is_empty() {
+            rows.push(Key::Pitch(60));
+        }
+        let row_h = if is_kit { 22.0 } else { 13.0 };
+        let ticks = sec.ticks().max(TPQ);
+        let px_tick = ed.zoom / TPQ as f32;
+        let grid_w = ticks as f32 * px_tick;
+        let mut commit_notes = false;
+        let mut commit_curve: Option<usize> = None;
+        let mut commit_audio: Option<usize> = None;
+        let mut remove_curve: Option<usize> = None;
+        // Room is kept under the grid for a recording's settings and the "make a setting move" line.
+        let grid_max = (ui.available_height() - if ed.audio.is_empty() { 40.0 } else { 80.0 }).max(160.0);
+        egui::ScrollArea::both().id_salt("editor-grid").auto_shrink([false, true]).max_height(grid_max).show(ui, |ui| {
+            let curves_h = ed.curves.len() as f32 * CURVE_H;
+            let audio_h = if ed.audio.is_empty() { 0.0 } else { 30.0 };
+            let total_h = rows.len() as f32 * row_h + VEL_H + audio_h + curves_h + 8.0;
+            let (outer, _) = ui.allocate_exact_size(vec2(KEYS_W + grid_w + 4.0, total_h), Sense::hover());
+            let grid = Rect::from_min_size(outer.min + vec2(KEYS_W, 0.0), vec2(grid_w, rows.len() as f32 * row_h));
+            let vel = Rect::from_min_size(grid.left_bottom() + vec2(0.0, 4.0), vec2(grid_w, VEL_H - 4.0));
+            let audio_r = Rect::from_min_size(vel.left_bottom() + vec2(0.0, 4.0), vec2(grid_w, audio_h - 4.0));
+            let x_of = |tick: i64| grid.left() + tick as f32 * px_tick;
+            let tick_of = |x: f32| ((x - grid.left()) / px_tick).round() as i64;
+            let p = ui.painter().clone();
+            let v = ui.visuals().clone();
+            // Rows and their names.
+            for (i, k) in rows.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(grid.left(), grid.top() + i as f32 * row_h), vec2(grid_w, row_h));
+                let black = matches!(k, Key::Pitch(p) if matches!(p % 12, 1 | 3 | 6 | 8 | 10));
+                p.rect_filled(r, 0.0, if black { v.extreme_bg_color.gamma_multiply(0.75) } else { v.extreme_bg_color });
+                p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(0.5, v.faint_bg_color));
+                let kr = Rect::from_min_size(pos2(outer.left(), r.top()), vec2(KEYS_W - 2.0, row_h));
+                p.rect_filled(kr, 0.0, if black { Color32::from_gray(30) } else { Color32::from_gray(52) });
+                let show = is_kit || matches!(k, Key::Pitch(p) if p % 12 == 0) || row_h > 16.0;
+                if show {
+                    p.text(kr.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, k.label(), egui::FontId::proportional(10.0), v.text_color());
+                }
+            }
+            // Beats and bars.
+            let bar = sec.bar_ticks().max(1);
+            let mut tk = 0;
+            while tk <= ticks {
+                let strong = tk % bar == 0;
+                let x = x_of(tk);
+                p.line_segment([pos2(x, grid.top()), pos2(x, vel.bottom())], Stroke::new(if strong { 1.2 } else { 0.5 }, if strong { Color32::from_gray(110) } else { Color32::from_gray(60) }));
+                if strong {
+                    p.text(pos2(x + 2.0, grid.top()), egui::Align2::LEFT_TOP, format!("{}", tk / bar + 1), egui::FontId::proportional(9.0), v.weak_text_color());
+                }
+                tk += TPQ;
+            }
+            let row_of = |k: &Key| rows.iter().position(|r| r == k);
+            let note_rect = |n: &Note| row_of(&n.key).map(|i| Rect::from_min_max(pos2(x_of(n.at), grid.top() + i as f32 * row_h + 1.0), pos2(x_of(n.at + n.len).max(x_of(n.at) + 4.0), grid.top() + (i + 1) as f32 * row_h - 1.0)));
+            for (i, n) in ed.notes.iter().enumerate() {
+                if let Some(r) = note_rect(n) {
+                    let a = 0.45 + 0.55 * n.vel as f32 / 127.0;
+                    p.rect_filled(r, 2.0, crate::widgets::dim(colour, a));
+                    if ed.selected == Some(i) {
+                        p.rect_stroke(r, 2.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+                    }
+                }
+                let x = x_of(n.at);
+                let h = n.vel as f32 / 127.0 * (vel.height() - 2.0);
+                p.line_segment([pos2(x + 1.0, vel.bottom()), pos2(x + 1.0, vel.bottom() - h)], Stroke::new(2.5, if ed.selected == Some(i) { Color32::WHITE } else { colour }));
+            }
+            p.rect_stroke(vel, 0.0, Stroke::new(0.5, Color32::from_gray(70)), egui::StrokeKind::Inside);
+            p.text(pos2(outer.left() + 4.0, vel.center().y), egui::Align2::LEFT_CENTER, "How hard", egui::FontId::proportional(10.0), v.weak_text_color());
+
+            // The grid: add, move, lengthen, remove.
+            let resp = ui.interact(grid, ui.id().with("editor-notes"), Sense::click_and_drag());
+            let hit = |pos: Pos2, notes: &[Note]| notes.iter().enumerate().rev().find(|(_, n)| note_rect(n).is_some_and(|r| r.expand(1.0).contains(pos))).map(|(i, _)| i);
+            if resp.drag_started() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    if let Some(i) = hit(pos, &ed.notes) {
+                        let r = note_rect(&ed.notes[i]).unwrap();
+                        ed.selected = Some(i);
+                        ed.drag = Some(if pos.x > r.right() - 6.0_f32.min(r.width() / 3.0) { Drag::Resize { idx: i } } else { Drag::Move { idx: i, grab: tick_of(pos.x) - ed.notes[i].at } });
+                    }
+                }
+            }
+            if resp.dragged() {
+                if let (Some(pos), Some(d)) = (resp.interact_pointer_pos(), ed.drag.clone()) {
+                    match d {
+                        Drag::Move { idx, grab } => {
+                            let at = snap_to(tick_of(pos.x) - grab, ed.snap).clamp(-sec.bar_ticks(), ticks - 1);
+                            let row = (((pos.y - grid.top()) / row_h).floor() as isize).clamp(0, rows.len() as isize - 1) as usize;
+                            if let Some(n) = ed.notes.get_mut(idx) {
+                                n.at = at;
+                                n.key = rows[row].clone();
+                            }
+                        }
+                        Drag::Resize { idx } => {
+                            if let Some(n) = ed.notes.get_mut(idx) {
+                                let end = snap_to(tick_of(pos.x), ed.snap).max(n.at + ed.snap.max(TPQ / 16));
+                                n.len = end - n.at;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if resp.drag_stopped() && matches!(ed.drag, Some(Drag::Move { .. } | Drag::Resize { .. })) {
+                ed.drag = None;
+                commit_notes = true;
+            }
+            if resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    match hit(pos, &ed.notes) {
+                        Some(i) => ed.selected = Some(i),
+                        None => {
+                            let row = (((pos.y - grid.top()) / row_h).floor() as usize).min(rows.len() - 1);
+                            let at = snap_down(tick_of(pos.x), ed.snap).max(0);
+                            let len = if ed.snap > 1 { ed.snap } else { TPQ / 4 };
+                            ed.notes.push(Note { at, len, key: rows[row].clone(), vel: 100, glide: 0 });
+                            ed.selected = Some(ed.notes.len() - 1);
+                            commit_notes = true;
+                        }
+                    }
+                }
+            }
+            if resp.secondary_clicked() {
+                if let Some(i) = resp.interact_pointer_pos().and_then(|pos| hit(pos, &ed.notes)) {
+                    ed.notes.remove(i);
+                    ed.selected = None;
+                    commit_notes = true;
+                }
+            }
+            if let Some(i) = ed.selected {
+                if ui.input(|inp| inp.key_pressed(egui::Key::Delete) || inp.key_pressed(egui::Key::Backspace)) && !super::typing_now(ui.ctx()) && i < ed.notes.len() {
+                    ed.notes.remove(i);
+                    ed.selected = None;
+                    commit_notes = true;
+                }
+            }
+            if let Some(pos) = resp.hover_pos() {
+                if let Some(i) = hit(pos, &ed.notes) {
+                    let r = note_rect(&ed.notes[i]).unwrap();
+                    if pos.x > r.right() - 6.0_f32.min(r.width() / 3.0) {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    } else {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                }
+            }
+
+            // The velocity strip: drag a note's line up or down.
+            let vresp = ui.interact(vel, ui.id().with("editor-vel"), Sense::click_and_drag());
+            let near = |x: f32, notes: &[Note], sel: Option<usize>| {
+                if let Some(s) = sel.filter(|s| notes.get(*s).is_some_and(|n| (x_of(n.at) - x).abs() < 8.0)) {
+                    return Some(s);
+                }
+                notes.iter().enumerate().map(|(i, n)| (i, (x_of(n.at) - x).abs())).filter(|(_, d)| *d < 8.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+            };
+            if vresp.drag_started() || vresp.clicked() {
+                if let Some(pos) = vresp.interact_pointer_pos() {
+                    if let Some(i) = near(pos.x, &ed.notes, ed.selected) {
+                        ed.selected = Some(i);
+                        ed.drag = Some(Drag::Vel { idx: i });
+                    }
+                }
+            }
+            if let (Some(Drag::Vel { idx }), Some(pos)) = (ed.drag.clone(), vresp.interact_pointer_pos()) {
+                if vresp.dragged() || vresp.clicked() {
+                    if let Some(n) = ed.notes.get_mut(idx) {
+                        n.vel = (((vel.bottom() - pos.y) / (vel.height() - 2.0)) * 127.0).round().clamp(1.0, 127.0) as u8;
+                    }
+                }
+                if vresp.drag_stopped() || vresp.clicked() {
+                    ed.drag = None;
+                    commit_notes = true;
+                }
+            }
+
+            // Recordings: blocks to slide along.
+            if !ed.audio.is_empty() {
+                p.text(pos2(outer.left() + 4.0, audio_r.center().y), egui::Align2::LEFT_CENTER, "Recordings", egui::FontId::proportional(10.0), v.weak_text_color());
+                let lanes = ed.audio.len().max(1) as f32;
+                let mut rects = vec![];
+                for (i, a) in ed.audio.iter().enumerate() {
+                    let len = super::tracks::audio_ticks(a, sec, None).max(TPQ / 4);
+                    let h = audio_r.height() / lanes;
+                    let r = Rect::from_min_max(pos2(x_of(a.at), audio_r.top() + i as f32 * h), pos2(x_of(a.at + len), audio_r.top() + (i + 1) as f32 * h - 1.0));
+                    p.rect_filled(r, 2.0, crate::widgets::dim(colour, 0.4));
+                    p.rect_stroke(r, 2.0, Stroke::new(1.0, colour), egui::StrokeKind::Inside);
+                    let name = std::path::Path::new(&a.file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    p.with_clip_rect(r).text(r.left_center() + vec2(3.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(9.5), v.text_color());
+                    rects.push(r);
+                }
+                let aresp = ui.interact(audio_r, ui.id().with("editor-audio"), Sense::click_and_drag());
+                if aresp.drag_started() {
+                    if let Some(pos) = aresp.interact_pointer_pos() {
+                        if let Some(i) = rects.iter().position(|r| r.contains(pos)) {
+                            ed.drag = Some(Drag::Audio { idx: i, grab: tick_of(pos.x) - ed.audio[i].at });
+                        }
+                    }
+                }
+                if let (Some(Drag::Audio { idx, grab }), Some(pos)) = (ed.drag.clone(), aresp.interact_pointer_pos()) {
+                    if aresp.dragged() {
+                        ed.audio[idx].at = snap_to(tick_of(pos.x) - grab, ed.snap).clamp(-sec.bar_ticks(), ticks - 1);
+                    }
+                    if aresp.drag_stopped() {
+                        ed.drag = None;
+                        commit_audio = Some(idx);
+                    }
+                }
+            }
+
+            // A lane per moving setting.
+            for (ci, cv) in ed.curves.iter_mut().enumerate() {
+                let lane = Rect::from_min_size(pos2(grid.left(), audio_r.bottom() + 4.0 + ci as f32 * CURVE_H), vec2(grid_w, CURVE_H - 6.0));
+                p.rect_filled(lane, 0.0, v.extreme_bg_color);
+                p.text(pos2(outer.left() + 4.0, lane.top() + 2.0), egui::Align2::LEFT_TOP, param_words(&cv.param), egui::FontId::proportional(9.5), v.text_color());
+                let (mut lo, mut hi) = param_range(&cv.param);
+                for pt in &cv.points {
+                    lo = lo.min(pt.value);
+                    hi = hi.max(pt.value);
+                }
+                let y_of = |val: f32| lane.bottom() - (val - lo) / (hi - lo).max(1e-6) * lane.height();
+                let val_of = |y: f32| (lo + (lane.bottom() - y) / lane.height() * (hi - lo)).clamp(lo, hi);
+                let mut line = vec![];
+                for (k, pt) in cv.points.iter().enumerate() {
+                    if k > 0 && cv.points[k - 1].shape == Shape::Step {
+                        line.push(pos2(x_of(pt.at), y_of(cv.points[k - 1].value)));
+                    }
+                    line.push(pos2(x_of(pt.at), y_of(pt.value)));
+                }
+                if let (Some(f), Some(l)) = (line.first().copied(), line.last().copied()) {
+                    line.insert(0, pos2(lane.left(), f.y));
+                    line.push(pos2(lane.right(), l.y));
+                }
+                p.add(egui::Shape::line(line, Stroke::new(1.5, BRAND)));
+                for pt in &cv.points {
+                    p.circle_filled(pos2(x_of(pt.at), y_of(pt.value)), 4.0, Color32::WHITE);
+                }
+                let cresp = ui.interact(lane, ui.id().with(("editor-curve", ci)), Sense::click_and_drag()).on_hover_text("Drag a dot to move it, double-click to add one, right-click a dot to remove it.");
+                let hit_pt = |pos: Pos2, pts: &[Point]| pts.iter().position(|pt| pos2(x_of(pt.at), y_of(pt.value)).distance(pos) < 7.0);
+                if cresp.drag_started() {
+                    if let Some(i) = cresp.interact_pointer_pos().and_then(|pos| hit_pt(pos, &cv.points)) {
+                        ed.drag = Some(Drag::Point { curve: ci, idx: i });
+                    }
+                }
+                if let (Some(Drag::Point { curve, idx }), Some(pos)) = (ed.drag.clone(), cresp.interact_pointer_pos()) {
+                    if curve == ci {
+                        if cresp.dragged() {
+                            if let Some(pt) = cv.points.get_mut(idx) {
+                                pt.at = snap_to(tick_of(pos.x), ed.snap).clamp(0, ticks);
+                                pt.value = val_of(pos.y);
+                            }
+                        }
+                        if cresp.drag_stopped() {
+                            ed.drag = None;
+                            cv.points.sort_by_key(|p| p.at);
+                            commit_curve = Some(ci);
+                        }
+                    }
+                }
+                if cresp.clicked() && super::tracks::second_click(ui, &cresp, &format!("curve-{ci}")) {
+                    if let Some(pos) = cresp.interact_pointer_pos() {
+                        if hit_pt(pos, &cv.points).is_none() {
+                            cv.points.push(Point { at: snap_to(tick_of(pos.x), ed.snap).clamp(0, ticks), value: val_of(pos.y), shape: Shape::Lin });
+                            cv.points.sort_by_key(|p| p.at);
+                            commit_curve = Some(ci);
+                        }
+                    }
+                }
+                if cresp.secondary_clicked() {
+                    if let Some(i) = cresp.interact_pointer_pos().and_then(|pos| hit_pt(pos, &cv.points)) {
+                        cv.points.remove(i);
+                        if cv.points.is_empty() {
+                            remove_curve = Some(ci);
+                        } else {
+                            commit_curve = Some(ci);
+                        }
+                    }
+                }
+            }
+        });
+        // Below the grid: the recordings' settings and adding a moving setting.
+        for i in 0..ed.audio.len() {
+            if audio_strip(ui, &mut ed.audio[i]) {
+                commit_audio = Some(i);
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.menu_button("Make a setting move", |ui| {
+                let mut params: Vec<String> = vec!["level".into(), "pan".into()];
+                params.extend(tv.buses.iter().map(|b| format!("send:{}", b.name)));
+                params.extend(t.fx.iter().map(|f| format!("fx:{}", f.label())));
+                for prm in params {
+                    let have = ed.curves.iter().any(|c| c.param == prm);
+                    if ui.add_enabled(!have, egui::Button::new(param_words(&prm))).clicked() {
+                        let (lo, hi) = param_range(&prm);
+                        let mid = if prm == "level" || prm.starts_with("send:") { 0.0f32.clamp(lo, hi) } else { (lo + hi) / 2.0 };
+                        ed.curves.push(Curve { param: prm, points: vec![Point { at: 0, value: mid, shape: Shape::Lin }, Point { at: ticks, value: mid, shape: Shape::Lin }] });
+                        commit_curve = Some(ed.curves.len() - 1);
+                        ui.close();
+                    }
+                }
+            });
+            let n = ed.notes.len();
+            ui.label(RichText::new(match n {
+                0 => "No notes yet.".to_string(),
+                1 => "1 note.".to_string(),
+                n => format!("{n} notes."),
+            }).weak());
+        });
+
+        // Save what the gesture did, once.
+        let (track, section, name) = (t.id.clone(), ed.section.clone(), t.name.clone());
+        let part = crate::builder::part_title(&section);
+        if commit_notes {
+            if ed.notes.is_empty() {
+                if t.parts.get(&section).is_some_and(|c| c.iter().any(|c| c.id() == ed.clip)) {
+                    self.track_call("remove_clip", json!({ "track": track, "section": section, "clip": ed.clip }), format!("{name} plays nothing in {part} now."), format!("removing {name}'s notes in {part}"));
+                }
+            } else {
+                let mut notes = ed.notes.clone();
+                notes.sort_by(|a, b| a.at.cmp(&b.at).then(a.key.cmp(&b.key)));
+                self.track_call("set_clip", notes_args(&track, &section, &ed.clip, &notes), format!("Changed {name}'s notes in {part}."), format!("{name}'s notes in {part}"));
+            }
+        }
+        if let Some(i) = commit_audio {
+            if let Some(a) = ed.audio.get(i) {
+                self.track_call("set_clip", audio_args(&track, &section, a), format!("Changed {name}'s recording in {part}."), format!("{name}'s recording in {part}"));
+            }
+        }
+        if let Some(i) = remove_curve {
+            let param = ed.curves.remove(i).param;
+            self.track_call("set_curve", json!({ "track": track, "section": section, "param": param, "points": [] }), format!("{} stays put again in {part}.", param_words(&param)), format!("a moving setting in {part}"));
+        } else if let Some(i) = commit_curve {
+            if let Some(c) = ed.curves.get(i) {
+                self.track_call("set_curve", json!({ "track": track, "section": section, "param": c.param, "points": c.points }), format!("{} moves in {part} now.", param_words(&c.param)), format!("a moving setting in {part}"));
+            }
+        }
+    }
+}
+
+/// The arguments of `set_clip` for a notes clip.
+pub fn notes_args(track: &str, section: &str, clip: &str, notes: &[Note]) -> Value {
+    json!({ "track": track, "section": section, "clip": clip, "notes": notes })
+}
+
+/// The arguments of `set_clip` for a recording: all its settings, as `kind: "audio"`.
+pub fn audio_args(track: &str, section: &str, a: &AudioClip) -> Value {
+    let mut v = serde_json::to_value(Clip::Audio(a.clone())).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        let id = o.remove("id").unwrap_or(json!(a.id));
+        o.insert("clip".into(), id);
+        o.insert("track".into(), json!(track));
+        o.insert("section".into(), json!(section));
+    }
+    v
+}
+
+/// One line of settings for a recording; true when one was changed and let go.
+fn audio_strip(ui: &mut Ui, a: &mut AudioClip) -> bool {
+    let mut done = false;
+    let name = std::path::Path::new(&a.file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(name).strong());
+        let mut fin = |_ui: &mut Ui, r: egui::Response| {
+            if r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus()) {
+                done = true;
+            }
+        };
+        ui.label("Louder");
+        let r = ui.add(egui::DragValue::new(&mut a.gain_db).range(-40.0..=12.0).speed(0.2).suffix(" steps"));
+        fin(ui, r);
+        ui.label("Fade in");
+        let mut f = a.fade_in_s.unwrap_or(0.005);
+        let r = ui.add(egui::DragValue::new(&mut f).range(0.0..=10.0).speed(0.01).suffix(" s"));
+        if r.changed() {
+            a.fade_in_s = Some(f);
+        }
+        fin(ui, r);
+        ui.label("Fade out");
+        let mut f = a.fade_out_s.unwrap_or(0.005);
+        let r = ui.add(egui::DragValue::new(&mut f).range(0.0..=10.0).speed(0.01).suffix(" s"));
+        if r.changed() {
+            a.fade_out_s = Some(f);
+        }
+        fin(ui, r);
+        ui.label("Higher/lower");
+        let r = ui.add(egui::DragValue::new(&mut a.semitones).range(-24.0..=24.0).speed(0.1));
+        fin(ui, r);
+        let r = ui.checkbox(&mut a.reverse, "Backwards");
+        fin(ui, r);
+        let mut sp = a.speed.unwrap_or([1.0, 1.0]);
+        ui.label("Speed from");
+        let r1 = ui.add(egui::DragValue::new(&mut sp[0]).range(0.05..=4.0).speed(0.01));
+        ui.label("to");
+        let r2 = ui.add(egui::DragValue::new(&mut sp[1]).range(0.05..=4.0).speed(0.01));
+        if r1.changed() || r2.changed() {
+            a.speed = if sp == [1.0, 1.0] { None } else { Some(sp) };
+        }
+        fin(ui, r1);
+        fin(ui, r2);
+    });
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapping() {
+        assert_eq!(snap_to(250, 240), 240);
+        assert_eq!(snap_to(370, 240), 480);
+        assert_eq!(snap_down(470, 240), 240);
+        assert_eq!(snap_down(-10, 240), -240);
+        assert_eq!(snap_to(333, 1), 333);
+    }
+
+    #[test]
+    fn notes_go_out_as_the_tool_reads_them() {
+        let notes = vec![Note { at: 0, len: 240, key: Key::Row("kick".into()), vel: 100, glide: 0 }, Note { at: 480, len: 240, key: Key::Pitch(60), vel: 90, glide: 0 }];
+        let v = notes_args("t1", "a", "main", &notes);
+        assert_eq!(v["notes"], json!([[0, 240, "kick", 100], [480, 240, 60, 90]]));
+        let back: Vec<Note> = serde_json::from_value(v["notes"].clone()).unwrap();
+        assert_eq!(back, notes);
+    }
+
+    #[test]
+    fn a_recording_keeps_its_settings() {
+        let a = AudioClip { id: "horns".into(), file: "takes/h.wav".into(), at: 960, gain_db: -3.0, reverse: true, ..Default::default() };
+        let v = audio_args("t1", "a", &a);
+        assert_eq!(v["kind"], "audio");
+        assert_eq!(v["clip"], "horns");
+        assert!(v.get("id").is_none());
+        assert_eq!(v["at"], 960);
+        assert_eq!(v["reverse"], true);
+    }
+}

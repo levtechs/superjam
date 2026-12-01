@@ -12,6 +12,7 @@ pub mod lead;
 pub mod organ;
 pub mod sampled;
 pub mod sax;
+pub mod synths;
 pub mod trumpet;
 pub mod voice;
 mod util;
@@ -37,6 +38,55 @@ pub trait Instrument: Send + Sync {
     fn range(&self) -> (u8, u8);
     /// Renders the notes into a stem `total_s` seconds long at `rate`.
     fn render(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64) -> kit::Stem;
+    /// The controls a curve can move while the notes play (`sound:<control>` in a song). Empty for most.
+    fn controls(&self) -> Vec<Control> {
+        Vec::new()
+    }
+    /// Renders with some controls moving over time. Fails on a control the instrument does not have.
+    fn render_moving(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64, moves: &[Move]) -> Result<kit::Stem> {
+        if let Some(m) = moves.first() {
+            bail!("{} has no control called '{}': only Faust instruments have controls a curve can move", self.name(), m.control);
+        }
+        Ok(self.render(notes, rate, total_s, seed))
+    }
+}
+
+/// A control of an instrument that a curve can move, in its own unit (cutoff in Hz, rate in Hz, others 0..1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Control {
+    pub name: String,
+    pub min: f32,
+    pub max: f32,
+    pub init: f32,
+}
+
+/// One control moving over time: `(seconds, value)` points, straight lines between them, the first value
+/// before the first point and the last after the last. Values are clamped to the control's range.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Move {
+    pub control: String,
+    pub points: Vec<(f64, f32)>,
+}
+
+impl Move {
+    /// The value at `t` seconds (None with no points).
+    pub fn at(&self, t: f64) -> Option<f32> {
+        let p = &self.points;
+        let first = p.first()?;
+        if t <= first.0 {
+            return Some(first.1);
+        }
+        let i = p.partition_point(|x| x.0 <= t);
+        if i >= p.len() {
+            return Some(p[p.len() - 1].1);
+        }
+        let (a, b) = (p[i - 1], p[i]);
+        let span = b.0 - a.0;
+        if span <= 0.0 {
+            return Some(b.1);
+        }
+        Some(a.1 + (b.1 - a.1) * ((t - a.0) / span) as f32)
+    }
 }
 
 const LIST: [(&str, &str); 11] = [
@@ -55,7 +105,9 @@ const LIST: [(&str, &str); 11] = [
 
 /// The instruments: (name, one-line description).
 pub fn list() -> Vec<(String, String)> {
-    LIST.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    let mut v: Vec<(String, String)> = LIST.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    v.extend(synths::SYNTHS.iter().map(|s| (s.name.to_string(), s.about.to_string())));
+    v
 }
 
 pub use faust::{cache_key, project, set_project};
@@ -91,6 +143,9 @@ pub fn load(name: &str) -> Result<Box<dyn Instrument>> {
     if let Some(id) = name.trim().to_lowercase().strip_prefix(faust::PREFIX) {
         return Ok(Box::new(faust::load_named(id.trim())?));
     }
+    if let Some(s) = synths::load(name) {
+        return Ok(Box::new(s?));
+    }
     Ok(match name.trim().to_lowercase().as_str() {
         "bass" | "electric-bass" | "growlybass" => match bass::Sampled::open(&instruments_dir().join("growlybass")) {
             Ok(b) => Box::new(b),
@@ -114,7 +169,10 @@ pub fn load(name: &str) -> Result<Box<dyn Instrument>> {
         "flugelhorn" | "horn" => Box::new(trumpet::Trumpet::flugelhorn()),
         "sax" | "tenor-sax" | "saxophone" | "tenor" => Box::new(sax::Sax::tenor()),
         "alto-sax" | "alto" => Box::new(sax::Sax::alto()),
-        other => bail!("no instrument called '{other}'. Instruments: {}", LIST.iter().map(|x| x.0).collect::<Vec<_>>().join(", ")),
+        other => bail!(
+            "no instrument called '{other}'. Instruments: {}",
+            LIST.iter().map(|x| x.0).chain(synths::SYNTHS.iter().map(|s| s.name)).collect::<Vec<_>>().join(", ")
+        ),
     })
 }
 

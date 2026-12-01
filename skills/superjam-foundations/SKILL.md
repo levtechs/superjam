@@ -1,15 +1,19 @@
 ---
 name: superjam-foundations
-description: The base for driving SuperJam, a jam-first music app, as an agent. Covers connecting (the MCP server or the `sj` command), which project folder you are working on and how to keep experiments out of the person's projects, the draft-and-keep contract with the person, the 49 tools grouped by job with the guide topic to read for each, how to work from numbers and pictures since you cannot hear, and the traps earlier agents hit. Use it before any SuperJam work (writing or arranging a song, effect blocks, guitar tone, turning a recording into a song, mixing, exporting), and load it first from any more specific superjam-* skill.
+description: The base for making music with SuperJam as an agent. SuperJam holds a song as editable events (sections, any number of named tracks of notes, drum hits and audio clips, effects, sends, ducking and curves over time) and turns them into sound; agents write whole songs as Python scripts with the bundled `superjam` package (`sj run song.py`) or call its tools over MCP or `sj call`. Covers where work belongs (the music in SuperJam, only raw sounds and analysis in your own code), connecting, which project folder you are in, the draft-and-keep contract with the person, the tools by job, working from numbers and pictures since you cannot hear, and known traps. Use it before any SuperJam work (writing, remixing or arranging a song, sound design, effect blocks, guitar tone, mixing, exporting), and load it first from any more specific superjam-* skill.
 ---
 
 # SuperJam foundations
 
-SuperJam is for one person with a guitar. They play ideas; the app keeps them (takes and ideas), builds a band
-around them (real drummers' recorded grooves, a sampled bass, comping and written parts on built-in
-instruments) and turns them into a song they export. The person plays and decides by ear. You are the band's
-arranger and sound engineer, and **you cannot hear**: every tool that makes sound answers with numbers and a
-picture.
+SuperJam started as a jam app for one person with a guitar: they play ideas, the app keeps them and builds a band
+around them. It now also holds songs of any shape: sections in an order, and **any number of named tracks**, each
+holding notes, drum hits and audio clips per section, with its own sound, effects, sends, ducking and curves that
+move any of those over time. SuperJam turns all of it into sound. The person opens every note, hit, clip and curve
+in the window and changes it, or asks you to, **without anything being rendered again outside SuperJam**. That is
+the point of putting the music in SuperJam instead of in a WAV you made.
+
+You are the arranger, producer and engineer, and **you cannot hear**: every tool that makes sound answers with
+numbers and a picture.
 
 The manual is `sj guide` (topics below). It is kept up to date with the tools, so read the topic for your job
 instead of guessing. This skill covers what the manual does not: how to get in, whose project you are touching,
@@ -24,7 +28,7 @@ the rules of working with the person, and where the traps are.
 
 ## 1. Getting in
 
-The same 49 tools come two ways:
+The same tools come three ways:
 
 - **MCP**: `sj mcp [--session DIR] [--as NAME]`. In opencode, the `opencode-superjam` plugin registers it with
   no `--session`, so it always works on the window's open project. The tools show up as `superjam_<tool>` (in
@@ -33,6 +37,9 @@ The same 49 tools come two ways:
   printed: open them with your file reader, because they are half the answer. `sj call --json TOOL '{..}'` prints
   one object (`ok`, `text`, `data`, `pictures`). Other commands: `sj tools` (every tool with its argument
   schema), `sj guide [TOPIC]`, `sj path` (the project folder in use), `sj check` (is everything installed).
+- **Song scripts**: `sj run song.py` runs a Python script that uses the bundled `superjam` package on the project
+  (it sets `PYTHONPATH`, `SJ_SESSION` and `SJ_BIN`; `--python PY` picks your venv's Python). The package's manual
+  is `README.md` in the folder `sj package` prints: read it before your first script. Section 3 says when to use it.
 
 `sj` on the PATH is `~/.local/bin/sj`, which runs the installed app's copy. Inside the repo
 (`/Users/lev/code/superjam`), `cargo build -p sj` makes `target/debug/sj`.
@@ -51,17 +58,66 @@ window has open (`sj path` prints it). When the window switches projects, the ne
   there is no song yet. Everything under `~/Library/Application Support/superjam/projects/` belongs to the person,
   the "Demo - ..." projects included.
 
+For a song of your own in a work folder, make the project there: `SJ_SESSION="$PWD/My Song.sj"` (the folder name
+ends in `.sj`, so the person can double-click it to open it in SuperJam). Put that on every `sj` command.
+
 A project is a folder `Name.sj`: `state.json` (blocks, mix, loop), `song.json` and `song-<rev>.json` (every
 version), `accepted-song.json` (what the person last kept), `ideas.json`, `takes/` (their recordings),
 `blocks/`, `renders/`, `exports/`, `log.jsonl`. Read these if you need to, but change things only through
 tools. The window and other agents watch the folder, and a hand edit skips the checks and the undo history.
 
-## 3. The rules of working with the person
+## 3. Where the work goes: the music in SuperJam, sounds anywhere
+
+**If something can be a note, a hit, a clip, an effect, a send, a duck or a curve, put it in SuperJam.** Use your
+own code (numpy, librosa, demucs, anything) for what SuperJam does not do: separating stems, finding the tempo,
+chords and word times, analysing, and **making raw sounds** (one kick, one riser, one wobble note, a resampled
+phrase) saved as WAV files. Then play those WAVs from SuperJam as kit rows, sampler zones, slices or audio clips.
+
+Do **not** mix or sequence music into a WAV and drop it in as a clip when SuperJam could hold the events. A whole
+drum lane rendered in numpy is one block the person cannot touch; the same drums as kit hits are 400 hits they can
+move, mute or change the sound of. An earlier agent made an excellent remix entirely in numpy and placed 53 rendered
+WAVs into SuperJam; the person could change nothing in it. That is what this section exists to prevent.
+
+| You want | In SuperJam |
+|---|---|
+| A drum pattern, fills, rolls that speed up | A track with a kit (`kit:club`, or your own WAVs via `sj.kit`), `pattern()`, `hit()` in a loop over `grid()` |
+| Risers, impacts, sirens, horns, sweeps, reverse cymbals | Rows of `kit:club`, or your own WAV as a kit row or an audio clip |
+| Vocal chops, a hook repeated and pitched up | `sj.slices()` on the separated vocal, then `hit()`; pitch with `semitones` per clip or a sampler |
+| Bass, leads, supersaws, pads, plucks, piano, organ, brass | Built-in instruments and synths (`sj call list_sounds {}`), `custom:<id>` from `create_instrument`, or one note you rendered, played from `sj.sampler()` |
+| A wobble, a filter opening over 8 bars, a volume build | Curves: `sound:<control>`, `fx:<block>.<option>`, `level`, `send:<bus>` |
+| Sidechain pumping | `duck(by="Kick", ...)` |
+| Reverb or delay throws | A bus with the effect and `send()` per track (or a `send:` curve) |
+| A sample sped up, slowed, reversed, a tape stop | An audio clip with `semitones`, `bpm`, `reverse`, `speed=(1, 0)` |
+| An effect no block has | `create_block` (a small Faust program, section 7); only as a last resort render it into a WAV, and say so with `made_by` |
+| Loudness for the club | Effects on the master and `export(loudness=...)`, judged from `render()` numbers |
+
+The one place for a whole rendered WAV: a stretch that truly needs sample-level processing SuperJam cannot express.
+Keep it as short as the effect needs, keep the notes around it as events, and tell the person which part is baked.
+
+## 4. Writing a song as a script
+
+For more than a few changes (a new song, a remix, a whole arrangement), write a script with the `superjam`
+package and run it with `sj run`. It is the same timeline you would write in numpy, with events instead of samples:
+`sj.at(section, bar, beat)` positions (bars and beats from 1), tracks with `note`, `hit`, `chord`, `pattern`,
+`audio`, `fx`, `send`, `duck` and `curve(...).ramp(...)`. `song.submit()` sends it all as one draft;
+`song.render()` returns the numbers to judge it by. Read `$(sj package)/superjam/README.md` first.
+
+- Work in rounds: change the script, `sj run` it, read `render()`, fix. Each run sends only what changed.
+- Fix the music in the script (a velocity, a level, a curve, a note), never by processing the exported WAV.
+- Keep the script and your WAVs in the work folder next to the project; the files your sounds use are copied into
+  the project, so the person keeps them.
+- Small edits later (the person asks to move one hit): use the single tools (`set_clip`, `set_track`,
+  `set_curve`) or run the script again with the change. Never rebuild everything for one note.
+
+## 5. The rules of working with the person
 
 - **Everything you change is a draft.** A new or revised block plays at once but stays unkept, and a song change
   leaves the person's last kept version in place. They keep or reject it by listening. Call `accept`,
   `accept_song` or `accept_instrument` only when the person asks you to, or your task says so (for example a solo
   production run with nobody to listen).
+- **Drafts are kept part by part.** `review_draft` shows the draft as a tree (song, sections, each track, each
+  track's section and clip); `keep_draft` with `paths` keeps only those parts. The person usually does this in the
+  window. Call `keep_draft` yourself only when told to.
 - **Going back**: `undo_song` steps the song back one version, `reject_song` returns to the kept version,
   `reject` takes back a block draft. Undo never deletes the WAVs in `takes/`.
 - **Never make sound and never open the microphone.** No `afplay`, no opening audio files. Use `transport` only
@@ -75,7 +131,7 @@ tools. The window and other agents watch the folder, and a hand edit skips the c
   0:42."
 - **Passing the checks means safe and pointed the right way, not good.** Say so. The person's ears decide.
 
-## 4. First moves, every time
+## 6. First moves, every time
 
 1. `get_state`: the loop, every chain and block, drafts, and what others changed since you last looked.
 2. `get_song`: facts, order, every section's chords and parts. Add `section` and `grid: true` to get a sixteenth
@@ -85,11 +141,12 @@ tools. The window and other agents watch the folder, and a hand edit skips the c
 4. Read the guide topic for your job, once and properly. Before writing parts, also call `get_song_options` for
    the instruments, comping patterns, bass styles and drum edits.
 
-## 5. Jobs, guide topics and tools
+## 7. Jobs, guide topics and tools
 
 | Job | `sj guide` topic | Tools |
 |---|---|---|
-| Write or arrange a song | Songs | `set_song`, `set_section` (`copy_from`), `find_grooves`, `set_drums`, `set_bass`, `set_part`, `remove_from_song`, `set_tempo`, `set_key`, `render_song`, `undo_song` |
+| Any tracks: notes, hits, audio clips, effects, sends, ducking, curves | `README.md` of the package (`sj package`) | `sj run`, `get_tracks`, `apply_song_change`, `add_track`, `set_track`, `remove_track`, `set_clip`, `remove_clip`, `set_curve`, `add_bus`, `set_bus`, `add_kit`, `add_sampler`, `list_sounds`, `review_draft`, `keep_draft` |
+| The band lanes (drums, bass, guitar, keys, lead: grooves, comping, bass styles) | Songs | `set_song`, `set_section` (`copy_from`), `find_grooves`, `set_drums`, `set_bass`, `set_part`, `remove_from_song`, `set_tempo`, `set_key`, `render_song`, `undo_song` |
 | Turn the person's recording into a song | Recordings | `read_recording`, `keep_phrase`, `bass_from_take`, `set_take` |
 | An effect (a "block": one small Faust program, one slider) | Workflow, then Contract, Manifest, Checks, Measurements, Faust essentials, Words to signal | `search_library`, `get_faust_doc`, `create_block`, `revise_block`, `render_and_measure`, `probe_block`, `set_slider`, `set_option`, `move_block`, `remove_block` |
 | Guitar tone like a record | Guitar tone | `describe_tone`, `match_tone` |
@@ -99,7 +156,7 @@ tools. The window and other agents watch the folder, and a hand edit skips the c
 | Hand a part to the person to play | Songs | `part_for_playing` |
 | The practice loop, when there is no song | Workflow | `set_loop`, `set_song_loop` (makes one song section the loop that blocks are checked on) |
 
-## 6. Working without ears
+## 8. Working without ears
 
 Work in rounds: change, render, read, fix. `render_song` takes about a second for every 20 s of song. It returns
 the loudness of each section, each part's level, the balance against pink noise, warnings, the WAV path and a
@@ -112,7 +169,7 @@ For one block, `render_and_measure` compares it off and on at matched loudness, 
 test signals. When an answer ends with "Next:", that is the tool's suggestion for the next step; follow it
 unless you have a reason not to.
 
-## 7. Traps (checked against the current build, 2026-11-30)
+## 9. Traps (checked against the current build, 2026-11-30)
 
 - **A relative `path` in `export_song_wav` or `export_wav` is relative to the project folder**, not to your
   working folder. Give an absolute path.
@@ -141,7 +198,7 @@ unless you have a reason not to.
 - **Renders are big** (about 30 MB for a 2-minute WAV) and pile up in `renders/`. In a project of your own,
   delete old ones when you are done with them.
 
-## 8. Reporting
+## 10. Reporting
 
 To the person: plain words, as in section 3. To whoever gave you the task: also list every tool that was
 confusing, missing, slow or wrong, each with the call that showed it. The owner fixes tools from those lists.

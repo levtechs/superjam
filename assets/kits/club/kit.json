@@ -1,0 +1,107 @@
+{
+ "id": "club",
+ "name": "Club",
+ "description": "Electronic one-shots for house, techno, EDM and drum & bass: kicks, claps, snares, hats, cymbals, toms, risers and effects. Made in tools/make_club_kit.py.",
+ "rows": {
+  "kick": {
+   "file": "kick.wav"
+  },
+  "kick-hard": {
+   "file": "kick-hard.wav"
+  },
+  "kick-sub": {
+   "file": "kick-sub.wav"
+  },
+  "clap": {
+   "file": "clap.wav"
+  },
+  "snare": {
+   "file": "snare.wav"
+  },
+  "snare-tight": {
+   "file": "snare-tight.wav"
+  },
+  "rim": {
+   "file": "rim.wav",
+   "gain_db": -4
+  },
+  "hat": {
+   "file": "hat.wav",
+   "gain_db": -6,
+   "choke": "hat"
+  },
+  "open-hat": {
+   "file": "open-hat.wav",
+   "gain_db": -7,
+   "choke": "hat"
+  },
+  "ride": {
+   "file": "ride.wav",
+   "gain_db": -8
+  },
+  "crash": {
+   "file": "crash.wav",
+   "gain_db": -6
+  },
+  "impact": {
+   "file": "impact.wav",
+   "gain_db": -2
+  },
+  "riser-2s": {
+   "file": "riser-2s.wav",
+   "gain_db": -4,
+   "vel_amount": 0.5
+  },
+  "riser-4s": {
+   "file": "riser-4s.wav",
+   "gain_db": -4,
+   "vel_amount": 0.5
+  },
+  "riser-8s": {
+   "file": "riser-8s.wav",
+   "gain_db": -4,
+   "vel_amount": 0.5
+  },
+  "downlifter": {
+   "file": "downlifter.wav",
+   "gain_db": -4,
+   "vel_amount": 0.5
+  },
+  "noise-sweep": {
+   "file": "noise-sweep.wav",
+   "gain_db": -5,
+   "vel_amount": 0.5
+  },
+  "siren": {
+   "file": "siren.wav",
+   "gain_db": -6,
+   "vel_amount": 0.5
+  },
+  "air-horn": {
+   "file": "air-horn.wav",
+   "gain_db": -5,
+   "vel_amount": 0.5
+  },
+  "reverse-cymbal": {
+   "file": "reverse-cymbal.wav",
+   "gain_db": -5,
+   "vel_amount": 0.5
+  },
+  "snap": {
+   "file": "snap.wav",
+   "gain_db": -4
+  },
+  "shaker": {
+   "file": "shaker.wav",
+   "gain_db": -9
+  },
+  "tom-lo": {
+   "file": "tom-lo.wav",
+   "gain_db": -3
+  },
+  "tom-hi": {
+   "file": "tom-hi.wav",
+   "gain_db": -3
+  }
+ }
+}

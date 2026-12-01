@@ -8,13 +8,17 @@ use std::io::{BufRead, Write};
 
 const VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
-const INSTRUCTIONS: &str = "SuperJam is a jam tool where a person plays and you shape the sound. You build effects as \
-blocks: a small Faust program with one slider, which the person hears at once in the player and accepts or rejects. \
-You cannot hear; tools return measurements and pictures instead. Start with get_state, read get_guide once before \
-writing your first block, and search_library before inventing something from nothing. Keep blocks small and \
-stack them. After creating or changing a block, say in two or three sentences what the slider does and what to \
-listen for. If other agents may be working on the same project, pass `as` with a short name of your own in every \
-call: each name is told what the person and the other names changed since its last call.";
+const INSTRUCTIONS: &str = "SuperJam holds a song as editable events: sections in an order and any number of named \
+tracks of notes, drum hits and audio clips, with effects, sends, ducking and curves over time. It turns them into \
+sound, and the person edits every event in the window. Put the music in SuperJam: use your own code only for what \
+SuperJam does not do (separating stems, analysis, making raw sounds as WAV files that tracks then play as kit rows, \
+samplers or clips), never to mix or sequence music into a WAV. For a whole song or arrangement, write a Python \
+script with the bundled `superjam` package and run it with `sj run song.py` (its manual: README.md in the folder \
+`sj package` prints); for small edits use the track tools (guide topic Tracks). You cannot hear: render_song returns numbers and a \
+picture. Start with get_state. These tools work on the project the person's window has open: for a song of your \
+own, use the `sj` command with SJ_SESSION set to a project folder of yours. Everything you change is a draft the \
+person keeps or drops, part by part. Pass `as` with a short name of your own in every call. If the \
+superjam-foundations skill is available, load it first.";
 
 pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

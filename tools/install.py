@@ -124,6 +124,12 @@ def build_app(bins, folder, register):
             shutil.copy2(faust / name, contents / "Resources" / "faust" / name)
     for name in FAUST_DIRS:
         shutil.copytree(faust / name, contents / "Resources" / "faust" / name, symlinks=True)
+    # The built-in kits (assets/kits/<id>/kit.json and its WAVs), found at Contents/Resources/kits.
+    if (ROOT / "assets" / "kits").is_dir():
+        shutil.copytree(ROOT / "assets" / "kits", contents / "Resources" / "kits")
+    # The `superjam` Python package for song scripts (`sj run`, `sj package`), found at Contents/Resources/python.
+    shutil.copytree(ROOT / "python" / "superjam", contents / "Resources" / "python" / "superjam",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     with open(contents / "Info.plist", "wb") as f:
         plistlib.dump(info_plist(version(), node_path()), f)
     # An ad hoc signature: enough for the Mac to remember the microphone permission for this app.

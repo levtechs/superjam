@@ -67,6 +67,19 @@ fn read_version(dir: &Path, rev: u64) -> Option<Song> {
     std::fs::read_to_string(store::version_path(dir, rev)).ok().and_then(|t| serde_json::from_str(&t).ok())
 }
 
+/// One stored version of the song (None for 0 or a missing one).
+pub fn version(dir: &Path, rev: u64) -> Option<Song> {
+    read_version(dir, rev)
+}
+
+/// Saves `song` (the person's kept song with chosen parts of the draft) as a new version and makes it the accepted
+/// one: what of the draft wasn't chosen is dropped. `undo_song` brings the draft back.
+pub fn keep(dir: &Path, song: Song, note: &str) -> Result<Song> {
+    let s = store::save(dir, song, note)?;
+    save(dir, &Accepted { rev: s.rev, by: None })?;
+    Ok(s)
+}
+
 /// The song without its version bookkeeping, for comparing.
 fn bare(s: &Song) -> Value {
     let mut v = val(s);
@@ -118,6 +131,42 @@ fn rebase(dir: &Path, accepted: u64, before: u64, after: u64) -> Result<Option<u
     if b.order != a.order && a.order.iter().all(|id| acc.section(id).is_some()) {
         acc.order = a.order.clone();
         moved = true;
+    }
+    // Free tracks (by id) and buses (by name) the person changed, added or removed.
+    for t in &a.tracks {
+        if b.tracks.iter().find(|x| x.id == t.id) == Some(t) {
+            continue;
+        }
+        let mut t = t.clone();
+        t.parts.retain(|k, _| acc.section(k).is_some());
+        t.curves.retain(|k, _| acc.section(k).is_some());
+        match acc.tracks.iter_mut().find(|x| x.id == t.id) {
+            Some(slot) => *slot = t,
+            None => acc.tracks.push(t),
+        }
+        moved = true;
+    }
+    for t in &b.tracks {
+        if !a.tracks.iter().any(|x| x.id == t.id) && acc.tracks.iter().any(|x| x.id == t.id) {
+            acc.tracks.retain(|x| x.id != t.id);
+            moved = true;
+        }
+    }
+    for x in &a.buses {
+        if b.buses.iter().find(|y| y.name == x.name) == Some(x) {
+            continue;
+        }
+        match acc.buses.iter_mut().find(|y| y.name == x.name) {
+            Some(slot) => *slot = x.clone(),
+            None => acc.buses.push(x.clone()),
+        }
+        moved = true;
+    }
+    for x in &b.buses {
+        if !a.buses.iter().any(|y| y.name == x.name) && acc.buses.iter().any(|y| y.name == x.name) {
+            acc.buses.retain(|y| y.name != x.name);
+            moved = true;
+        }
     }
     if !moved {
         return Ok(None);
@@ -214,6 +263,41 @@ pub fn changes(old: &Song, new: &Song) -> Vec<String> {
     if old.order != new.order {
         out.push("order changed".into());
     }
+    // Free tracks (by id) and buses, one line each.
+    for t in &new.tracks {
+        match old.tracks.iter().find(|x| x.id == t.id) {
+            None => out.push(format!("track {} added", t.name)),
+            Some(o) if o != t => {
+                let mut secs: Vec<&String> = t.parts.keys().chain(t.curves.keys()).chain(o.parts.keys()).chain(o.curves.keys()).filter(|k| val(&o.parts.get(*k)) != val(&t.parts.get(*k)) || val(&o.curves.get(*k)) != val(&t.curves.get(*k))).collect();
+                secs.sort();
+                secs.dedup();
+                let name = if o.name != t.name { format!("{} (was {})", t.name, o.name) } else { t.name.clone() };
+                if secs.is_empty() {
+                    out.push(format!("track {name} settings changed"));
+                } else {
+                    out.push(format!("track {name}: {} changed", secs.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+                }
+            }
+            _ => {}
+        }
+    }
+    for o in &old.tracks {
+        if !new.tracks.iter().any(|x| x.id == o.id) {
+            out.push(format!("track {} removed", o.name));
+        }
+    }
+    for b in &new.buses {
+        match old.buses.iter().find(|x| x.name == b.name) {
+            None => out.push(format!("bus {} added", b.name)),
+            Some(o) if o != b => out.push(format!("bus {} changed", b.name)),
+            _ => {}
+        }
+    }
+    for o in &old.buses {
+        if !new.buses.iter().any(|x| x.name == o.name) {
+            out.push(format!("bus {} removed", o.name));
+        }
+    }
     out
 }
 
@@ -242,7 +326,7 @@ pub fn pending(dir: &Path) -> Result<Option<(Value, Option<Song>)>> {
 pub fn line(d: &Value) -> String {
     let ch: Vec<&str> = d["changes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
     format!(
-        "Song draft pending: version {} by {} is playing; the human last accepted version {}. Changes: {}. The human decides (accept_song keeps it, reject_song goes back).",
+        "Song draft pending: version {} by {} is playing; the human last accepted version {}. Changes: {}. The human decides: accept_song keeps it all, reject_song goes back, review_draft lists it part by part and keep_draft with paths keeps only those parts.",
         d["rev"],
         d["by"].as_str().unwrap_or("someone"),
         d["accepted_rev"],

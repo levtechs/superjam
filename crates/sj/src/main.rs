@@ -14,10 +14,27 @@ const HELP: &str = "sj: SuperJam's agent side
   sj tools                                list the tools
   sj guide [TOPIC]                        print the block-writing guide
   sj path                                 print the session folder
+  sj run SCRIPT.py [ARGS...]              run a song script that uses the `superjam` Python package on the session
+          --python PY                     the Python to use (default $SJ_PYTHON, else python3)
+  sj package                              print the folder holding the `superjam` Python package (for PYTHONPATH)
   sj check                                say whether everything SuperJam needs is on this computer
 
 The session folder is --session, or $SJ_SESSION, or the project open in the SuperJam window
 (before any project was opened: ~/Library/Application Support/superjam/session).";
+
+/// The folder holding the `superjam` Python package: Contents/Resources/python inside SuperJam.app, else the repo's.
+fn package_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("SJ_PACKAGE_DIR") {
+        return PathBuf::from(p);
+    }
+    if let Some(bundled) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("../Resources/python")))
+        && bundled.join("superjam/__init__.py").is_file()
+    {
+        return bundled.canonicalize().unwrap_or(bundled);
+    }
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python");
+    dev.canonicalize().unwrap_or(dev)
+}
 
 /// Prints a line; a closed pipe (`sj call ... | head`) ends the program quietly.
 macro_rules! say {
@@ -108,6 +125,43 @@ fn main() -> Result<()> {
         "path" => {
             say!("{}", Session::open(session_dir)?.dir.display());
             Ok(())
+        }
+        "package" => {
+            say!("{}", package_dir().display());
+            Ok(())
+        }
+        "run" => {
+            // A song script: the `superjam` package on PYTHONPATH, this program as SJ_BIN, the session as SJ_SESSION.
+            let mut rest: Vec<String> = args[1..].to_vec();
+            let mut python = std::env::var("SJ_PYTHON").unwrap_or_else(|_| "python3".into());
+            if let Some(i) = rest.iter().position(|a| a == "--python") {
+                if i + 1 >= rest.len() {
+                    bail!("--python needs a program, e.g. --python ~/.venvs/music/bin/python");
+                }
+                python = rest.remove(i + 1);
+                rest.remove(i);
+            }
+            if rest.is_empty() {
+                bail!("which script? `sj run song.py` (it starts with `import superjam as sj`)");
+            }
+            let session = Session::open(session_dir)?;
+            let pkg = package_dir();
+            let path = match std::env::var("PYTHONPATH") {
+                Ok(p) if !p.is_empty() => format!("{}:{p}", pkg.display()),
+                _ => pkg.display().to_string(),
+            };
+            let mut cmd = std::process::Command::new(&python);
+            cmd.args(&rest)
+                .env("PYTHONPATH", path)
+                .env("SJ_SESSION", &session.dir)
+                .env("SJ_BIN", std::env::current_exe()?)
+                .env_remove("SJ_DRY");
+            if let Some(w) = &who {
+                cmd.env("SJ_AS", w);
+            }
+            drop(session);
+            let status = cmd.status().map_err(|e| anyhow::anyhow!("could not start {python}: {e}"))?;
+            std::process::exit(status.code().unwrap_or(1));
         }
         "check" => {
             // What SuperJam needs on this computer, one line each, with what to do when something is missing.

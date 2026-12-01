@@ -76,6 +76,9 @@ pub struct Mix {
     pub limiter: Limiter,
     /// The last-resort limiter at the output.
     pub limit: bool,
+    /// Whether the song's own tracks (the extra entry after `SOURCES` in the loops, already
+    /// mixed) are heard: with no solo or the master soloed.
+    pub free_audible: bool,
     bl: Vec<f32>,
     br: Vec<f32>,
     dl: Vec<f32>,
@@ -151,6 +154,7 @@ impl Mix {
             loop_step: 1.0 / (rate as f32 * 0.008),
             limiter: Limiter::default(),
             limit: true,
+            free_audible: matches!(setup.solo.as_deref(), None | Some("master")),
             bl: vec![0.0; MAX_BLOCK],
             br: vec![0.0; MAX_BLOCK],
             dl: vec![0.0; MAX_BLOCK],
@@ -364,6 +368,21 @@ impl Mix {
             for k in 0..len {
                 ol[k] += dl[k];
                 or[k] += dr[k];
+            }
+            // The song's own tracks, mixed already: into the master as they are.
+            if let Some(t) = self.loops.tracks.get(SOURCES.len()).filter(|_| moving && self.free_audible) {
+                let (mut p, mut lg) = (self.pos, lg0);
+                for k in 0..len {
+                    if lg != lt {
+                        lg = toward(lg, lt, ls);
+                    }
+                    ol[k] += t.l[p] * lg;
+                    or[k] += t.r[p] * lg;
+                    p += 1;
+                    if p == hi || p >= end {
+                        p = lo;
+                    }
+                }
             }
             self.master.process(ol, or);
             if self.master_gain != 1.0 {

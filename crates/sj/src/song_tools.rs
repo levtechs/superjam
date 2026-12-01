@@ -714,15 +714,20 @@ pub fn check_lines(song: &Song) -> Vec<String> {
         if !seen.insert(id.clone()) {
             continue;
         }
-        let has_parts = !sec.parts.is_empty() || !sec.takes.is_empty();
+        // The song's own tracks count too: one with the role drums (or bass) playing here is the drums (or bass).
+        let tracks_here: Vec<&song::tracks::Track> = song.tracks.iter().filter(|t| !t.mute && t.parts.get(id).is_some_and(|c| !c.is_empty())).collect();
+        let track_role = |r: &str| tracks_here.iter().any(|t| t.role == r);
+        let has_parts = !sec.parts.is_empty() || !sec.takes.is_empty() || !tracks_here.is_empty();
+        let band_plays = sec.bass.is_some() || !sec.parts.is_empty();
         let mut missing = vec![];
-        if sec.chords.trim().is_empty() {
+        // Chords only matter to the band's parts; a section made of tracks plays its own notes.
+        if sec.chords.trim().is_empty() && (band_plays || tracks_here.is_empty()) {
             missing.push("chords");
         }
-        if sec.drums.is_none() && !sec.takes.iter().any(|t| t.lane == "drums") {
+        if sec.drums.is_none() && !sec.takes.iter().any(|t| t.lane == "drums") && !track_role("drums") {
             missing.push("drums");
         }
-        if sec.bass.is_none() && !sec.takes.iter().any(|t| t.lane == "bass") {
+        if sec.bass.is_none() && !sec.takes.iter().any(|t| t.lane == "bass") && !track_role("bass") {
             missing.push("bass");
         }
         if sec.chords.trim().is_empty() {
@@ -1620,7 +1625,7 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     }
     let st = ctx.session.load()?;
     let setup = ctx.setup(&st)?;
-    let r = song::render_song(&song, &setup)?;
+    let r = render_with_tracks(ctx, &song, &setup)?;
     let heard = song::render::heard(&r.loops, &setup)?;
     let rate = RATE;
     let ms = song::picture::section_measures(&r.audio, rate, &r.perf.placed);
@@ -1669,6 +1674,24 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             levels.insert(src.to_string(), if word.parse::<f64>().is_ok() { json!(db) } else { json!(word) });
             parts.push(format!("{src} {word}"));
         }
+        // The song's own tracks, by name, measured the same way (after their own fx, level and pan).
+        for (tid, tr) in &r.track_stems {
+            let Some(trk) = song.tracks.iter().find(|x| &x.id == tid) else { continue };
+            let name = if trk.name.is_empty() { trk.id.clone() } else { trk.name.clone() };
+            let e: f64 = (a0..a1.min(tr.l.len())).map(|j| (tr.l[j] as f64).powi(2) + (tr.r[j] as f64).powi(2)).sum::<f64>() / (2 * (a1 - a0).max(1)) as f64;
+            let plays = trk.parts.get(&p.id).is_some_and(|c| !c.is_empty());
+            let word = if trk.mute {
+                "muted".to_string()
+            } else if e > 1e-12 {
+                format!("{:.0}", 10.0 * e.log10())
+            } else if plays {
+                "silent".to_string()
+            } else {
+                continue;
+            };
+            levels.insert(name.clone(), if word.parse::<f64>().is_ok() { json!(10.0 * e.log10()) } else { json!(word) });
+            parts.push(format!("{name} {word}"));
+        }
         t.push_str(&format!(
             "  {:<16} {}:{:04.1}  {:6.1} LUFS  peak {:5.1}  {:5.0} Hz  low {:5.1} dB  width {:.2}  | {}\n",
             song::picture::repeat_label(&p.id, p.nth),
@@ -1683,6 +1706,8 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         ));
         rows.push(json!({"section": p.id, "start_s": p.start_s, "len_s": p.len_s, "measures": m, "heard_db": levels}));
     }
+    let (tt, td) = track_text(&r);
+    t.push_str(&tt);
     t.push_str(&check_text(&song));
     if !r.perf.notes_for_agent.is_empty() {
         t.push_str("\nNotes:\n");
@@ -1709,7 +1734,7 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
          Next: fix what the numbers show with set_drums / set_bass / set_part / set_section, then render again; undo_song steps back.",
         path.display()
     ));
-    Ok(Out { text: t, data: Some(json!({"rev": song.rev, "seconds": dur, "render_s": r.seconds_to_render, "wav": path.display().to_string(), "sections": rows, "balance": bd})), pictures: vec![("song.png".into(), png)], is_error: false })
+    Ok(Out { text: t, data: Some(json!({"rev": song.rev, "seconds": dur, "render_s": r.seconds_to_render, "wav": path.display().to_string(), "sections": rows, "tracks": td, "balance": bd})), pictures: vec![("song.png".into(), png)], is_error: false })
 }
 
 /// The whole mix against pink noise, bass against kick below 120 Hz, and loudness per
@@ -1909,7 +1934,7 @@ fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let st = ctx.session.load()?;
     let (st, gone) = crate::tools::bypassed(&st, a)?;
     let setup = ctx.setup(&st)?;
-    let r = song::render_song(&song, &setup)?;
+    let r = render_with_tracks(ctx, &song, &setup)?;
     let n = r.audio.l.len();
     let start = a.get("start_s").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
     let a0 = ((start * RATE as f64).round() as usize).min(n);
@@ -1977,4 +2002,65 @@ fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         data: Some(json!({"path": path.display().to_string(), "rev": song.rev, "start_s": s0, "len_s": s1 - s0, "rate": RATE, "bypassed": gone, "loudness": loud_data, "balance": bd})),
         ..Default::default()
     })
+}
+
+/// Finds the block a track's fx names, for the track renderer: the project's own block (its newest version),
+/// else a recipe, compiled once into the data folder and kept there.
+pub fn track_block(project: &std::path::Path, id: &str) -> Result<(pedal::block::BlockDef, String)> {
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+    if project.join("blocks").join(id).is_dir() {
+        return song::track_render::project_block(project, id);
+    }
+    let r = crate::guide::recipe(id).ok_or_else(|| anyhow!("no block '{id}' in the project and no recipe by that name"))?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (r.code, r.manifest).hash(&mut h);
+    let stamp = format!("recipe:{id}:{:016x}", h.finish());
+    static MEMO: OnceLock<Mutex<BTreeMap<String, pedal::block::BlockDef>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some(d) = memo.lock().unwrap().get(&stamp) {
+        return Ok((d.clone(), stamp));
+    }
+    let dir = render::sources::data_dir().join("recipe-blocks").join(format!("{id}-{:016x}", h.finish()));
+    if !dir.join("block.wasm").is_file() || !dir.join("manifest.json").is_file() {
+        let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
+        let c = pedal::faust::compile(r.code, "block", &tmp).map_err(|e| anyhow!("the recipe '{id}' did not compile: {}", e.message.trim()))?;
+        std::fs::write(tmp.join("block.wasm"), &c.wasm)?;
+        std::fs::write(tmp.join("block.json"), &c.json)?;
+        std::fs::write(tmp.join("manifest.json"), r.manifest)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::rename(&tmp, &dir).is_err() {
+            // Another process put it there first.
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+    let def = pedal::block::BlockDef::load_dir(&dir).with_context(|| format!("the recipe '{id}' cannot be loaded"))?;
+    memo.lock().unwrap().insert(stamp.clone(), def.clone());
+    Ok((def, stamp))
+}
+
+/// `song::render_song` with the song's tracks finding their blocks in this project and the recipes.
+pub fn render_with_tracks(ctx: &Ctx, song: &Song, setup: &render::mix::Setup) -> Result<song::SongRender> {
+    let dir = ctx.session.dir.clone();
+    let resolve = move |id: &str| track_block(&dir, id);
+    song::render::render_song_with(song, setup, Some(&resolve))
+}
+
+/// The song's own tracks as measured in a render: each one's peak and loudness in every section it sounds in.
+fn track_text(r: &song::SongRender) -> (String, Value) {
+    if r.track_meters.is_empty() && r.track_notes.is_empty() {
+        return (String::new(), json!([]));
+    }
+    let mut t = String::from("\nTracks (each after its own fx, level and pan; peak in dBFS, then loudness per section in LUFS, '-' = silent there):\n");
+    let mut data = vec![];
+    for m in &r.track_meters {
+        let secs: Vec<String> = m.sections.iter().map(|(id, nth, l)| format!("{} {}", song::picture::repeat_label(id, *nth), if *l <= -69.9 { "-".to_string() } else { format!("{l:.1}") })).collect();
+        let name = if m.name.is_empty() || m.name == m.id { m.id.clone() } else { format!("{} ({})", m.name, m.id) };
+        t.push_str(&format!("  {name}: peak {:.1} | {}\n", m.peak_db, secs.join(", ")));
+        data.push(json!({"id": m.id, "name": m.name, "peak_db": m.peak_db, "sections": m.sections.iter().map(|(id, nth, l)| json!({"section": id, "nth": nth, "lufs": l})).collect::<Vec<_>>()}));
+    }
+    for n in &r.track_notes {
+        t.push_str(&format!("  Note: {n}\n"));
+    }
+    (t, json!(data))
 }

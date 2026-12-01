@@ -12,4 +12,8 @@ pub mod jam_tools;
 pub mod song_tools;
 pub mod tone_tools;
 pub mod tools;
+pub mod track_change;
+pub mod track_check;
+pub mod track_review;
+pub mod track_tools;
 pub mod transport;

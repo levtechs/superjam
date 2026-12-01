@@ -14,4 +14,5 @@ kit.workspace = true
 band.workspace = true
 inst.workspace = true
 render.workspace = true
+pedal.workspace = true
 rustfft.workspace = true

@@ -249,8 +249,8 @@ impl Manifest {
                 }
             }
         }
-        if self.options.len() > 2 {
-            errs.push("at most two options are allowed beside the slider".to_string());
+        if self.options.len() > 3 {
+            errs.push("at most three options are allowed beside the slider".to_string());
         }
         for o in &self.options {
             match info.find(&o.param) {

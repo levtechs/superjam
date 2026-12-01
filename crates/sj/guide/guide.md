@@ -57,7 +57,7 @@ direction.
 - `slider.default`: where the slider sits when the human first hears it. Pick a clearly audible position: switching the block off should be an obvious difference, not a subtle one (people found subtle blocks pointless). At +100% the effect is strong. See "How big a change is obvious" below.
 - `params[].points`: `[slider, value]` pairs, covering the whole slider range. Bipolar curves need a point at 0.
   Between points the value moves in a straight line (`lin`) or in equal ratios (`log`, values must be above 0).
-- `options`: at most two. Either a knob (`min`, `max`, `default`, `unit`) or a choice
+- `options`: at most three. Either a knob (`min`, `max`, `default`, `unit`) or a choice
   (`"choices": ["tight", "loose"]`, the control gets the index 0, 1, ...). Options are for character, not strength.
 - `intent`: the measurement that should move with the slider, and which way when the slider goes up. Choose it
   honestly; `create_block` fails if the measurement does not follow the slider. Leave it out only when no
@@ -490,3 +490,49 @@ The blocks' advice ("Words to signal") holds; for instruments:
 - 80s: detuned saws or FM, a little filter envelope.
 - Licences: `en.adsr` is LGPL with an exception, `en.adsre` and `en.ar` are permissive; avoid the GPL
   functions in `reverbs.lib` and `compressors.lib` (the checks warn).
+
+## Tracks
+
+Free tracks sit next to the band parts of `## Songs`: any number of them, each with its own sound, notes or
+recordings per section, blocks, sends and moving settings. The person sees and changes every note, hit and curve
+in the window. Write the music as events here; do not bake it into a WAV.
+
+The rule: a hit or a note is a **note**. A sound is a **kit row**, a **sampler** or an **instrument**. A piece of a
+recording is an **audio clip** with its recipe (file, start, length, pitch, speed, fades). Baked audio only when
+nothing else can hold it, and then say how it was made in `made_by`.
+
+- **Track**: name, `sound` (an instrument from `list_sounds`, `custom:<id>`, `kit:<id>`, `sampler:<id>`, or none for
+  audio only), `role` (drums, bass, chords, lead, vocal, fx), `out` (master or a bus), `level_db`, `pan`, `fx`
+  (blocks: `{"block": "room", "slider": 0.4, "options": {...}}`), `sends` (`{"Verb": -12}`), `duck`
+  (`{"by": "Kick", "depth": 0.8, "release": 0.5}`, release in beats), `parts` and `curves` per section id.
+- **Clips** (in `parts.<section>`): notes `{"kind": "notes", "id": "main", "text": "1.1 C4 1/4 90, 1.3 E4 1/8"}`
+  (bar.beat[.sixteenth] key length velocity; bars and beats from 1, bar 0 is the pickup; for a kit the row name
+  instead of the key) or `notes` as `[[tick, length, key, velocity], ...]` (960 ticks a beat). Audio
+  `{"kind": "audio", "id": "riser", "file": "out/riser.wav", "at": 0, "src_start_s", "len_s", "gain_db",
+  "fade_in_s", "fade_out_s", "semitones", "played_bpm", "reverse", "speed", "loop_bars", "made_by"}`.
+- **Kits** (`add_kit`): named rows, each a WAV played as recorded (`gain_db`, `pan`, `semitones`, `choke`,
+  `alt` round robins, `start_s`/`len_s`). Built in: `kit:naked-drums`, `kit:club`. **Samplers** (`add_sampler`):
+  zones of keys, each a WAV moved in pitch from its `root`. Both live in the project library, not in a draft.
+- **Curves** (`set_curve`, or `curves.<section>`): `param` is `level`, `pan`, `send:<bus>`, `fx:<block>` (its
+  slider), `fx:<block>.<option>` or `sound:<control>` (the controls `list_sounds` names, in their own units).
+  `points`: `[[tick, value], [tick, value, "step"|"lin"|"exp"], ...]`, ticks from the section's start.
+- **Buses** (`add_bus`): a group tracks play into (`out`) or a return they send to (`sends`), with blocks, level,
+  `duck` and curves of its own.
+
+Small tools change one thing: `add_track`, `set_track`, `remove_track`, `set_clip`, `remove_clip`, `set_curve`,
+`add_bus`, `set_bus`, `remove_bus`, `add_kit`, `add_sampler`. `get_tracks` gives it all as JSON.
+
+A whole change at once: `apply_song_change` with `{"file": "change.json"}` or `{"change": {...}}`. Keys: `song`
+(title, key, style, ending, order), `sections` (id, bars, tempo, meter, chords), `library` (kits, samplers,
+slices), `buses`, `tracks` (matched by name; `rename` renames), `remove` (tracks, buses, sections) and
+`replace_all`. Only what you name changes; for a named track and section, the clips (or curves) you give replace
+what was there. Everything is checked before anything is written, every problem is named in one answer, and the
+answer lists per track and section what changed and which of the person's edits it would undo. Read with
+`get_tracks` first, so that list is right.
+
+From Python: `sj run song.py` with `import superjam as sj` (see the package's README, `sj package` prints its
+folder). The script builds one change and sends it.
+
+Every change by an agent is a draft. `review_draft` lists it as paths (`song`, `section:drop`, `track:Bass`,
+`track:Bass/drop`, `track:Bass/drop/main`, `bus:Verb`); `keep_draft` with `paths` keeps only those, without
+keeps it all. The person decides; tell them what to listen for.

@@ -541,6 +541,8 @@ pub struct View {
     /// the takes' waveforms on the timeline.
     pub take_env: Option<Arc<Vec<(String, Vec<f32>)>>>,
     pub song_draft: Option<DraftView>,
+    /// The song's free tracks and buses, the sounds they can play and the agent's waiting changes as a tree.
+    pub tracks: Option<Arc<crate::ui::tracks::TracksView>>,
     /// The song as it was before the agent's waiting change is what plays (the timeline shows the change).
     pub hearing_before: bool,
     /// The style asked of the practice drummer, if one was.
@@ -731,7 +733,7 @@ impl Builder {
                         self.send(Event::CanRedo(None));
                     }
                     let blocks = matches!(name.as_str(), "remove_block" | "reject" | "move_block");
-                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song" | "set_tempo" | "set_key");
+                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song" | "set_tempo" | "set_key" | "add_track" | "set_track" | "remove_track" | "set_clip" | "remove_clip" | "set_curve" | "add_bus" | "set_bus" | "remove_bus" | "keep_draft" | "apply_song_change");
                     let dir = self.ctx.session.dir.clone();
                     let chains_before = if blocks { self.ctx.session.load().ok().map(|s| s.chains) } else { None };
                     let song_before = if songs { song::store::load(&dir).ok().flatten().map(|s| s.rev) } else { None };
@@ -1759,7 +1761,14 @@ impl Builder {
             }
         }
         let perf = song::perform(song)?;
-        let tracks = song::render::stems_cached_in(song, &perf, render::RATE, &mut self.stems, Some(&self.ctx.session.dir))?;
+        let mut tracks = song::render::stems_cached_in(song, &perf, render::RATE, &mut self.stems, Some(&self.ctx.session.dir))?;
+        // The song's own tracks, mixed to one stereo stem the mixer adds to the master (none for a song without).
+        let dir = self.ctx.session.dir.clone();
+        let resolve = move |id: &str| sj::song_tools::track_block(&dir, id);
+        if let Err(e) = song::render::add_tracks(song, &perf, &mut tracks, Some(&resolve)) {
+            eprintln!("the song's tracks could not be rendered: {e:#}");
+            tracks.truncate(render::sources::SOURCES.len());
+        }
         let first = perf.placed.first().context("the song has no sections in its order")?;
         let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
         let l = Arc::new(Loops { rate: render::RATE, frames: tracks[0].l.len(), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
@@ -2353,6 +2362,7 @@ impl Builder {
             preparing: false,
             take_env: None,
             practice_style: st.loop_cfg.style.clone(),
+            tracks: crate::ui::tracks::view_for(&mut self.ctx, song, song_draft.is_some()),
             song_draft,
             hearing_before: self.before,
             // The selected part's drums, else the first part in the order that has a drummer.
@@ -2469,7 +2479,7 @@ fn overview(loops: &render::sources::Loops, cols: usize) -> (Vec<[f32; 2]>, Vec<
     let mut out = vec![[0.0f32; 2]; cols];
     let mut silent = Vec::new();
     for (i, t) in loops.tracks.iter().enumerate() {
-        let g = pedal::db_to_lin(render::sources::default_gain_db(SOURCES[i]));
+        let g = SOURCES.get(i).map(|s| pedal::db_to_lin(render::sources::default_gain_db(s))).unwrap_or(1.0);
         let mut any = false;
         for (c, o) in out.iter_mut().enumerate() {
             let (a, b) = (c * n / cols, ((c + 1) * n / cols).min(n));

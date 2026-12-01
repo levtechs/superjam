@@ -631,7 +631,16 @@ impl St {
             self.call_with("set_song", json!({ "order": o }), super::Pending { say: Some(say), undo: Some((label, None)) });
         }
         ui.add_space(2.0);
-        self.timeline(ui, &view, &song, None);
+        // The band's timeline on top, the free tracks' rows under it.
+        let n = view.tracks.as_ref().map(|t| t.tracks.len()).unwrap_or(0) as f32;
+        let avail = ui.available_height();
+        let tl_h = (avail - 34.0 - n * 26.0).max(avail * 0.5).max(60.0);
+        let w = ui.available_width();
+        ui.allocate_ui(vec2(w, tl_h), |ui| {
+            ui.set_max_height(tl_h);
+            self.timeline(ui, &view, &song, None)
+        });
+        self.tracks_area(ui, &view, &song);
     }
 
     /// One part on its own, for finer work: its own timeline, its chords, band and takes.
@@ -820,6 +829,8 @@ impl St {
         }
         if only.is_none() {
             self.tl = tl;
+            // The free tracks' rows below line up with these lanes.
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(super::tracks::GEOM_ID), super::tracks::Geom { left: lanes.left(), right: lanes.right(), left_s: tl.left_s, pps }));
         }
         let x_of = |t: f64| lanes.left() + ((t - tl.left_s) as f32) * pps;
         let t_of = |x: f32| tl.left_s + ((x - lanes.left()) / pps) as f64;

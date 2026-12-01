@@ -8,6 +8,9 @@ mod takes;
 mod remote;
 mod song;
 mod roll;
+pub mod tracks;
+mod editor;
+mod review;
 
 use crate::builder::{BlockView, Event, Handle, Job, LogLine, View};
 use crate::engine::{self, Core, Input, Msg, Output, Remote};
@@ -96,6 +99,8 @@ pub struct St {
     busy: u32,
     pub jam: jam::JamSt,
     pub drums: drums::DrumsSt,
+    /// The free tracks: the editor, the review ticks, the new-track form.
+    pub tracks_ui: tracks::TracksUi,
     sim: Option<Sim>,
     /// Start from the top when the next mixer arrives.
     rewind: bool,
@@ -381,6 +386,7 @@ impl App {
                 busy: 0,
                 jam: jam::JamSt::default(),
                 drums: drums::DrumsSt::default(),
+                tracks_ui: tracks::TracksUi::default(),
                 sim: None,
                 rewind: false,
                 pending: VecDeque::new(),
@@ -637,6 +643,7 @@ impl App {
         self.st.playit_window(&ctx);
         self.st.take_window(&ctx);
         self.st.export_window(&ctx);
+        self.st.editor_window(&ctx);
         if self.st.playing || self.st.listening() {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.st.busy > 0 || !self.st.edits.is_empty() {
@@ -1580,6 +1587,7 @@ impl St {
                 if ui.add(keep).on_hover_text("The changed song is what plays now. This says you are happy with it.").clicked() {
                     self.call("accept_song", json!({}));
                 }
+                self.review_button(ui);
                 let before = self.view.as_ref().is_some_and(|v| v.hearing_before);
                 // From two bars before the first part that changed, so the comparison comes at once.
                 let from = self
@@ -1637,6 +1645,7 @@ impl St {
                 ui.label(RichText::new("or \"Undo song changes\" to keep the old chords.").weak());
             });
         }
+        self.review_list(ui);
         ui.add_space(3.0);
     }
 
@@ -2541,6 +2550,7 @@ impl St {
                     self.mixer_row(ui, &view, i, s);
                 }
             }
+            self.track_strips(ui, &view);
         });
     }
 

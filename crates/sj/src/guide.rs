@@ -31,6 +31,14 @@ pub const RECIPES: &[Recipe] = &[
     recipe!("bass-octave"),
     recipe!("air"),
     recipe!("crack"),
+    recipe!("filter"),
+    recipe!("delay"),
+    recipe!("reverb"),
+    recipe!("drive"),
+    recipe!("width"),
+    recipe!("limit"),
+    recipe!("bitcrush"),
+    recipe!("gate"),
 ];
 
 impl Recipe {

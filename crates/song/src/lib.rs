@@ -22,6 +22,7 @@ pub mod stem_disk;
 pub mod stretch;
 pub mod takes;
 pub mod theory;
+pub mod track_render;
 pub mod tracks;
 
 pub use model::{BassPart, DrumPart, NotePart, Section, Song, TPQ, Take, WNote};

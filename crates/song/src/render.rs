@@ -22,7 +22,7 @@ pub fn kit() -> Result<&'static Kit> {
 /// How far apart the two guitar takes are panned (-1..1 each side).
 const GUITAR_SPREAD: f32 = 0.7;
 
-fn add_into(t: &mut Stem, s: &Stem) {
+pub(crate) fn add_into(t: &mut Stem, s: &Stem) {
     for (dst, src) in [(&mut t.l, &s.l), (&mut t.r, &s.r)] {
         if dst.len() < src.len() {
             dst.resize(src.len(), 0.0);
@@ -31,7 +31,7 @@ fn add_into(t: &mut Stem, s: &Stem) {
     }
 }
 
-fn scale(st: &mut Stem, db: f32) {
+pub(crate) fn scale(st: &mut Stem, db: f32) {
     if db != 0.0 {
         let g = 10f32.powf(db / 20.0);
         st.l.iter_mut().chain(st.r.iter_mut()).for_each(|v| *v *= g);
@@ -43,7 +43,7 @@ fn scale_all(m: &mut BTreeMap<String, Stem>, db: f32) {
 }
 
 /// Folds a stem to mono and places it with a constant-power pan (-1 left .. 1 right).
-fn pan(s: &Stem, p: f32) -> Stem {
+pub(crate) fn pan(s: &Stem, p: f32) -> Stem {
     let a = (p.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
     let (gl, gr) = (a.cos() * std::f32::consts::SQRT_2, a.sin() * std::f32::consts::SQRT_2);
     let m: Vec<f32> = s.l.iter().zip(&s.r).map(|(l, r)| 0.5 * (l + r)).collect();
@@ -83,6 +83,13 @@ pub struct SongRender {
     /// Where each source plays, in seconds.
     pub lanes: Vec<(String, Vec<(f64, f64)>)>,
     pub seconds_to_render: f64,
+    /// The song's own tracks (v2): each one's loudness per section and peak, after its own fx, level and pan.
+    /// Empty for a song without tracks.
+    pub track_meters: Vec<crate::track_render::TrackMeter>,
+    /// Each track's sound after its fx, level and pan, by track id (empty without tracks).
+    pub track_stems: Vec<(String, Arc<Stem>)>,
+    /// What the track renderer could not do (an unknown sound, a missing file), in plain words.
+    pub track_notes: Vec<String>,
 }
 
 /// Renders the performance to one stem per source, at `rate`.
@@ -300,7 +307,7 @@ fn rel(t: f64, origin: f64) -> i64 {
     ((t - origin) * 1e7).round() as i64
 }
 
-fn instrument(name: &str) -> Result<Arc<dyn inst::Instrument>> {
+pub(crate) fn instrument(name: &str) -> Result<Arc<dyn inst::Instrument>> {
     static INSTS: OnceLock<std::sync::Mutex<BTreeMap<String, Arc<dyn inst::Instrument>>>> = OnceLock::new();
     let m = INSTS.get_or_init(Default::default);
     // A project instrument ("custom:<id>") is keyed by its project and version too.
@@ -314,7 +321,7 @@ fn instrument(name: &str) -> Result<Arc<dyn inst::Instrument>> {
 }
 
 /// Drops the near-silent end of a stem (under -140 dB of full scale).
-fn trim_tail(st: &mut Stem) {
+pub(crate) fn trim_tail(st: &mut Stem) {
     let n = st.l.iter().zip(&st.r).rposition(|(l, r)| l.abs() > 1e-7 || r.abs() > 1e-7).map(|i| i + 1).unwrap_or(0);
     st.l.truncate(n);
     st.r.truncate(n);
@@ -671,18 +678,70 @@ fn lanes(perf: &Performance) -> Vec<(String, Vec<(f64, f64)>)> {
     out
 }
 
+/// Where a stem sounds, in seconds, joined across gaps under a third of a second.
+fn sounding(st: &Stem, rate: u32) -> Vec<(f64, f64)> {
+    let step = (rate / 20) as usize;
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (i, (l, r)) in st.l.chunks(step).zip(st.r.chunks(step)).enumerate() {
+        if l.iter().chain(r).any(|v| v.abs() > 1e-3) {
+            let (a, b) = ((i * step) as f64 / rate as f64, ((i + 1) * step) as f64 / rate as f64);
+            match out.last_mut() {
+                Some(x) if a <= x.1 + 0.35 => x.1 = b,
+                _ => out.push((a, b)),
+            }
+        }
+    }
+    out
+}
+
 /// Renders the whole song (or the order it has) through the mixer setup.
 pub fn render_song(song: &Song, setup: &Setup) -> Result<SongRender> {
+    render_song_with(song, setup, None)
+}
+
+/// Adds the song's own tracks (mixed to stereo) as one extra stem after the sources; the mixer adds it to the
+/// master. A song without tracks gets no extra stem, so it renders exactly as before.
+pub fn add_tracks(song: &Song, perf: &Performance, stems: &mut Vec<Stem>, resolve: Option<crate::track_render::Resolve>) -> Result<Option<crate::track_render::FreeMix>> {
+    let Some(mut free) = crate::track_render::render(song, perf, render::RATE, resolve)? else { return Ok(None) };
+    let frames = stems.first().map(|s| s.l.len()).unwrap_or(free.stereo.l.len());
+    let mut st = std::mem::take(&mut free.stereo);
+    st.l.resize(frames, 0.0);
+    st.r.resize(frames, 0.0);
+    stems.truncate(SOURCES.len());
+    stems.push(st);
+    Ok(Some(free))
+}
+
+/// `render_song`, with a way to find the blocks the tracks' fx name (None: tracks with fx fail with a note).
+pub fn render_song_with(song: &Song, setup: &Setup, resolve: Option<crate::track_render::Resolve>) -> Result<SongRender> {
     let t0 = std::time::Instant::now();
     let perf = perform(song)?;
-    let tracks = stems(song, &perf, render::RATE)?;
+    let mut tracks = stems(song, &perf, render::RATE)?;
+    let free = add_tracks(song, &perf, &mut tracks, resolve)?;
     let frames = tracks[0].l.len();
     let first = &perf.placed[0];
     let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
     let loops = Arc::new(Loops { rate: render::RATE, frames, bpm: first.tempo, beats, tracks, about: format!("song '{}'", song.title) });
     let r = render::mix::render(&loops, setup, None, 1, true).context("the mixer failed")?;
+    let mut lanes = lanes(&perf);
+    let (mut track_meters, mut track_stems, mut track_notes) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some(f) = free {
+        track_meters = crate::track_render::meters(song, &perf, &f, render::RATE);
+        for (id, st) in &f.tracks {
+            let name = song.tracks.iter().find(|t| &t.id == id).map(|t| if t.name.is_empty() { t.id.clone() } else { t.name.clone() }).unwrap_or_else(|| id.clone());
+            let v = sounding(st, render::RATE);
+            if !v.is_empty() {
+                lanes.push((name, v));
+            }
+        }
+        track_stems = f.tracks;
+        track_notes = f.notes;
+    }
     Ok(SongRender {
-        lanes: lanes(&perf),
+        lanes,
+        track_meters,
+        track_stems,
+        track_notes,
         perf,
         loops,
         audio: r.audio,
@@ -706,7 +765,11 @@ pub fn section_loops(song: &Song, id: &str) -> Result<Loops> {
         }
     }
     let perf = perform(&s)?;
-    let tracks = stems(&s, &perf, render::RATE)?;
+    let mut tracks = stems(&s, &perf, render::RATE)?;
+    // The song's own tracks play in the loop too; one whose fx cannot be loaded here is left out.
+    if add_tracks(&s, &perf, &mut tracks, None).is_err() {
+        tracks.truncate(SOURCES.len());
+    }
     let p: &Placed = &perf.placed[1];
     let a = (p.start_s * render::RATE as f64).round() as usize;
     let n = (p.len_s * render::RATE as f64).round() as usize;
