@@ -72,6 +72,8 @@ pub struct Checker {
     builtin: Vec<KitDef>,
     /// Project block id -> its option ids.
     blocks: BTreeMap<String, Vec<String>>,
+    /// Project blocks whose slider runs from -1 to 1.
+    bipolar: std::collections::BTreeSet<String>,
     pub warnings: Vec<String>,
 }
 
@@ -89,17 +91,25 @@ fn here(t: &str, sec: Option<&str>, clip: Option<&str>) -> String {
 impl Checker {
     pub fn new(ctx: &Ctx, lib: Library) -> Checker {
         let mut blocks = BTreeMap::new();
+        let mut bipolar = std::collections::BTreeSet::new();
         if let Ok(st) = ctx.session.load() {
             for (id, e) in &st.blocks {
-                let opts = std::fs::read_to_string(ctx.session.block_dir(id, e.versions).join("manifest.json"))
+                let m = std::fs::read_to_string(ctx.session.block_dir(id, e.versions).join("manifest.json"))
                     .ok()
-                    .and_then(|t| serde_json::from_str::<pedal::manifest::Manifest>(&t).ok())
-                    .map(|m| m.options.into_iter().map(|o| o.id).collect())
-                    .unwrap_or_default();
-                blocks.insert(id.clone(), opts);
+                    .and_then(|t| serde_json::from_str::<pedal::manifest::Manifest>(&t).ok());
+                if m.as_ref().map(|m| m.slider.bipolar).unwrap_or(false) {
+                    bipolar.insert(id.clone());
+                }
+                blocks.insert(id.clone(), m.map(|m| m.options.into_iter().map(|o| o.id).collect()).unwrap_or_default());
             }
         }
-        Checker { dir: ctx.session.dir.clone(), lib, builtin: builtin_kits(), blocks, warnings: vec![] }
+        Checker { dir: ctx.session.dir.clone(), lib, builtin: builtin_kits(), blocks, bipolar, warnings: vec![] }
+    }
+
+    /// The lowest slider value of a block: -1 for two-way blocks (like weight: lighter..heavier), else 0.
+    pub fn slider_min(&self, id: &str) -> f32 {
+        let two_way = crate::guide::recipe(id).map(|r| r.parsed().slider.bipolar).unwrap_or(false) || self.bipolar.contains(id);
+        if two_way { -1.0 } else { 0.0 }
     }
 
     pub fn kit(&self, id: &str) -> Option<&KitDef> {
@@ -225,7 +235,7 @@ impl Checker {
         Ok(())
     }
 
-    fn check_fx(&self, owner: &str, fx: &[Fx]) -> Result<BTreeMap<String, Vec<String>>> {
+    fn check_fx(&self, owner: &str, fx: &[Fx]) -> Result<BTreeMap<String, (Vec<String>, f32)>> {
         let mut labels = BTreeMap::new();
         for f in fx {
             let opts = self.block(&f.block).map_err(|e| anyhow!("{owner}: {e}"))?;
@@ -234,19 +244,20 @@ impl Checker {
                     bail!("{owner}: block {} has no option '{k}'.{}", f.block, if opts.is_empty() { " It has no options".to_string() } else { format!(" Options: {}", opts.join(", ")) });
                 }
             }
+            let lo = self.slider_min(&f.block);
             if let Some(s) = f.slider {
-                if !(0.0..=1.0).contains(&s) {
-                    bail!("{owner}: the slider of {} runs from 0 to 1 (got {s})", f.label());
+                if !(lo..=1.0).contains(&s) {
+                    bail!("{owner}: the slider of {} runs from {lo} to 1 (got {s})", f.label());
                 }
             }
-            if labels.insert(f.label().to_string(), opts).is_some() {
+            if labels.insert(f.label().to_string(), (opts, lo)).is_some() {
                 bail!("{owner}: two blocks are called {}. Give one a \"name\" so curves can tell them apart", f.label());
             }
         }
         Ok(labels)
     }
 
-    fn check_curve(&self, owner: &str, c: &Curve, fx: &BTreeMap<String, Vec<String>>, song: &Song, sec: &Section, sound: Option<&str>) -> Result<()> {
+    fn check_curve(&self, owner: &str, c: &Curve, fx: &BTreeMap<String, (Vec<String>, f32)>, song: &Song, sec: &Section, sound: Option<&str>) -> Result<()> {
         let p = c.param.as_str();
         let ok = if p == "level" || p == "pan" {
             if p == "pan" && c.points.iter().any(|x| !(-1.0..=1.0).contains(&x.value)) {
@@ -263,15 +274,15 @@ impl Checker {
                 Some((n, o)) => (n, Some(o)),
                 None => (rest, None),
             };
-            let Some(opts) = fx.get(name) else {
+            let Some((opts, lo)) = fx.get(name) else {
                 bail!("{owner}: curve {p} names block '{name}', which is not on it.{}", if fx.is_empty() { " It has no blocks".to_string() } else { format!(" Blocks: {}", fx.keys().cloned().collect::<Vec<_>>().join(", ")) })
             };
             if let Some(o) = opt {
                 if !opts.contains(&o.to_string()) {
                     bail!("{owner}: block {name} has no option '{o}'.{}", if opts.is_empty() { " It has no options".to_string() } else { format!(" Options: {}", opts.join(", ")) });
                 }
-            } else if c.points.iter().any(|x| !(0.0..=1.0).contains(&x.value)) {
-                bail!("{owner}: curve {p} moves the slider, which runs from 0 to 1");
+            } else if c.points.iter().any(|x| !(*lo..=1.0).contains(&x.value)) {
+                bail!("{owner}: curve {p} moves the slider, which runs from {lo} to 1");
             }
             true
         } else if let Some(ctl) = p.strip_prefix("sound:") {

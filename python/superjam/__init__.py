@@ -623,6 +623,20 @@ class Bus(_Owner):
         return self
 
 
+class _Order(list):
+    """The play order as a list that can also be called: song.order("intro", "drop") sets it."""
+
+    def __init__(self, song, ids):
+        super().__init__(ids)
+        self._song = song
+
+    def __call__(self, *ids):
+        if len(ids) == 1 and isinstance(ids[0], (list, tuple)):
+            ids = tuple(ids[0])
+        self._song.order = list(ids)
+        return self._song
+
+
 class Song:
     def __init__(self, state: dict, whole_song: bool, as_: str):
         self._state = state
@@ -642,6 +656,8 @@ class Song:
     def set(self, **kw):
         """Song settings: title, key ('F# major'), style, ending ('ring', 'stop', 'fade')."""
         for k, v in kw.items():
+            if k in ("tempo", "bpm", "bars", "meter", "chords"):
+                raise SuperJamError(f"{k} belongs to a section: song.section('drop', {k}=...). Song settings: title, key, style, ending")
             if k not in ("title", "key", "style", "ending"):
                 raise SuperJamError(f"no song setting '{k}' (title, key, style, ending)")
             self._song[k] = v
@@ -649,7 +665,8 @@ class Song:
 
     @property
     def order(self):
-        return self._order if self._order is not None else list(self._state.get("order", []))
+        """The play order. Set it (`song.order = ["intro", "drop"]`) or call it (`song.order("intro", "drop")`)."""
+        return _Order(self, self._order if self._order is not None else list(self._state.get("order", [])))
 
     @order.setter
     def order(self, ids):
@@ -997,14 +1014,17 @@ class Song:
             return f"(dry run: no project; the change is in {path})\n" + self.summary(ch)
         return _call("apply_song_change", {"file": str(path), "as": self.as_})
 
-    def render(self, sections: list[str] | None = None) -> str:
+    def render(self, sections: list[str] | None = None, name: str | None = None, **extra) -> str:
         """render_song: SuperJam renders the song (draft included) and answers with measurements per section and per
-        track and a picture path. Use it to check, then change numbers and submit again."""
+        track and a picture path. Use it to check, then change numbers and submit again. Give `name` to keep the WAV as
+        renders/<name>.wav (automatic renders are pruned to the last 3); other render_song arguments (stems=True, ...) pass through."""
         if _dry():
             raise SuperJamError("render needs a project: run the script with `sj run`")
-        a = {"as": self.as_}
+        a = {"as": self.as_, **extra}
         if sections:
             a["sections"] = sections
+        if name:
+            a["name"] = name
         return _call("render_song", a)
 
     def export(self, path, loudness: float | None = None) -> str:

@@ -1171,7 +1171,11 @@ fn set_option(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     } else {
         let idx = match raw {
             Value::String(name) => choices.iter().position(|c| c.eq_ignore_ascii_case(name)).ok_or_else(|| anyhow!("{opt} is one of: {}", choices.join(", ")))?,
-            other => other.as_u64().filter(|n| (*n as usize) < choices.len()).ok_or_else(|| anyhow!("{opt} is one of: {}", choices.join(", ")))? as usize,
+            // A number picks by position (0, 1, ...); 1.0 counts as 1.
+            other => other
+                .as_f64()
+                .filter(|n| n.fract() == 0.0 && *n >= 0.0 && (*n as usize) < choices.len())
+                .ok_or_else(|| anyhow!("{opt} is one of: {} (or its number, 0 to {})", choices.join(", "), choices.len() - 1))? as usize,
         };
         (idx as f32, choices[idx].clone())
     };

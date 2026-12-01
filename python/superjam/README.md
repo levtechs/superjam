@@ -20,7 +20,7 @@ SJ_DRY=1 python3 song.py          # build the change without sending it
 ```python
 import superjam as sj
 
-song = sj.open(whole_song=True)            # whole_song: the script describes the whole song; leave False to add to it
+song = sj.open(whole_song=True)            # whole_song: the script is the whole song (see below); leave False to add to it
 song.set(title="Happy (Club)", key="F# major", style="club")
 song.section("build-1", bars=8, tempo=169.37, chords="F#m | D | C#m | C#m")
 song.section("drop-1", bars=16, tempo=169.37, chords="F#m | D | C#m | C#m")
@@ -157,5 +157,13 @@ For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for 
   Fix the music by changing the script (a note, a level, a curve), not by processing the WAV.
 - `song.export("/abs/path/song.wav", loudness=-9)` writes the finished WAV.
 - `song.summary()` lists what the change holds; `song.change()` is the JSON itself (the `apply_song_change` format).
+- **whole_song=True** means the script is the whole song. Sections, tracks and buses it does not name are removed
+  (so the starter jam a new project opens with goes away), and each track it names is exactly what the script says.
+  The band parts the window makes (drums, bass, guitar, keys, lead lanes) stay in sections the script keeps; clear
+  them in the window or leave them out by giving your sections new names. With `whole_song=False` the script only
+  adds and changes.
+- Render WAVs: SuperJam keeps the last 3 automatic renders. To keep one for your own analysis, name it:
+  `song.render(name="check-2")` keeps `<project>/renders/check-2.wav`. Before writing your own analysis, try
+  `sj call measure_tracks` (loudness per track and section, bands, what masks what).
 
 Errors come back as `superjam.SuperJamError` with SuperJam's own words; nothing is half applied.

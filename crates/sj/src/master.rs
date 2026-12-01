@@ -64,8 +64,9 @@ pub fn check(ctx: &Ctx, v: &Value) -> Result<()> {
             continue;
         }
         if let Some(s) = fx.slider {
-            if !(-1.0..=1.0).contains(&s) {
-                errs.push(format!("{me}: the slider runs from 0 to 1 (got {s})"));
+            let lo = chk.slider_min(&fx.block);
+            if !(lo..=1.0).contains(&s) {
+                errs.push(format!("{me}: the slider runs from {lo} to 1 (got {s})"));
             }
         }
         if !on_master {
