@@ -71,13 +71,46 @@ fn keep_pictures(ctx: &Ctx, tool: &str, out: &Out) {
     }
 }
 
+fn tool_list() -> Value {
+    json!({"tools": tools::defs().into_iter().map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.schema})).collect::<Vec<_>>()})
+}
+
 pub fn serve(ctx: &mut Ctx, default_as: Option<String>) -> Result<()> {
-    let stdin = std::io::stdin();
+    let mut input = crate::handoff::input();
     let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let tools_now = tool_list().to_string();
+    let mut watch = crate::handoff::Watch::new();
+    // Started by a reinstall while an agent was working: answer the request the old program read.
+    let mut queued = None;
+    let mut updated = false;
+    if let Some(taken) = crate::handoff::take() {
+        if taken.tools != tools_now {
+            writeln!(stdout, "{}", json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))?;
+            stdout.flush()?;
+        }
+        queued = Some(taken.pending);
+        updated = true;
+    }
+    loop {
+        let line = match queued.take() {
+            Some(l) => l,
+            None => {
+                let mut l = String::new();
+                if input.read_line(&mut l)? == 0 {
+                    break;
+                }
+                l
+            }
+        };
+        let line = line.trim_end_matches(['\n', '\r']);
         if line.trim().is_empty() {
             continue;
+        }
+        // A newer SuperJam was installed: let it answer this request and the rest.
+        if input.buffer().is_empty()
+            && let Some(w) = watch.as_mut()
+        {
+            w.swap_if_new(line, &tools_now);
         }
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
@@ -96,13 +129,13 @@ pub fn serve(ctx: &mut Ctx, default_as: Option<String>) -> Result<()> {
                 let v = if VERSIONS.contains(&asked) { asked } else { VERSIONS[2] };
                 Ok(json!({
                     "protocolVersion": v,
-                    "capabilities": {"tools": {"listChanged": false}},
+                    "capabilities": {"tools": {"listChanged": true}},
                     "serverInfo": {"name": "superjam", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": INSTRUCTIONS,
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools::defs().into_iter().map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.schema})).collect::<Vec<_>>()})),
+            "tools/list" => Ok(tool_list()),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -121,6 +154,9 @@ pub fn serve(ctx: &mut Ctx, default_as: Option<String>) -> Result<()> {
                 keep_pictures(ctx, name, &out);
                 if let Some(name) = moved {
                     out.text = format!("The person opened another project, '{name}'. This answer and everything from now on is about that project; what you knew about the earlier one no longer applies.\n\n{}", out.text);
+                }
+                if std::mem::take(&mut updated) {
+                    out.text = format!("(SuperJam was updated while you worked; the project and its drafts are as they were.)\n\n{}", out.text);
                 }
                 Ok(content(&out))
             }

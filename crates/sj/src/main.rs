@@ -55,6 +55,11 @@ fn main() -> Result<()> {
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     match cmd {
         "mcp" => {
+            // A running server asks this before switching to a newly installed SuperJam.
+            if args.get(1).is_some_and(|a| a == "--probe") {
+                println!("{}", sj::handoff::PROBE_ANSWER);
+                return Ok(());
+            }
             let mut ctx = Ctx::new(Session::open(session_dir)?);
             sj::mcp::serve(&mut ctx, who)
         }

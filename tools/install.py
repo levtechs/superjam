@@ -16,6 +16,7 @@ The drum kit, grooves and bass samples live in ~/Library/Application Support/sup
 declares that as a package, so Finder shows each project as one file.
 """
 import argparse
+import ctypes
 import os
 import plistlib
 import shutil
@@ -127,13 +128,27 @@ def build_app(bins, folder, register):
         plistlib.dump(info_plist(version(), node_path()), f)
     # An ad hoc signature: enough for the Mac to remember the microphone permission for this app.
     run(["codesign", "--force", "--deep", "--sign", "-", str(staging)])
-    if target.exists():
-        os.replace(target, staging.parent / "old.app")
-    os.replace(staging, target)
+    swap_into_place(staging, target)
     shutil.rmtree(staging.parent, ignore_errors=True)
     if register and os.path.exists(LSREGISTER):
         subprocess.run([LSREGISTER, "-f", str(target)], check=False)
     return target
+
+
+def swap_into_place(staging, target):
+    """Puts the new app at `target` in one step, so whatever starts SuperJam during the install finds
+    the old app or the new one, never neither. Programs already running keep their old files; a running
+    `sj mcp` switches itself to the new one between two requests (crates/sj/src/handoff.rs)."""
+    if target.exists():
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            rename_swap = 0x2  # renamex_np's RENAME_SWAP: the two names trade places atomically
+            if libc.renamex_np(os.fsencode(staging), os.fsencode(target), rename_swap) == 0:
+                return  # `staging` now holds the old app, which the caller removes
+        except (OSError, AttributeError):
+            pass
+        os.replace(target, staging.parent / "old.app")
+    os.replace(staging, target)
 
 
 def write_launchers(app, prefix, force):
@@ -147,10 +162,15 @@ def write_launchers(app, prefix, force):
             if not ours and not force:
                 print(f"left {path} alone: it was not made by this installer (use --force to replace it)")
                 continue
-            os.unlink(path)
-        path.write_text(f'#!/bin/sh\n{MARK}: runs the program inside the app (name and icon in the Dock).\n'
-                        f'exec "{app}/Contents/MacOS/{name}" "$@"\n')
-        path.chmod(0o755)
+        text = (f'#!/bin/sh\n{MARK}: runs the program inside the app (name and icon in the Dock).\n'
+                f'exec "{app}/Contents/MacOS/{name}" "$@"\n')
+        if path.is_file() and not path.is_symlink() and path.read_text(errors="ignore") == text:
+            continue
+        # Written beside it and renamed over it, so a command started meanwhile never finds it missing.
+        tmp = path.with_name(f".{name}.new")
+        tmp.write_text(text)
+        tmp.chmod(0o755)
+        os.replace(tmp, path)
         made.append(path)
     return made
 
