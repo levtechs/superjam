@@ -114,7 +114,8 @@ impl St {
                     ui.add_space(14.0 * n.depth as f32);
                     let mut on = self.tracks_ui.ticks.get(&n.path).copied().unwrap_or(true);
                     let (what, name) = describe(&n.path);
-                    let label = if n.text.is_empty() { name.clone() } else { format!("{name}: {}", n.text) };
+                    let text = plain_sounds(&n.text, &tv);
+                    let label = if text.is_empty() { name.clone() } else { format!("{name}: {text}") };
                     let text = RichText::new(label).color(if n.undoes { DRAFT } else { ui.visuals().text_color() });
                     let r = ui.checkbox(&mut on, text).on_hover_text(what);
                     if r.changed() {
@@ -177,8 +178,31 @@ fn describe(path: &str) -> (String, String) {
     match parts.len() {
         1 => base,
         2 => (format!("{} in {}.", base.1, crate::builder::part_title(parts[1])), crate::builder::part_title(parts[1])),
-        _ => (format!("{} in {}: {}.", base.1, crate::builder::part_title(parts[1]), parts[2..].join(" ")), parts[2..].join(" ")),
+        _ => {
+            let leaf = parts[2..].join(" ");
+            let leaf = match leaf.strip_prefix("curve:") {
+                Some(param) => format!("{}, over time", super::editor::param_words(param)),
+                None if leaf == "main" => "Notes".to_string(),
+                None => leaf,
+            };
+            (format!("{} in {}: {}.", base.1, crate::builder::part_title(parts[1]), leaf), leaf)
+        }
     }
+}
+
+/// A change line with sound names ("kit:club") swapped for the names the person sees.
+fn plain_sounds(text: &str, tv: &super::tracks::TracksView) -> String {
+    text.split(' ')
+        .map(|w| {
+            let core = w.trim_end_matches([',', ';', '.']);
+            if tv.sounds.iter().any(|s| s.name == core) && core.contains(':') {
+                format!("{}{}", tv.sound_label(core), &w[core.len()..])
+            } else {
+                w.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -209,5 +233,12 @@ mod tests {
         ticks.insert("song".into(), false);
         assert!(!chosen(&nodes, &ticks).unwrap().contains(&"song".to_string()));
         assert!(is_under("track:Kick/a", "track:Kick") && !is_under("track:Kickback", "track:Kick"));
+    }
+
+    #[test]
+    fn lines_use_plain_words() {
+        assert_eq!(describe("track:Pad").1, "Pad");
+        assert_eq!(describe("track:Pad/chorus/main").1, "Notes");
+        assert_eq!(describe("track:Pad/chorus/curve:level").1, "How loud, over time");
     }
 }

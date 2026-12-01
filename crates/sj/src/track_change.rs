@@ -80,7 +80,7 @@ fn curves(owner: &str, sid: &str, v: &Value) -> Result<Vec<Curve>> {
     serde_json::from_value(v.clone()).map_err(|e| anyhow!("{owner}, section {sid}, curves: {e}"))
 }
 
-pub fn apply(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
+pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
     let dir = ctx.session.dir.clone();
     let change: Value = match (a.get("change").filter(|v| v.is_object()), a.get("file").and_then(|v| v.as_str())) {
         (Some(c), _) => c.clone(),
@@ -104,13 +104,19 @@ pub fn apply(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
 
     // Library first: tracks may play what it adds.
     let l = change.get("library").cloned().unwrap_or(json!({}));
+    let mut conv = crate::convert::Conv::new(&dir);
+    let mut lib_errs: Vec<String> = vec![];
     let builtin: Vec<String> = crate::track_check::builtin_kits().into_iter().map(|k| k.id).collect();
     for k in items(l.get("kits")) {
         let kd: KitDef = serde_json::from_value(k.clone()).map_err(|e| anyhow!("library kit {}: {e}", k.get("id").and_then(|x| x.as_str()).unwrap_or("?")))?;
         if builtin.contains(&kd.id) {
             bail!("library kit {}: that is a built-in kit; give yours another id", kd.id);
         }
-        lines.push(format!("Library: kit {} ({} rows){}", kd.id, kd.rows.len(), if lib.kits.contains_key(&kd.id) { " replaced" } else { " added" }));
+        let mut kd = kd;
+        conv.kit(&mut kd).unwrap_or_else(|e| lib_errs.push(e.to_string()));
+        if lib.kits.get(&kd.id) != Some(&kd) {
+            lines.push(format!("Library: kit {} ({} rows){}", kd.id, kd.rows.len(), if lib.kits.contains_key(&kd.id) { " replaced" } else { " added" }));
+        }
         lib.kits.insert(kd.id.clone(), kd);
     }
     for sl in items(l.get("slices")) {
@@ -126,19 +132,25 @@ pub fn apply(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
             let name = c.get(2).and_then(|x| x.as_str()).map(String::from).unwrap_or_else(|| format!("s{}", i + 1));
             kd.rows.insert(name, KitRow { file: file.clone(), start_s: s0, len_s: Some(s1 - s0), vel_amount: 1.0, ..Default::default() });
         }
-        lines.push(format!("Library: slices {id} ({} cuts; a track plays them as kit:{id})", kd.rows.len()));
+        conv.kit(&mut kd).unwrap_or_else(|e| lib_errs.push(format!("library slices {id}: {e}")));
+        if lib.kits.get(&id) != Some(&kd) {
+            lines.push(format!("Library: slices {id} ({} cuts; a track plays them as kit:{id})", kd.rows.len()));
+        }
         lib.kits.insert(id, kd);
     }
     for sm in items(l.get("samplers")) {
         let sd: SamplerDef = serde_json::from_value(sm.clone()).map_err(|e| anyhow!("library sampler {}: {e}", sm.get("id").and_then(|x| x.as_str()).unwrap_or("?")))?;
-        lines.push(format!("Library: sampler {} ({} zones){}", sd.id, sd.zones.len(), if lib.samplers.contains_key(&sd.id) { " replaced" } else { " added" }));
+        let mut sd = sd;
+        conv.sampler(&mut sd).unwrap_or_else(|e| lib_errs.push(e.to_string()));
+        if lib.samplers.get(&sd.id) != Some(&sd) {
+            lines.push(format!("Library: sampler {} ({} zones){}", sd.id, sd.zones.len(), if lib.samplers.contains_key(&sd.id) { " replaced" } else { " added" }));
+        }
         lib.samplers.insert(sd.id.clone(), sd);
     }
     if !items(l.get("instruments")).is_empty() {
         bail!("library instruments can't come in a change yet: make each with create_instrument (the person keeps it) and play it as custom:<id>");
     }
     let mut chk = Checker::new(ctx, lib.clone());
-    let mut lib_errs = vec![];
     for k in lib.kits.values().filter(|k| lib0.kits.get(&k.id) != Some(k)) {
         if let Err(e) = chk.check_kit(k) {
             lib_errs.push(e.to_string());
@@ -242,6 +254,10 @@ pub fn apply(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
                 song.buses.len() - 1
             }
         };
+        if replace_all {
+            // The change gives the whole bus: what it leaves out goes back to the defaults.
+            song.buses[i] = Bus { name: name.clone(), out: "master".into(), ..Default::default() };
+        }
         let mut v = val(&song.buses[i]);
         for k in BUS_KEYS {
             if let Some(x) = bv.get(k).filter(|x| !x.is_null() || k == "duck") {
@@ -282,6 +298,11 @@ pub fn apply(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
                 song.tracks.len() - 1
             }
         };
+        if replace_all {
+            // The change gives the whole track: settings, parts and curves it leaves out are gone.
+            let was = &song.tracks[i];
+            song.tracks[i] = Track { id: was.id.clone(), name: name.clone(), out: "master".into(), color: was.color.clone(), ..Default::default() };
+        }
         let mut v = val(&song.tracks[i]);
         for k in TRACK_KEYS {
             if let Some(x) = tv.get(k).filter(|x| !x.is_null() || k == "duck") {
@@ -343,6 +364,10 @@ pub fn apply(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
         }
     }
 
+    // Recordings that are not WAVs become WAVs in the project's sounds folder (once per file).
+    conv.song(&mut song, &mut errs);
+    lines.extend(conv.done.iter().map(|d| format!("Sounds: {d}")));
+
     // Every check before anything is written.
     let t = touched(&old, &song);
     if let Err(e) = chk.check_song(&song, Some(&t)) {
@@ -374,8 +399,15 @@ pub fn apply(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
         }
     }
 
+    let master = change.get("master").filter(|m| !m.is_null()).cloned();
+    if let Some(m) = &master {
+        crate::master::check(ctx, m)?;
+    }
     if lib != lib0 {
         lib.save(&dir)?;
+    }
+    if let Some(m) = &master {
+        lines.extend(crate::master::apply(ctx, m, who)?);
     }
     let who_said = change.get("as").and_then(|v| v.as_str()).unwrap_or(who);
     let mut note = change.get("note").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| format!("change from {who_said}"));
@@ -387,7 +419,13 @@ pub fn apply(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
     let undo_paths: Vec<String> = undo.iter().map(|u| u.split(" (").next().unwrap_or(u).to_string()).collect();
     undoes_set(&dir, rev, &undo_paths);
     let per = track_review::summary(&old, &song);
-    let mut text = if same { format!("The change matches the song as it is (version {rev}); nothing new to hear.") } else { format!("Applied: version {rev}.") };
+    let mut text = if same && master.is_some() {
+        format!("The song itself is as it was (version {rev}); the master changed.")
+    } else if same {
+        format!("The change matches the song as it is (version {rev}); nothing new to hear.")
+    } else {
+        format!("Applied: version {rev}.")
+    };
     let sec_lines: Vec<String> = track_review::tree(&old, &song).into_iter().filter(|n| n.path == "song" || n.path.starts_with("section:")).map(|n| format!("{}: {}", n.path.replace("section:", "section "), n.line)).collect();
     for l in lines.iter().chain(sec_lines.iter()).chain(per.iter()) {
         text.push_str(&format!("\n{l}"));

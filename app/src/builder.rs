@@ -685,6 +685,7 @@ struct Builder {
     /// A keep's undo record, until the keep's answer gives it a name.
     kept_undo: Option<KeepUndo>,
     song_view: Option<(u64, Arc<SongView>)>,
+    /// The whole song's sound, by `whole_key`.
     whole_loops: Option<(u64, Arc<Loops>)>,
     /// Playing the accepted song instead of the agent's waiting change.
     before: bool,
@@ -733,7 +734,7 @@ impl Builder {
                         self.send(Event::CanRedo(None));
                     }
                     let blocks = matches!(name.as_str(), "remove_block" | "reject" | "move_block");
-                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song" | "set_tempo" | "set_key" | "add_track" | "set_track" | "remove_track" | "set_clip" | "remove_clip" | "set_curve" | "add_bus" | "set_bus" | "remove_bus" | "keep_draft" | "apply_song_change");
+                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song" | "set_tempo" | "set_key" | "add_track" | "set_track" | "remove_track" | "set_clip" | "remove_clip" | "set_curve" | "add_bus" | "set_bus" | "remove_bus" | "keep_draft" | "apply_song_change" | "add_lineup");
                     let dir = self.ctx.session.dir.clone();
                     let chains_before = if blocks { self.ctx.session.load().ok().map(|s| s.chains) } else { None };
                     let song_before = if songs { song::store::load(&dir).ok().flatten().map(|s| s.rev) } else { None };
@@ -1482,14 +1483,16 @@ impl Builder {
         // While the earlier song plays, its parts and chords are what the timeline shows.
         self.before_song = earlier.clone();
         let played_rev = earlier.as_ref().or(song.as_ref()).map(|s| s.rev).unwrap_or(0);
-        let key = if self.whole { format!("{}|song {}", blocks_key(&st), played_rev) } else { structure_key(&st) };
+        // The song's tracks also read files outside the song (the library, samples, blocks): a change there plays too.
+        let played_inputs = earlier.as_ref().or(song.as_ref()).map(song::track_render::inputs_stamp).unwrap_or(0);
+        let key = if self.whole { format!("{}|song {} {}", blocks_key(&st), played_rev, played_inputs) } else { structure_key(&st) };
         let same = key == self.key;
         if std::env::var_os("SJ_TRACE").is_some() {
             eprintln!("look: song rev {:?}, same {same}, key {key}", song.as_ref().map(|s| s.rev));
         }
         // Opening a project: show the song at once and let the sound follow.
         if let (true, Some(s), true) = (self.whole, &song, self.key.is_empty()) {
-            if self.whole_loops.as_ref().map(|w| w.0) != Some(s.rev) {
+            if self.whole_loops.as_ref().map(|w| w.0) != Some(whole_key(s)) {
                 if let Some(sv) = self.song_view(s) {
                     let frames = (sv.total_s * render::RATE as f64) as usize;
                     let ph = Arc::new(Loops {
@@ -1511,7 +1514,7 @@ impl Builder {
             }
         }
         if let (true, Some(s), false) = (self.whole, &song, self.key.is_empty()) {
-            let stale = self.whole_loops.as_ref().filter(|w| w.0 != s.rev).map(|w| w.1.clone());
+            let stale = self.whole_loops.as_ref().filter(|w| w.0 != whole_key(s)).map(|w| w.1.clone());
             if let Some(old) = stale {
                 if let Ok(view) = self.view(&st, &old, song.as_ref(), "updating") {
                     self.send(Event::Updated { view });
@@ -1755,8 +1758,9 @@ impl Builder {
     }
 
     fn whole_song(&mut self, song: &song::Song) -> anyhow::Result<Arc<Loops>> {
-        if let Some((rev, l)) = &self.whole_loops {
-            if *rev == song.rev {
+        let wk = whole_key(song);
+        if let Some((k, l)) = &self.whole_loops {
+            if *k == wk {
                 return Ok(l.clone());
             }
         }
@@ -1772,7 +1776,7 @@ impl Builder {
         let first = perf.placed.first().context("the song has no sections in its order")?;
         let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
         let l = Arc::new(Loops { rate: render::RATE, frames: tracks[0].l.len(), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
-        self.whole_loops = Some((song.rev, l.clone()));
+        self.whole_loops = Some((wk, l.clone()));
         Ok(l)
     }
 
@@ -2551,6 +2555,7 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
     }
     let call = v["call"].as_str()?;
     let bad = v["error"].as_bool().unwrap_or(false);
+    let why = if bad { failed_why(v) } else { None };
     let text = match call {
         "create_block" | "revise_block" | "get_state" | "get_song" | "get_song_events" | "get_song_options" | "part_for_playing" | "transport" => return None,
         "render_and_measure" => "measured the sound".to_string(),
@@ -2602,13 +2607,51 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
         "read_recording" => "read a recording".to_string(),
         "keep_phrase" => "kept a phrase from a recording".to_string(),
         "bass_from_take" => "made a bass part from a guitar take".to_string(),
-        other if bad => format!("tried \"{}\", which is not something SuperJam can do", other.replace('_', " ")),
+        "get_tracks" | "review_draft" => return None,
+        "list_sounds" => "looked through the sounds".to_string(),
+        "add_track" => "added a track".to_string(),
+        "set_track" => "changed a track".to_string(),
+        "remove_track" => "took out a track".to_string(),
+        "set_clip" => format!("wrote notes{}", sec.replace(" of ", " in ")),
+        "remove_clip" => format!("took out notes{}", sec.replace(" of ", " from ")),
+        "set_curve" => format!("made a setting move{}", sec.replace(" of ", " in ")),
+        "add_bus" => "added a shared effect".to_string(),
+        "set_bus" => "changed a shared effect".to_string(),
+        "remove_bus" => "took out a shared effect".to_string(),
+        "apply_song_change" => "changed the song".to_string(),
+        "add_lineup" => "added a lineup of tracks".to_string(),
+        "keep_draft" => "kept some of the song changes".to_string(),
+        other if bad && why.is_none() => format!("tried \"{}\", which is not something SuperJam can do", other.replace('_', " ")),
         other => other.replace('_', " "),
     };
     if bad && text.starts_with("tried \"") {
         return Some(LogLine { t_ms, by, text, bad });
     }
-    Some(LogLine { t_ms, by, text: if bad { format!("{text} (failed)") } else { text }, bad })
+    let text = match (bad, why) {
+        (true, Some(w)) => format!("{text}, but it did not work: {w}"),
+        (true, None) => format!("{text} (failed)"),
+        _ => text,
+    };
+    Some(LogLine { t_ms, by, text, bad })
+}
+
+/// The tool's own reason for refusing a call, in words for the screen: no tool names, no stray ids. `None`
+/// when there is no reason or the tool does not exist at all.
+fn failed_why(v: &Value) -> Option<String> {
+    let w = v["why"].as_str()?.trim();
+    if w.is_empty() || w.starts_with("no tool named") {
+        return None;
+    }
+    let w = w.trim_start_matches("Error:").trim().trim_end_matches('.');
+    // snake_case words are tool or field names: say them as words.
+    let words: Vec<String> = w.split(' ').map(|x| if x.contains('_') && x.chars().all(|c| c.is_ascii_alphanumeric() || "_:.,()'".contains(c)) { x.replace('_', " ") } else { x.to_string() }).collect();
+    let mut s = words.join(" ");
+    if let Some(f) = s.chars().next() {
+        if f.is_uppercase() && s.chars().nth(1).is_some_and(|c| c.is_lowercase()) {
+            s = f.to_lowercase().collect::<String>() + &s[f.len_utf8()..];
+        }
+    }
+    Some(s)
 }
 
 /// What an agent changed in the song, in words a guitarist would use.
@@ -2931,4 +2974,39 @@ pub fn key_sig(key: &str) -> Option<u8> {
         _ => 0,
     }).sum();
     Some((base + acc + if minor { 3 } else { 0 }).rem_euclid(12) as u8)
+}
+
+#[cfg(test)]
+mod failed_call_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_refused_call_says_why() {
+        let names = std::collections::BTreeMap::new();
+        let v = json!({"call": "set_track", "by": "agent", "error": true, "t": 1, "why": "track Pad: duck depth must be 0 to 1."});
+        let l = log_line(&v, &names).unwrap();
+        assert_eq!(l.text, "changed a track, but it did not work: track Pad: duck depth must be 0 to 1");
+        assert!(l.bad);
+        let v = json!({"call": "set_clip", "by": "agent", "error": true, "t": 1, "why": "Pick a sound first with list_sounds"});
+        assert_eq!(log_line(&v, &names).unwrap().text, "wrote notes, but it did not work: pick a sound first with list sounds");
+        let v = json!({"call": "frobnicate", "by": "agent", "error": true, "t": 1, "why": "no tool named 'frobnicate'. Tools: a, b"});
+        assert!(log_line(&v, &names).unwrap().text.contains("not something SuperJam can do"));
+        let v = json!({"call": "set_bass", "by": "agent", "error": true, "t": 1});
+        assert!(log_line(&v, &names).unwrap().text.ends_with("(failed)"));
+    }
+}
+
+/// What the whole song's sound is made from: its version, and for a song with tracks the files those read
+/// (the library, samples, blocks), so editing one of them makes the sound again.
+fn whole_key(song: &song::Song) -> u64 {
+    match song::track_render::inputs_stamp(song) {
+        0 => song.rev,
+        stamp => {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (song.rev, stamp).hash(&mut h);
+            h.finish()
+        }
+    }
 }

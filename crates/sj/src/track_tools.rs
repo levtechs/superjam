@@ -15,8 +15,8 @@ use song::{Song, store};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const NAMES: [&str; 16] = [
-    "get_tracks", "add_track", "set_track", "remove_track", "set_clip", "remove_clip", "set_curve", "add_bus", "set_bus", "remove_bus", "add_kit", "add_sampler", "list_sounds", "apply_song_change", "review_draft", "keep_draft",
+const NAMES: [&str; 17] = [
+    "get_tracks", "add_track", "set_track", "remove_track", "set_clip", "remove_clip", "set_curve", "add_bus", "set_bus", "remove_bus", "add_kit", "add_sampler", "list_sounds", "list_blocks", "apply_song_change", "review_draft", "keep_draft",
 ];
 
 pub fn has(name: &str) -> bool {
@@ -93,7 +93,7 @@ pub fn defs() -> Vec<ToolDef> {
             schema: schema(json!({"track": track, "bus": {"type": "string"}, "section": sec, "param": {"type": "string"}, "points": {"type": "array"}}), &["section", "param", "points"]),
         },
         ToolDef { name: "add_bus", description: "Adds a bus: a group tracks play into (out) or a return they send to (sends), with its own blocks.", schema: schema(bus_props.clone(), &["name"]) },
-        ToolDef { name: "set_bus", description: "Changes a bus; only what you give changes.", schema: schema(bus_props, &["name"]) },
+        ToolDef { name: "set_bus", description: "Changes a bus; only what you give changes. name \"master\" sets the master chain everything plays through: fx (blocks made from recipes, drafts the person keeps or not; ones an agent put on before and leaves out come off) and level_db (-24 to 12).", schema: schema(bus_props, &["name"]) },
         ToolDef { name: "remove_bus", description: "Removes a bus. Tracks that played into it play to master; sends to it go.", schema: schema(json!({"name": {"type": "string"}}), &["name"]) },
         ToolDef {
             name: "add_kit",
@@ -104,6 +104,11 @@ pub fn defs() -> Vec<ToolDef> {
             name: "add_sampler",
             description: "Adds or replaces a sampler: zones of keys, each a recording moved in pitch from its root. zones: [{\"file\", \"root\": 60, \"lo\", \"hi\", \"vel_lo\", \"vel_hi\", \"gain_db\", \"start_s\", \"len_s\"}]. A track plays it as sampler:<id>.",
             schema: schema(json!({"id": {"type": "string"}, "zones": {"type": "array"}, "release_s": {"type": "number"}, "attack_s": {"type": "number"}, "oneshot": {"type": "boolean"}}), &["id", "zones"]),
+        },
+        ToolDef {
+            name: "list_blocks",
+            description: "Every block a track, bus or the master can use in fx: the built-in recipes and the project's own blocks, each with what its slider does and its options with their ranges. These names make the curve params: fx:<block> moves the slider (-1..1 or 0..1), fx:<block>.<option> moves an option within its range. `query` narrows by words.",
+            schema: schema(json!({"query": {"type": "string", "description": "Only blocks whose name or description has these words."}}), &[]),
         },
         ToolDef { name: "list_sounds", description: "Every sound a track can play: built-in instruments, the project's own instruments (custom:<id>), built-in and project kits with their rows (kit:<id>), samplers (sampler:<id>).", schema: schema(json!({}), &[]) },
         ToolDef {
@@ -124,10 +129,15 @@ pub fn call_by(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
     match name {
         "get_tracks" => return get_tracks(ctx, a, who),
         "list_sounds" => return list_sounds(ctx),
+        "list_blocks" => return list_blocks(ctx, a),
         "review_draft" => return review(ctx),
         "keep_draft" => return keep_draft(ctx, a, who),
         "add_kit" => return add_kit(ctx, a),
         "add_sampler" => return add_sampler(ctx, a),
+        "set_bus" if [s(a, "name"), s(a, "bus")].iter().flatten().any(|n| n.eq_ignore_ascii_case("master")) => {
+            let lines = crate::master::apply(ctx, a, who)?;
+            return Ok(Out { text: lines.join("\n"), data: Some(json!({"master": crate::master::current(ctx), "done": lines})), ..Default::default() });
+        }
         _ => {}
     }
     let dir = ctx.session.dir.clone();
@@ -143,7 +153,9 @@ pub fn call_by(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
             reads_set(&dir, who, after);
         }
         if let Some((d, _)) = song::draft::pending(&dir)? {
-            out.text.push_str(&format!("\n{}", song::draft::line(&d)));
+            if !out.text.contains("Song draft pending") {
+                out.text.push_str(&format!("\n{}", song::draft::line(&d)));
+            }
         }
     }
     Ok(out)
@@ -276,6 +288,7 @@ fn edit(ctx: &Ctx, name: &str, a: &Value) -> Result<Out> {
     let old = need_song(ctx)?;
     let mut song = old.clone();
     let mut chk = Checker::new(ctx, Library::load(&ctx.session.dir));
+    let mut converted: Vec<String> = vec![];
     let (note, text) = match name {
         "add_track" => {
             let n = need_s(a, "name")?;
@@ -369,7 +382,10 @@ fn edit(ctx: &Ctx, name: &str, a: &Value) -> Result<Out> {
             } else if kind != "audio" {
                 bail!("kind is notes or audio");
             }
-            let clip: Clip = serde_json::from_value(v).map_err(|e| anyhow!("track {}, section {sid}, clip {id}: {e}", song.tracks[i].name))?;
+            let mut clip: Clip = serde_json::from_value(v).map_err(|e| anyhow!("track {}, section {sid}, clip {id}: {e}", song.tracks[i].name))?;
+            let mut conv = crate::convert::Conv::new(&ctx.session.dir);
+            conv.clip(&mut clip).map_err(|e| anyhow!("track {}, section {sid}, {e}", song.tracks[i].name))?;
+            converted = conv.done;
             let t = &mut song.tracks[i];
             let list = t.parts.entry(sid.clone()).or_default();
             let replaced = match list.iter().position(|c| c.id() == id) {
@@ -460,6 +476,7 @@ fn edit(ctx: &Ctx, name: &str, a: &Value) -> Result<Out> {
         }
         _ => bail!("unknown track tool {name}"),
     };
+    let text = format!("{text}{}", conv_note(&converted));
     save_change(ctx, &old, song, &mut chk, &note, text)
 }
 
@@ -509,9 +526,27 @@ pub fn unhook_bus(song: &mut Song, name: &str) -> Vec<String> {
     moved
 }
 
+/// "Also: converted x.mp3 to WAV." for an answer, or nothing.
+fn conv_note(done: &[String]) -> String {
+    if done.is_empty() { String::new() } else { format!(" Also: {}.", done.join("; ")) }
+}
+
 fn add_kit(ctx: &Ctx, a: &Value) -> Result<Out> {
     let id = need_s(a, "id")?;
-    let k: KitDef = serde_json::from_value(json!({"id": id, "rows": a.get("rows").cloned().unwrap_or(json!({}))})).map_err(|e| anyhow!("kit {id}: {e}"))?;
+    let mut k: KitDef = match s(a, "folder") {
+        Some(f) => {
+            let mut k = crate::convert::kit_from_folder(&id, &song::tracks::resolve_file(Some(&ctx.session.dir), &f))?;
+            // Rows given too change the ones the folder made (gain, choke, ...) or add more.
+            if let Some(rows) = a.get("rows").and_then(|r| r.as_object()) {
+                let extra: KitDef = serde_json::from_value(json!({"id": id, "rows": rows})).map_err(|e| anyhow!("kit {id}: {e}"))?;
+                k.rows.extend(extra.rows);
+            }
+            k
+        }
+        None => serde_json::from_value(json!({"id": id, "rows": a.get("rows").cloned().unwrap_or(json!({}))})).map_err(|e| anyhow!("kit {id}: {e}"))?,
+    };
+    let mut conv = crate::convert::Conv::new(&ctx.session.dir);
+    conv.kit(&mut k)?;
     let mut lib = Library::load(&ctx.session.dir);
     let chk = Checker::new(ctx, lib.clone());
     if chk.builtin().iter().any(|b| b.id == id) {
@@ -521,22 +556,51 @@ fn add_kit(ctx: &Ctx, a: &Value) -> Result<Out> {
     let rows = k.rows.keys().cloned().collect::<Vec<_>>().join(", ");
     let had = lib.kits.insert(id.clone(), k).is_some();
     lib.save(&ctx.session.dir)?;
-    Ok(Out { text: format!("{} kit {id} (rows {rows}). Tracks play it as kit:{id}.", if had { "Replaced" } else { "Added" }), data: Some(json!({"id": id})), ..Default::default() })
+    Ok(Out { text: format!("{} kit {id} (rows {rows}). Tracks play it as kit:{id}.{}", if had { "Replaced" } else { "Added" }, conv_note(&conv.done)), data: Some(json!({"id": id, "rows": rows, "converted": conv.done})), ..Default::default() })
 }
 
 fn add_sampler(ctx: &Ctx, a: &Value) -> Result<Out> {
     let id = need_s(a, "id")?;
-    let mut v = a.clone();
-    if let Some(o) = v.as_object_mut() {
-        o.remove("as");
+    let mut left: Vec<String> = vec![];
+    let from = |ctx: &Ctx, k: &str| s(a, k).map(|f| song::tracks::resolve_file(Some(&ctx.session.dir), &f));
+    let mut sm: SamplerDef = if let Some(p) = from(ctx, "sfz") {
+        let (sm, l) = crate::convert::sampler_from_sfz(&id, &p)?;
+        left = l;
+        sm
+    } else if let Some(p) = from(ctx, "folder") {
+        crate::convert::sampler_from_folder(&id, &p)?
+    } else {
+        let mut v = a.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("as");
+        }
+        serde_json::from_value(v).map_err(|e| anyhow!("sampler {id}: {e}"))?
+    };
+    if a.get("sfz").is_some() || a.get("folder").is_some() {
+        for (k, slot) in [("release_s", &mut sm.release_s), ("attack_s", &mut sm.attack_s)] {
+            if let Some(x) = a.get(k).and_then(|x| x.as_f64()) {
+                *slot = x as f32;
+            }
+        }
+        if let Some(x) = a.get("oneshot").and_then(|x| x.as_bool()) {
+            sm.oneshot = x;
+        }
     }
-    let sm: SamplerDef = serde_json::from_value(v).map_err(|e| anyhow!("sampler {id}: {e}"))?;
+    let mut conv = crate::convert::Conv::new(&ctx.session.dir);
+    conv.sampler(&mut sm)?;
     let mut lib = Library::load(&ctx.session.dir);
     Checker::new(ctx, lib.clone()).check_sampler(&sm)?;
     let n = sm.zones.len();
+    let (lo, hi) = (sm.zones.iter().map(|z| z.lo).min().unwrap_or(0), sm.zones.iter().map(|z| z.hi).max().unwrap_or(127));
     let had = lib.samplers.insert(id.clone(), sm).is_some();
     lib.save(&ctx.session.dir)?;
-    Ok(Out { text: format!("{} sampler {id} ({n} zones). Tracks play it as sampler:{id}.", if had { "Replaced" } else { "Added" }), data: Some(json!({"id": id})), ..Default::default() })
+    let left_txt = if left.is_empty() { String::new() } else { format!(" Not used: {}.", left.join(", ")) };
+    let conv_txt = if conv.done.len() > 3 { format!(" Also: converted {} files to WAV.", conv.done.len()) } else { conv_note(&conv.done) };
+    Ok(Out {
+        text: format!("{} sampler {id} ({n} zones, keys {} to {}). Tracks play it as sampler:{id}.{left_txt}{conv_txt}", if had { "Replaced" } else { "Added" }, song::theory::key_name(lo), song::theory::key_name(hi)),
+        data: Some(json!({"id": id, "zones": n, "not_used": left, "converted": conv.done})),
+        ..Default::default()
+    })
 }
 
 /// One line for get_state about the song's free tracks and buses (None when it has none).
@@ -557,7 +621,49 @@ pub fn state_line(song: &Song) -> Option<String> {
 
 fn num(v: &Value) -> String {
     let x = v.as_f64().unwrap_or(0.0);
-    if x.fract() == 0.0 { format!("{x:.0}") } else { format!("{x:.2}").trim_end_matches('0').to_string() }
+    if x.fract() == 0.0 { format!("{x:.0}") } else { format!("{x:.2}").trim_end_matches('0').trim_end_matches('.').to_string() }
+}
+
+fn list_blocks(ctx: &Ctx, a: &Value) -> Result<Out> {
+    let words: Vec<String> = s(a, "query").unwrap_or_default().to_lowercase().split_whitespace().map(String::from).collect();
+    let mut found: Vec<(String, pedal::manifest::Manifest)> = crate::guide::RECIPES.iter().map(|r| ("recipe".to_string(), r.parsed())).collect();
+    if let Ok(st) = ctx.session.load() {
+        for (id, b) in &st.blocks {
+            let p = ctx.session.block_dir(id, b.versions).join("manifest.json");
+            if let Some(mut m) = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<pedal::manifest::Manifest>(&t).ok()) {
+                m.id = id.clone();
+                found.push((format!("project block on {}", b.target), m));
+            }
+        }
+    }
+    let n = |x: Option<f32>| x.map(|v| if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v}") }).unwrap_or_else(|| "?".into());
+    let mut text = String::new();
+    let mut data = vec![];
+    for (from, m) in &found {
+        let hay = format!("{} {} {}", m.id, m.name, m.description).to_lowercase();
+        if !words.iter().all(|w| hay.contains(w)) {
+            continue;
+        }
+        let sl = &m.slider;
+        let slider = if sl.bipolar { format!("slider -1..1 ({} .. {})", if sl.neg_label.is_empty() { "less" } else { &sl.neg_label }, if sl.pos_label.is_empty() { "more" } else { &sl.pos_label }) } else { format!("slider 0..1 ({})", sl.label) };
+        text.push_str(&format!("{} ({from}): {}\n    fx:{} = {slider}\n", m.id, m.description.lines().next().unwrap_or(""), m.id));
+        let mut opts = vec![];
+        for o in &m.options {
+            let range = if o.choices.is_empty() {
+                format!("{}..{}{}{}", n(o.min), n(o.max), if o.unit.is_empty() { String::new() } else { format!(" {}", o.unit) }, o.default.map(|d| format!(", starts at {}", n(Some(d)))).unwrap_or_default())
+            } else {
+                format!("a choice: {}", o.choices.iter().enumerate().map(|(i, c)| format!("{i}={c}")).collect::<Vec<_>>().join(", "))
+            };
+            text.push_str(&format!("    fx:{}.{} = {} ({range})\n", m.id, o.id, o.label));
+            opts.push(json!({"id": o.id, "label": o.label, "min": o.min, "max": o.max, "default": o.default, "unit": o.unit, "choices": o.choices}));
+        }
+        data.push(json!({"id": m.id, "from": from, "description": m.description, "slider": {"bipolar": sl.bipolar, "label": sl.label}, "options": opts}));
+    }
+    if data.is_empty() {
+        bail!("no block matches '{}'. Try fewer words, or list_blocks with no query", words.join(" "));
+    }
+    text.push_str("In a curve, an option's values are in its own units (a cutoff in Hz); the slider runs as above.");
+    Ok(Out { text, data: Some(json!({"blocks": data})), ..Default::default() })
 }
 
 fn list_sounds(ctx: &Ctx) -> Result<Out> {

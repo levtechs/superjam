@@ -12,10 +12,13 @@ detune = hslider("detune", 0.15, 0, 1, 0.001) : si.smoo;
 attack = hslider("attack", 0.6, 0.001, 4, 0.001);
 release = hslider("release", 1.5, 0.01, 3, 0.001);
 saw(d) = os.sawtooth(freq * pow(2, d / 12));
-l = saw(0 - detune) + saw(detune * 0.42) + saw(0 - detune * 0.18) * 0.8 + saw(detune * 0.9) * 0.6;
-r = saw(detune) + saw(0 - detune * 0.47) + saw(detune * 0.21) * 0.8 + saw(0 - detune * 0.86) * 0.6;
+c = saw(0) * 0.9;
+l = c + saw(0 - detune) + saw(detune * 0.42) + saw(0 - detune * 0.18) * 0.8 + saw(detune * 0.9) * 0.6;
+r = c + saw(detune) + saw(0 - detune * 0.47) + saw(detune * 0.21) * 0.8 + saw(0 - detune * 0.86) * 0.6;
 wob(p) = 1 + 0.3 * os.oscp(rate, p);
 lp(p) = lp4(max(30, min(ma.SR * 0.45, cutoff * wob(p))), 0.9);
 env = en.adsr(attack, 1, 0.85, release, gate);
-amp = env * (0.3 + 0.7 * gain) * 0.07;
-process = l, r : lp(0), lp(1.6) : *(amp), *(amp);
+amp = env * (0.3 + 0.7 * gain) * 0.06;
+// Wide but not hollow: keep the sides a little under the middle so it holds up in mono.
+ms(a, b) = (a + b) / 2 + (a - b) * 0.35, (a + b) / 2 - (a - b) * 0.35;
+process = l, r : lp(0), lp(1.6) : ms : *(amp), *(amp);

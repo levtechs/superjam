@@ -12,6 +12,7 @@
 
 pub mod balance;
 pub mod draft;
+pub mod lineups;
 pub mod model;
 pub mod perform;
 pub mod picture;

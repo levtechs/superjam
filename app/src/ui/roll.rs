@@ -210,6 +210,20 @@ impl St {
             if !r.dragged() && !r.has_focus() {
                 ui.data_mut(|d| d.remove::<f64>(tkey));
             }
+            // How the bar is counted. The bottom number comes back from quarters per bar (6/8 is 3 quarters).
+            let below = if sec.bar_q > 0.0 { (4.0 * sec.beats as f64 / sec.bar_q).round() as u32 } else { 4 };
+            let now = format!("{}/{}", sec.beats, below);
+            const COUNTS: [(&str, &str); 5] = [("4/4", "4 beats"), ("3/4", "3 beats, a waltz"), ("6/8", "6/8, a rolling 1-2-3 4-5-6"), ("12/8", "12/8, a slow shuffle"), ("5/4", "5 beats")];
+            let shown = COUNTS.iter().find(|c| c.0 == now).map(|c| c.1.split(',').next().unwrap_or(c.1).to_string()).unwrap_or(now.clone());
+            egui::ComboBox::from_id_salt(("part-meter", id.as_str())).selected_text(shown).show_ui(ui, |ui| {
+                for (m, words) in COUNTS {
+                    if ui.selectable_label(m == now, words).clicked() && m != now {
+                        self.call_undo("set_section", json!({"section": id, "meter": m}), format!("{name} is in {m} now."), then_loop.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text("How many beats make one bar of this part.");
             if let Some(now) = sec.energy {
                 ui.separator();
                 ui.label(RichText::new("Energy").weak()).on_hover_text("How hard the band plays this part. Make a last chorus Big, or a verse Quiet.");

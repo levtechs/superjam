@@ -1398,7 +1398,12 @@ impl St {
                     if let (Some(seen), Some(l)) = (seen, lines.iter().find(|l| l.bad && l.t_ms == newest)) {
                         if newest > seen {
                             let what = l.text.trim_end_matches('.').trim_end_matches(" (failed)");
-                            if what.starts_with("tried ") {
+                            // "changed a track, but it did not work: <the tool's reason>"
+                            let split = what.split_once(", but it did not work: ");
+                            if let Some((did, why)) = split {
+                                let tried = tried_words(did).unwrap_or_else(|| did.to_string());
+                                self.say(format!("Your agent tried to {tried}, but {why}. Nothing was changed by it; it can try again if you ask."), true);
+                            } else if what.starts_with("tried ") {
                                 self.say(format!("Your agent {what}. It can try again if you ask."), true);
                             } else {
                                 // The log line is worded as done ("changed the bass"); it was not, so say what was tried.

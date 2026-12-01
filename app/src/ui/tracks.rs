@@ -49,14 +49,36 @@ pub struct TracksView {
     pub review: Option<Vec<super::review::ReviewNode>>,
 }
 
+/// Where a kit row comes in its kit: the order of the kit's own file for the built-in kits (the list of rows
+/// arrives sorted by name), and drums-first for the others.
+pub fn kit_rank(sound: &str, row: &str) -> usize {
+    let list: &[&str] = match sound {
+        "kit:naked-drums" => &sj::track_check::NAKED_ROWS,
+        "kit:club" => &sj::track_check::CLUB_ROWS,
+        _ => &["kick", "snare", "clap", "rim", "snap", "hat", "open-hat", "shaker", "ride", "crash", "tom"],
+    };
+    if let Some(i) = list.iter().position(|x| *x == row) {
+        return i;
+    }
+    list.iter().position(|x| row.starts_with(x)).map(|i| i + list.len()).unwrap_or(usize::MAX / 2)
+}
+
+/// The rows the editor shows before anything is written: the plain drum rows the kit has, else its first four.
+pub fn core_rows(rows: &[String]) -> Vec<String> {
+    let core: Vec<String> = ["kick", "snare", "clap", "hat", "open-hat"].iter().filter(|c| rows.iter().any(|r| r == *c)).map(|c| c.to_string()).collect();
+    if core.is_empty() { rows.iter().take(4).cloned().collect() } else { core }
+}
+
 impl TracksView {
     pub fn track(&self, id: &str) -> Option<&Track> {
         self.tracks.iter().find(|t| t.id == id)
     }
 
-    /// The named rows a track plays: its kit's rows, then any other row its notes use.
+    /// The named rows a track plays: its kit's rows in the kit's own order (kick first), then any other row
+    /// its notes use.
     pub fn rows_of(&self, t: &Track) -> Vec<String> {
         let mut rows: Vec<String> = self.sounds.iter().find(|s| s.name == t.sound).map(|s| s.rows.clone()).unwrap_or_default();
+        rows.sort_by_key(|r| kit_rank(&t.sound, r));
         for clips in t.parts.values() {
             for c in clips {
                 if let Clip::Notes(n) = c {
@@ -224,6 +246,8 @@ pub struct Geom {
     pub right: f32,
     pub left_s: f64,
     pub pps: f32,
+    /// Where the playhead is, in seconds.
+    pub play_s: f64,
 }
 
 pub const GEOM_ID: &str = "song-tl-geom";
@@ -239,9 +263,12 @@ pub struct TracksUi {
     add_name: String,
     add_sound: String,
     rename: String,
+    /// Band parts the person brought back with "+ Track" while they are still empty (this session only).
+    pub band_shown: std::collections::BTreeSet<String>,
 }
 
-const ROW_H: f32 = 26.0;
+/// One row's height on the Song tab, for the band's parts and the free tracks alike.
+pub(super) const ROW_H: f32 = 26.0;
 
 impl St {
     /// A change to the free tracks, made as the person: said in `say`, taken back by Undo as `label`.
@@ -249,33 +276,28 @@ impl St {
         self.call_with(name, args, super::Pending { say: Some(say.into()), undo: Some((label.into(), None)) });
     }
 
-    /// The free tracks' rows on the Song tab, lined up with the timeline above.
-    pub(super) fn tracks_area(&mut self, ui: &mut Ui, view: &View, song: &SongView) {
-        let tv = view.tracks.clone();
+    /// The free tracks' rows on the Song tab, lined up with the timeline above and carrying on its list of
+    /// rows (`above` band rows come first).
+    pub(super) fn tracks_area(&mut self, ui: &mut Ui, view: &View, song: &SongView, above: usize) {
         let geom: Option<Geom> = ui.data(|d| d.get_temp(egui::Id::new(GEOM_ID)));
-        let busy = self.busy();
-        ui.horizontal(|ui| {
-            let n = tv.as_ref().map(|t| t.tracks.len()).unwrap_or(0);
-            ui.label(RichText::new("Tracks").strong());
-            ui.label(RichText::new(match n {
-                0 => "Tracks you or your agent add play on top of the band. Double-click a track in a part to write its notes.".to_string(),
-                1 => "1 track. Double-click it in a part to change its notes.".to_string(),
-                n => format!("{n} tracks. Double-click one in a part to change its notes."),
-            }).weak().small());
-            ui.add_enabled_ui(!busy, |ui| self.add_track_menu(ui, tv.as_deref()));
-        });
-        let Some(tv) = tv.filter(|t| !t.tracks.is_empty()) else { return };
+        let Some(tv) = view.tracks.clone().filter(|t| !t.tracks.is_empty()) else {
+            if above == 0 {
+                ui.label(RichText::new("Nothing plays yet. Add a track with + Track, or ask your agent.").weak());
+            }
+            return;
+        };
         let n = tv.tracks.len();
         let height = ui.available_height().max(ROW_H);
         egui::ScrollArea::vertical().id_salt("free-tracks").max_height(height).auto_shrink([false, true]).show_rows(ui, ROW_H, n, |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for i in range {
-                self.track_row(ui, view, song, &tv, i, geom);
+                self.track_row(ui, view, song, &tv, i, above, geom);
             }
         });
     }
 
-    fn add_track_menu(&mut self, ui: &mut Ui, tv: Option<&TracksView>) {
+    /// "+ Track": a new empty track, a hidden band part brought back, or a whole lineup.
+    pub(super) fn add_track_menu(&mut self, ui: &mut Ui, tv: Option<&TracksView>, hidden: &[&str]) {
         let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         egui::containers::menu::MenuButton::new("+ Track").config(stay).ui(ui, |ui| {
             ui.set_min_width(260.0);
@@ -304,10 +326,41 @@ impl St {
                 self.tracks_ui.add_name.clear();
                 ui.close();
             }
+            if !hidden.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("Band part: plays what you and the jam write for it").weak().small());
+                ui.horizontal_wrapped(|ui| {
+                    for p in hidden {
+                        if ui.button(super::song::cap_first(p)).clicked() {
+                            self.tracks_ui.band_shown.insert(p.to_string());
+                            self.say(format!("{} is back on the list.", super::song::cap_first(p)), false);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            ui.label(RichText::new("Start from a lineup: a set of empty tracks with their sounds").weak().small());
+            ui.horizontal_wrapped(|ui| {
+                for l in song::lineups::lineups() {
+                    let names: Vec<&str> = l.tracks.iter().map(|t| t.0).collect();
+                    let have = tv.map(|t| names.iter().filter(|n| t.tracks.iter().any(|x| x.name.eq_ignore_ascii_case(n))).count()).unwrap_or(0);
+                    let b = ui.add_enabled(have < names.len(), egui::Button::new(l.name)).on_hover_text(names.join(", "));
+                    if b.clicked() {
+                        self.track_call(
+                            "add_lineup",
+                            json!({ "lineup": l.id }),
+                            format!("Added the {} lineup. Double-click a track in a part to write its notes.", l.name),
+                            format!("adding the {} lineup", l.name),
+                        );
+                        ui.close();
+                    }
+                }
+            });
         });
     }
 
-    fn track_row(&mut self, ui: &mut Ui, view: &View, song: &SongView, tv: &Arc<TracksView>, i: usize, geom: Option<Geom>) {
+    fn track_row(&mut self, ui: &mut Ui, view: &View, song: &SongView, tv: &Arc<TracksView>, i: usize, above: usize, geom: Option<Geom>) {
         let t = &tv.tracks[i];
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), egui::Sense::hover());
         if !ui.is_rect_visible(rect) {
@@ -315,11 +368,11 @@ impl St {
         }
         let v = ui.visuals().clone();
         let total = song.total_s.max(0.1);
-        let g = geom.unwrap_or(Geom { left: rect.left() + 92.0, right: rect.right(), left_s: 0.0, pps: (rect.width() - 92.0).max(1.0) / total as f32 });
+        let g = geom.unwrap_or(Geom { left: rect.left() + 92.0, right: rect.right(), left_s: 0.0, pps: (rect.width() - 92.0).max(1.0) / total as f32, play_s: 0.0 });
         let lanes = egui::Rect::from_min_max(egui::pos2(g.left, rect.top()), egui::pos2(g.right.min(rect.right()), rect.bottom()));
         let label = egui::Rect::from_min_max(rect.min, egui::pos2(lanes.left(), rect.bottom()));
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 0.0, if i % 2 == 0 { v.extreme_bg_color } else { v.extreme_bg_color.gamma_multiply(0.9) });
+        p.rect_filled(rect, 0.0, if (i + above) % 2 == 0 { v.extreme_bg_color } else { v.extreme_bg_color.gamma_multiply(0.9) });
         p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, v.faint_bg_color));
         let colour = track_colour(t);
         let soloing = tv.tracks.iter().any(|x| x.solo);
@@ -420,6 +473,10 @@ impl St {
                 }
                 cp.add(egui::Shape::line(pts, Stroke::new(1.0, Color32::from_white_alpha((150.0 * alpha) as u8))));
             }
+        }
+        let px = x_of(g.play_s);
+        if px >= lanes.left() && px <= lanes.right() {
+            lp.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], Stroke::new(2.0, Color32::WHITE));
         }
         let cells_resp = ui.interact(lanes, ui.id().with(("track-cells", &t.id)), egui::Sense::click());
         let hover_cell = cells_resp.hover_pos().and_then(|p| cells.iter().find(|(r, _)| r.contains(p)).map(|c| c.1.clone()));

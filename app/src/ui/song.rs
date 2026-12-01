@@ -631,16 +631,19 @@ impl St {
             self.call_with("set_song", json!({ "order": o }), super::Pending { say: Some(say), undo: Some((label, None)) });
         }
         ui.add_space(2.0);
-        // The band's timeline on top, the free tracks' rows under it.
-        let n = view.tracks.as_ref().map(|t| t.tracks.len()).unwrap_or(0) as f32;
+        // One list of rows: the band's parts that play (or that the person brought back), then the free
+        // tracks, all the same height. The part names and chords stay on top.
+        let band = self.band_rows(&view, &song).len() as f32;
+        let has_chords = song.sections.iter().any(|s| !s.chords.trim().is_empty());
+        let head = if has_chords { 35.0 } else { 20.0 };
         let avail = ui.available_height();
-        let tl_h = (avail - 34.0 - n * 26.0).max(avail * 0.5).max(60.0);
+        let tl_h = (head + band * super::tracks::ROW_H + 4.0).min(avail.max(60.0));
         let w = ui.available_width();
         ui.allocate_ui(vec2(w, tl_h), |ui| {
             ui.set_max_height(tl_h);
             self.timeline(ui, &view, &song, None)
         });
-        self.tracks_area(ui, &view, &song);
+        self.tracks_area(ui, &view, &song, band as usize);
     }
 
     /// One part on its own, for finer work: its own timeline, its chords, band and takes.
@@ -772,7 +775,8 @@ impl St {
 
     /// The song (or one part of it, `only`) drawn in time, with a row per player.
     fn timeline(&mut self, ui: &mut Ui, view: &View, song: &SongView, only: Option<&str>) {
-        let (rect, resp) = ui.allocate_exact_size(ui.available_size().max(vec2(100.0, 60.0)), egui::Sense::click_and_drag());
+        let min_h = if only.is_none() { 20.0 } else { 60.0 };
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size().max(vec2(100.0, min_h)), egui::Sense::click_and_drag());
         if !ui.is_rect_visible(rect) {
             return;
         }
@@ -788,7 +792,14 @@ impl St {
         } else {
             Vec::new()
         };
-        let label_w = if !part_inst.is_empty() || whole_names.iter().any(|(_, one, _)| one.is_some()) { 128.0 } else { 92.0 };
+        let free = only.is_none() && view.tracks.as_ref().is_some_and(|t| !t.tracks.is_empty());
+        let label_w = if free {
+            150.0
+        } else if !part_inst.is_empty() || whole_names.iter().any(|(_, one, _)| one.is_some()) {
+            128.0
+        } else {
+            92.0
+        };
         let name_h = 20.0;
         let has_chords = song.sections.iter().any(|s| !s.chords.trim().is_empty());
         let head = if has_chords { name_h + 15.0 } else { name_h };
@@ -830,7 +841,7 @@ impl St {
         if only.is_none() {
             self.tl = tl;
             // The free tracks' rows below line up with these lanes.
-            ui.data_mut(|d| d.insert_temp(egui::Id::new(super::tracks::GEOM_ID), super::tracks::Geom { left: lanes.left(), right: lanes.right(), left_s: tl.left_s, pps }));
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(super::tracks::GEOM_ID), super::tracks::Geom { left: lanes.left(), right: lanes.right(), left_s: tl.left_s, pps, play_s: pos }));
         }
         let x_of = |t: f64| lanes.left() + ((t - tl.left_s) as f32) * pps;
         let t_of = |x: f32| tl.left_s + ((x - lanes.left()) / pps) as f64;
@@ -842,11 +853,27 @@ impl St {
         let used = |row: &str, srcs: &[&str]| {
             song.takes.iter().any(|t| t.0 == row) || song.lanes.iter().any(|(l, e)| srcs.contains(&l.as_str()) && !e.is_empty())
         };
-        let mut rows: Vec<(&str, &[&str])> = ROWS.iter().copied().filter(|(l, srcs)| used(l, srcs)).collect();
-        if rows.is_empty() {
-            rows = ROWS[..3].to_vec();
+        let rows: Vec<(&str, &[&str])> = if only.is_none() {
+            self.band_rows(view, song)
+        } else {
+            let mut rows: Vec<(&str, &[&str])> = ROWS.iter().copied().filter(|(l, srcs)| used(l, srcs)).collect();
+            if rows.is_empty() {
+                rows = ROWS[..3].to_vec();
+            }
+            rows
+        };
+        // On the whole song every row is as tall as a free track's, so the two read as one list.
+        let row_h = if only.is_none() { super::tracks::ROW_H } else { ((rect.height() - head) / rows.len().max(1) as f32).max(8.0) };
+        if only.is_none() {
+            // "+ Track" sits in the corner above the row names.
+            let corner = egui::Rect::from_min_max(rect.min + vec2(4.0, 0.0), egui::pos2(rect.left() + label_w - 4.0, rect.top() + head.max(22.0)));
+            let busy = self.busy();
+            let tv = view.tracks.clone();
+            let hidden: Vec<&str> = band_parts().into_iter().filter(|p| !rows.iter().any(|(l, _)| l == p)).collect();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(corner), |ui| {
+                ui.add_enabled_ui(!busy, |ui| self.add_track_menu(ui, tv.as_deref(), &hidden));
+            });
         }
-        let row_h = ((rect.height() - head) / rows.len() as f32).max(8.0);
         for (n, s) in song.sections.iter().enumerate() {
             let (x0, x1) = (x_of(s.start_s), x_of(s.start_s + s.dur_s));
             if x1 < lanes.left() || x0 > lanes.right() {
@@ -945,12 +972,22 @@ impl St {
                 .map(|(_, inst)| inst_title(inst).to_lowercase())
                 .or_else(|| whole.and_then(|(_, one, _)| one.as_ref().map(|n| n.to_lowercase())))
                 .unwrap_or_else(|| label.to_string());
-            let text_rect = p.text(egui::pos2(rect.left() + 6.0, top + row_h * 0.5), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.0), if quiet { v.weak_text_color() } else { colour });
+            let text_rect = if only.is_none() {
+                // The same look as a free track's row: a colour bar, the name, M and S.
+                if i % 2 == 1 {
+                    p.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left(), top), egui::pos2(rect.right(), top + row_h)), 0.0, v.extreme_bg_color.gamma_multiply(0.9));
+                }
+                p.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, top + 4.0), vec2(4.0, row_h - 8.0)), 1.0, colour);
+                let name_r = egui::Rect::from_min_max(egui::pos2(rect.left() + 10.0, top), egui::pos2(rect.left() + label_w - 44.0, top + row_h));
+                p.with_clip_rect(name_r).text(name_r.left_center(), egui::Align2::LEFT_CENTER, cap_first(&shown), egui::FontId::proportional(11.5), if quiet { v.weak_text_color() } else { colour })
+            } else {
+                p.text(egui::pos2(rect.left() + 6.0, top + row_h * 0.5), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.0), if quiet { v.weak_text_color() } else { colour })
+            };
             if let Some((_, _, hint)) = whole.filter(|(_, _, h)| !h.is_empty()) {
                 ui.interact(text_rect, ui.id().with(("lane-name", *label)), egui::Sense::hover()).on_hover_text(format!("The {label} row. {hint}"));
             }
             if row_h >= 16.0 {
-                let sr = egui::Rect::from_center_size(egui::pos2(rect.left() + label_w - 14.0, top + row_h * 0.5), vec2(18.0, 16.0));
+                let sr = egui::Rect::from_center_size(egui::pos2(rect.left() + label_w - if only.is_none() { 12.0 } else { 14.0 }, top + row_h * 0.5), vec2(18.0, 16.0));
                 let mr = sr.translate(vec2(-21.0, 0.0));
                 let m = ui.put(mr, egui::Button::selectable(muted, RichText::new("M").small())).on_hover_text(format!("Mute: silence the {label}. Click again to bring it back."));
                 let s = ui.put(sr, egui::Button::selectable(soloed, RichText::new("S").small())).on_hover_text(format!("Solo: hear only the {label}. Click again to hear everything."));
@@ -1313,6 +1350,24 @@ pub(super) fn arrange(order: &[String], i: usize, how: Arrange, name: &str, labe
 }
 
 /// The text with its first letter a capital (for a name at the start of a sentence).
+impl St {
+    /// The band's rows on the whole song: the parts that play somewhere, and the ones the person brought
+    /// back with "+ Track". A song with nothing at all still shows drums, bass and guitar.
+    pub(super) fn band_rows(&self, view: &View, song: &SongView) -> Vec<(&'static str, &'static [&'static str])> {
+        let used = |row: &str, srcs: &[&str]| {
+            song.takes.iter().any(|t| t.0 == row) || song.lanes.iter().any(|(l, e)| srcs.contains(&l.as_str()) && !e.is_empty())
+        };
+        let rows: Vec<(&'static str, &'static [&'static str])> = ROWS.iter().copied().filter(|(l, srcs)| used(l, srcs) || self.tracks_ui.band_shown.contains(*l)).collect();
+        let free = view.tracks.as_ref().is_some_and(|t| !t.tracks.is_empty());
+        if rows.is_empty() && !free { ROWS[..3].to_vec() } else { rows }
+    }
+}
+
+/// The band's parts, for "+ Track": (row, its name in the menu).
+pub(super) fn band_parts() -> Vec<&'static str> {
+    ROWS.iter().map(|(l, _)| *l).collect()
+}
+
 pub(crate) fn cap_first(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {

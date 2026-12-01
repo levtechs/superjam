@@ -109,14 +109,19 @@ impl Ctx {
             Some(_) => Some(song::store::load(&self.session.dir)?.context("the loop is a song section but the session has no song")?),
             None => None,
         };
-        let key = format!("{:?} {:?}", st.loop_cfg, song.as_ref().map(|s| s.rev));
+        let key = format!("{:?} {:?} {}", st.loop_cfg, song.as_ref().map(|s| s.rev), song.as_ref().map(song::track_render::inputs_stamp).unwrap_or(0));
         if let Some((k, l)) = &self.loops {
             if *k == key {
                 return Ok(l.clone());
             }
         }
         let l = match (&song, &st.loop_cfg.section) {
-            (Some(s), Some(id)) => Arc::new(song::section_loops(s, id)?),
+            (Some(s), Some(id)) => {
+                // The song's tracks run their blocks: the project's own, or a recipe built once.
+                let dir = self.session.dir.clone();
+                let resolve = move |b: &str| crate::song_tools::track_block(&dir, b);
+                Arc::new(song::render::section_loops_with(s, id, Some(&resolve))?)
+            }
             _ => load_loops(&loop_spec(st))?,
         };
         self.loops = Some((key, l.clone()));

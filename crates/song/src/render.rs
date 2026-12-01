@@ -716,13 +716,18 @@ pub fn add_tracks(song: &Song, perf: &Performance, stems: &mut Vec<Stem>, resolv
 pub fn render_song_with(song: &Song, setup: &Setup, resolve: Option<crate::track_render::Resolve>) -> Result<SongRender> {
     let t0 = std::time::Instant::now();
     let perf = perform(song)?;
+    let lap = crate::track_render::Lap::new("render_song");
+    // Not the cached band: a song without tracks must sound exactly as it did.
     let mut tracks = stems(song, &perf, render::RATE)?;
+    lap.at("band");
     let free = add_tracks(song, &perf, &mut tracks, resolve)?;
+    lap.at("tracks");
     let frames = tracks[0].l.len();
     let first = &perf.placed[0];
     let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
     let loops = Arc::new(Loops { rate: render::RATE, frames, bpm: first.tempo, beats, tracks, about: format!("song '{}'", song.title) });
     let r = render::mix::render(&loops, setup, None, 1, true).context("the mixer failed")?;
+    lap.at("mixer");
     let mut lanes = lanes(&perf);
     let (mut track_meters, mut track_stems, mut track_notes) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(f) = free {
@@ -737,6 +742,7 @@ pub fn render_song_with(song: &Song, setup: &Setup, resolve: Option<crate::track
         track_stems = f.tracks;
         track_notes = f.notes;
     }
+    lap.at("meters");
     Ok(SongRender {
         lanes,
         track_meters,
@@ -754,6 +760,16 @@ pub fn render_song_with(song: &Song, setup: &Setup, resolve: Option<crate::track
 /// One section as a loop for building blocks: it plays twice in a row and the
 /// second pass is kept, so the tails of the bar before ring into its start.
 pub fn section_loops(song: &Song, id: &str) -> Result<Loops> {
+    let dir = song.dir.clone();
+    let project = move |b: &str| match &dir {
+        Some(d) => crate::track_render::project_block(d, b),
+        None => anyhow::bail!("the song is not in a project, so it has no block '{b}'"),
+    };
+    section_loops_with(song, id, Some(&project))
+}
+
+/// `section_loops` with the song's tracks running their blocks as `resolve` finds them.
+pub fn section_loops_with(song: &Song, id: &str, resolve: Option<crate::track_render::Resolve>) -> Result<Loops> {
     let sec = song.section(id).with_context(|| format!("no section '{id}' in the song"))?;
     let mut s = song.clone();
     s.order = vec![id.to_string(), id.to_string()];
@@ -766,9 +782,16 @@ pub fn section_loops(song: &Song, id: &str) -> Result<Loops> {
     }
     let perf = perform(&s)?;
     let mut tracks = stems(&s, &perf, render::RATE)?;
-    // The song's own tracks play in the loop too; one whose fx cannot be loaded here is left out.
-    if add_tracks(&s, &perf, &mut tracks, None).is_err() {
+    // The song's own tracks play in the loop too, through their blocks; when a block cannot be loaded they play
+    // without blocks rather than not at all.
+    if add_tracks(&s, &perf, &mut tracks, resolve).is_err() {
         tracks.truncate(SOURCES.len());
+        let mut bare = s.clone();
+        bare.tracks.iter_mut().for_each(|t| t.fx.clear());
+        bare.buses.iter_mut().for_each(|b| b.fx.clear());
+        if add_tracks(&bare, &perf, &mut tracks, None).is_err() {
+            tracks.truncate(SOURCES.len());
+        }
     }
     let p: &Placed = &perf.placed[1];
     let a = (p.start_s * render::RATE as f64).round() as usize;

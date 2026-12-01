@@ -158,6 +158,9 @@ pub fn defs() -> Vec<ToolDef> {
     ];
     defs.extend(crate::song_tools::defs());
     defs.extend(crate::track_tools::defs());
+    defs.extend(crate::lineup_tool::defs());
+    defs.extend(crate::track_measure::defs());
+    defs.extend(crate::parity_tools::defs());
     defs.extend(crate::jam_tools::defs());
     defs.extend(crate::tone_tools::defs());
     defs.extend(crate::inst_tools::defs());
@@ -276,7 +279,8 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value, default_as: Option<String>)
     // One line per call, so a session can be replayed and timed afterwards.
     ctx.session.log(&json!({"t": now_ms() as u64, "call": name, "by": who, "error": out.is_error, "ms": t0.elapsed().as_millis() as u64,
         "query": args.get("query").or(args.get("name")).or(args.get("topic")).or(args.get("block")).or(args.get("id")).cloned().unwrap_or(Value::Null),
-        "block": args.get("block").cloned().unwrap_or(Value::Null), "section": args.get("section").cloned().unwrap_or(Value::Null), "rename": args.get("rename").cloned().unwrap_or(Value::Null)}));
+        "block": args.get("block").cloned().unwrap_or(Value::Null), "section": args.get("section").cloned().unwrap_or(Value::Null), "rename": args.get("rename").cloned().unwrap_or(Value::Null),
+        "why": if out.is_error { Value::String(out.text.lines().next().unwrap_or("").chars().take(200).collect()) } else { Value::Null }}));
     if let Ok(st) = ctx.session.load() {
         let _ = std::fs::write(seen_path(ctx, &who), serde_json::to_string(&st).unwrap_or_default());
     }
@@ -315,6 +319,9 @@ fn dispatch(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
         "transport" => transport(ctx, a, who),
         other if crate::song_tools::has(other) => crate::song_tools::call_by(ctx, other, a, who),
         other if crate::track_tools::has(other) => crate::track_tools::call_by(ctx, other, a, who),
+        other if crate::lineup_tool::has(other) => crate::lineup_tool::call_by(ctx, a, who),
+        other if crate::track_measure::has(other) => crate::track_measure::call(ctx, a),
+        other if crate::parity_tools::has(other) => crate::parity_tools::call_by(ctx, other, a, who),
         other if crate::jam_tools::has(other) => crate::jam_tools::call(ctx, other, a),
         other if crate::tone_tools::has(other) => crate::tone_tools::call(ctx, other, a),
         other if crate::inst_tools::has(other) => crate::inst_tools::call(ctx, other, a, who),

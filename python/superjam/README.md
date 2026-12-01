@@ -70,7 +70,7 @@ print(song.render())                                   # measure it: loudness, b
 ## Tracks
 
 `song.track(name, sound=, role=, out=, level_db=, pan=, fx=[...])` makes the track or gets it back. Any name, any
-number. `role` (drums, bass, chords, lead, vocal, fx) only helps the checks and the window's colours.
+number. `role` (drums, bass, guitar, keys, lead, voice, fx; anything else gives a warning) only helps the checks and the window's colours.
 
 | Call | Puts in |
 |---|---|
@@ -83,12 +83,48 @@ number. `role` (drums, bass, chords, lead, vocal, fx) only helps the checks and 
 | `t.fx(block, slider, **options)`, `t.send(bus, db)`, `t.duck(by=track, depth, release)` | Effects, sends, ducking |
 | `t.curve(param).set(pos, v)` / `.ramp(start, end, from, to, "lin"|"exp")` | Change over time |
 | `t.clear(section)` | Empty the track in that section (before writing it again) |
+| `t.set(level_db=, pan=, sound=, out=, fx=[...], sends={bus: db}, ...)` | Change settings; `fx=` replaces the chain |
 
 Notes go into one clip per section (`clip="main"`). Pass another `clip=` name to keep layers apart, and
 `t.clip_sound(section, clip, sound)` to play that layer with another sound.
 
-**Curve params:** `level`, `pan`, `send:<bus>`, `fx:<block>` (its slider), `fx:<block>.<option>`,
+**Recordings (`t.audio`, remixing).** Files must be WAV (convert an mp3 first: `ffmpeg -i in.mp3 out.wav`).
+`start` and `length` are seconds of the *source file*. `bpm=` is the tempo the recording was played at: it is
+stretched to the section's tempo, so `length` source seconds take `length * bpm / tempo` of song time.
+`semitones=` shifts the pitch without changing the length. A clip plays to its end even across later sections, so
+one whole vocal line is one clip. `speed=(1, 0)` is a tape stop: the pitch slides to zero over the clip and only the
+first half of `length` is heard. `reverse=True` plays the cut backwards, ending on the cut's first sound: for a
+swell into a drop, place it so it ends on the downbeat. Use `sj.slices` for chops you hit as rows and `sj.sampler`
+(with `start_s`, `len_s` in a zone) for one chop you play as pitched notes.
+
+**Curve params:** `level` (the fader in dB: it takes the place of `level_db` wherever the curve runs, so ramp
+between real fader values like -20 to -8, not offsets), `pan`, `send:<bus>`, `fx:<block>` (its slider), `fx:<block>.<option>`,
 `sound:<control>` (a control of a synth, e.g. `sound:cutoff`). A ramp across sections is split for you.
+
+**Buses.** `song.bus(name, fx=[...], level_db=, out=)` makes a return or a group; `t.send(bus, db)` feeds a return,
+`t.set(out=bus)` routes a track through a group.
+
+**Master.** `song.master(fx=[sj.fx("limit", 0.4, ceiling=-1)], level_db=-1)` sets the chain everything plays
+through (the same blocks as tracks; they arrive as drafts the person keeps or not; `fx=` replaces what an agent
+put there before, the person's own master blocks stay). SuperJam's own safety limiter still sits after it, and
+`render()` says how many dB it took off and for how long.
+
+**Movement blocks.** The slider is the amount (`fx:<block>` moves it, 0 is off); each option can be a curve
+`fx:<block>.<option>`:
+
+| Block | Slider | Options |
+|---|---|---|
+| `filter` | more closed | `cutoff` 20-20000 Hz (where it closes to), `resonance` 0-1, `mode` 0 darker / 1 thinner / 2 narrow |
+| `delay` | more echo | `time` 20-2000 ms, `feedback` 0-0.9 |
+| `reverb` | more hall | `size` 0.5-5, `decay` 0.3-12 s |
+| `drive` | dirtier | `tone` 1000-16000 Hz, `kind` 0 smooth / 1 harsh |
+| `width` | wider | `low` 20-400 Hz (kept in the middle below this) |
+| `limit` | louder | `ceiling` -6-0 dB, `release` 20-600 ms |
+| `bitcrush` | more crushed | `bits` 2-16, `rate` 500-48000 Hz |
+| `gate` | choppier | `step` 20-1000 ms, `duty` 0.1-0.9 |
+
+For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for a fade in or out of the effect, move
+`fx:filter`. A reverb return is a bus with `reverb` at slider 1 and tracks sending to it.
 
 ## Sounds
 

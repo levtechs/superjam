@@ -86,6 +86,26 @@ fn bar_beats(p: &Placed) -> f64 {
     p.meter[0] as f64 * 4.0 / p.meter[1].max(1) as f64
 }
 
+/// Phase times printed to stderr when `SJ_TIMES` is set.
+pub struct Lap {
+    what: &'static str,
+    t: Mutex<std::time::Instant>,
+    on: bool,
+}
+
+impl Lap {
+    pub fn new(what: &'static str) -> Self {
+        Lap { what, t: Mutex::new(std::time::Instant::now()), on: std::env::var_os("SJ_TIMES").is_some() }
+    }
+    pub fn at(&self, phase: &str) {
+        if self.on {
+            let mut t = self.t.lock().unwrap();
+            eprintln!("[{}] {phase}: {:.0} ms", self.what, t.elapsed().as_secs_f64() * 1000.0);
+            *t = std::time::Instant::now();
+        }
+    }
+}
+
 // ---------------------------------------------------------------- caches
 
 struct Lru<V> {
@@ -130,12 +150,7 @@ struct Chunk {
 
 fn chunks() -> &'static Mutex<Lru<Arc<Chunk>>> {
     static C: OnceLock<Mutex<Lru<Arc<Chunk>>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(Lru::new(768 << 20)))
-}
-
-fn finished() -> &'static Mutex<Lru<Arc<Stem>>> {
-    static C: OnceLock<Mutex<Lru<Arc<Stem>>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(Lru::new(1536 << 20)))
+    C.get_or_init(|| Mutex::new(Lru::new(1280 << 20)))
 }
 
 struct Decoded {
@@ -336,7 +351,12 @@ struct Ev {
     dur: f64,
     key: Key,
     vel: u8,
+    /// Slides in from the note before (a mono synth glides when a note starts before the last one ends).
+    glide: bool,
 }
+
+/// How long a note held for a glide overlaps the next (more than the 6 ms a synth may move a note either way).
+const GLIDE_OVERLAP_S: f64 = 0.02;
 
 fn render_kit(k: &KitDef, base: Option<&Path>, evs: &[Ev], rate: u32, notes: &mut Vec<String>) -> Result<Stem> {
     let mut out = Stem::default();
@@ -417,15 +437,30 @@ fn render_notes(snd: &Sound, base: Option<&Path>, evs: &[Ev], rate: u32, seed: u
     match snd {
         Sound::Inst(i) => {
             let mut ns = Vec::new();
+            let mut glides = Vec::new();
             for e in evs {
                 match e.key {
-                    Key::Pitch(k) => ns.push(inst::Note { start_s: e.t, dur_s: e.dur, key: k, vel: e.vel }),
+                    Key::Pitch(k) => {
+                        ns.push(inst::Note { start_s: e.t, dur_s: e.dur, key: k, vel: e.vel });
+                        glides.push(e.glide);
+                    }
                     Key::Row(ref row) => {
                         let m = format!("{} plays notes, not '{row}'", i.name());
                         if !notes.contains(&m) {
                             notes.push(m);
                         }
                     }
+                }
+            }
+            // A gliding note: hold the note before it until just after it starts, so the synth slides.
+            for i in 0..ns.len() {
+                if !glides[i] {
+                    continue;
+                }
+                let at = ns[i].start_s;
+                let before = (0..ns.len()).filter(|&j| j != i && ns[j].start_s < at).max_by(|&a, &b| ns[a].start_s.total_cmp(&ns[b].start_s));
+                if let Some(j) = before {
+                    ns[j].dur_s = ns[j].dur_s.max(at - ns[j].start_s + GLIDE_OVERLAP_S);
                 }
             }
             let end = ns.iter().map(|n| n.start_s + n.dur_s).fold(0.0, f64::max);
@@ -473,7 +508,13 @@ fn render_notes(snd: &Sound, base: Option<&Path>, evs: &[Ev], rate: u32, seed: u
 fn note_chunk(c: &NoteClip, curves: &[Curve], snd: &Sound, p: &Placed, ctx: &Ctx, seed: u64, notes: &mut Vec<String>) -> Result<Chunk> {
     let first = c.notes.iter().map(|n| n.at).min().unwrap_or(0).min(0);
     let offset_s = tick_s(p, first as f64);
-    let evs: Vec<Ev> = c.notes.iter().map(|n| Ev { t: tick_s(p, (n.at - first) as f64), dur: tick_s(p, n.len as f64), key: n.key.clone(), vel: n.vel }).collect();
+    let evs: Vec<Ev> = c.notes.iter().map(|n| Ev { t: tick_s(p, (n.at - first) as f64), dur: tick_s(p, n.len as f64), key: n.key.clone(), vel: n.vel, glide: n.glide != 0 }).collect();
+    if c.notes.iter().any(|n| n.glide != 0) && !matches!(snd, Sound::Inst(_)) {
+        let m = "only a synth glides from one note to the next (the glide is left out)".to_string();
+        if !notes.contains(&m) {
+            notes.push(m);
+        }
+    }
     let end = evs.iter().map(|e| e.t + e.dur).fold(0.0, f64::max) + NOTE_TAIL_S;
     let moves = sound_moves(curves, p, first, end);
     let mut st = render_notes(snd, ctx.dir, &evs, ctx.rate, seed, &moves, notes)?;
@@ -664,22 +705,297 @@ fn duck_gain(d: &Duck, ctx: &Ctx) -> Option<Vec<f32>> {
     Some(g)
 }
 
+/// How far before a piece of the song its blocks start listening, so that echoes, reverb and compressors are
+/// already going when the piece starts.
+const PRE_S: f64 = 5.0;
+/// How long two neighbouring pieces overlap and cross over.
+const XF_S: f64 = 0.01;
+/// Longest piece; a longer section is cut in equal parts.
+const PIECE_S: f64 = 16.0;
+
+/// A quick fingerprint of some audio (both sides), to know whether a block's input changed.
+fn audio_hash(l: &[f32], r: &[f32]) -> u64 {
+    let mut h = [0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x27D4_EB2F_1656_67C5];
+    for side in [l, r] {
+        let mut it = side.chunks_exact(4);
+        for c in &mut it {
+            for k in 0..4 {
+                h[k] = (h[k] ^ c[k].to_bits() as u64).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+            }
+        }
+        for (k, v) in it.remainder().iter().enumerate() {
+            h[k] = (h[k] ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+        }
+        h[0] ^= side.len() as u64;
+    }
+    h.iter().fold(0u64, |a, b| a.rotate_left(17) ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// Pieces of the song the blocks run on one at a time: each section's place, longer ones cut in equal parts.
+fn pieces(ctx: &Ctx) -> Vec<(usize, usize)> {
+    let r = ctx.rate as f64;
+    let n = ctx.frames;
+    let mut cuts: Vec<usize> = Vec::new();
+    for p in &ctx.perf.placed {
+        let a = (p.start_s * r).round() as usize;
+        let parts = (p.len_s / PIECE_S).ceil().max(1.0) as usize;
+        for k in 0..parts {
+            cuts.push(a + (p.len_s * r * k as f64 / parts as f64).round() as usize);
+        }
+    }
+    cuts.push(n);
+    cuts.retain(|&c| c <= n);
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.first() != Some(&0) {
+        cuts.insert(0, 0);
+    }
+    // The ending's ring-out after the last section goes with the last piece when it is short.
+    let mut out: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).filter(|(a, b)| b > a).collect();
+    if out.len() > 1 && out.last().is_some_and(|(a, b)| ((b - a) as f64) < r * 4.0) {
+        let (_, b) = out.pop().unwrap();
+        out.last_mut().unwrap().1 = b;
+    }
+    out
+}
+
+/// Pieces the blocks have run on, since the program started (for tests).
+pub(crate) static FX_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn fx_pieces() -> &'static Mutex<Lru<Arc<Stem>>> {
+    static C: OnceLock<Mutex<Lru<Arc<Stem>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(Lru::new(1536 << 20)))
+}
+
+struct FxSpec {
+    def: BlockDef,
+    label: String,
+    slider: f32,
+    options: BTreeMap<String, f32>,
+}
+
+/// The blocks a list names, loaded (one that does not load is found here, once), and their stamps.
+fn fx_specs(fx: &[Fx], ctx: &Ctx, who: &str) -> Result<(Vec<FxSpec>, Vec<String>)> {
+    let mut specs = Vec::new();
+    let mut stamps = Vec::new();
+    for f in fx.iter().filter(|f| !f.bypass) {
+        let (def, stamp) = ctx.block(&f.block).with_context(|| format!("{who}: the block '{}'", f.block))?;
+        BlockRt::new(&def, ctx.rate, false)?;
+        stamps.push(stamp);
+        specs.push(FxSpec { slider: f.slider.unwrap_or(def.manifest.slider.default), options: f.options.iter().map(|(k, v)| (k.clone(), *v)).collect(), label: f.label().to_string(), def });
+    }
+    Ok((specs, stamps))
+}
+
+/// The curves of one section that move these blocks.
+fn fx_curves<'a>(curves: &'a BTreeMap<String, Vec<Curve>>, specs: &[FxSpec], pid: &str) -> Vec<&'a Curve> {
+    curves.get(pid).map(|cs| cs.iter().filter(|c| specs.iter().any(|s| c.param == format!("fx:{}", s.label) || c.param.starts_with(&format!("fx:{}.", s.label)))).collect()).unwrap_or_default()
+}
+
+/// The places (and their curves) that a stretch of frames touches.
+fn near<'a>(ctx: &Ctx, curves: &'a BTreeMap<String, Vec<Curve>>, s0: usize, e: usize) -> Vec<(String, u64, u64, Option<&'a Vec<Curve>>)> {
+    let r = ctx.rate as f64;
+    let (t0, t1) = (s0 as f64 / r, e as f64 / r);
+    let last = ctx.perf.placed.len().saturating_sub(1);
+    ctx.perf
+        .placed
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| p.start_s < t1 && (p.start_s + p.len_s > t0 || *i == last))
+        .map(|(_, p)| (p.id.clone(), p.start_s.to_bits(), p.tempo.to_bits(), curves.get(&p.id)))
+        .collect()
+}
+
+/// Runs fresh blocks over a stretch of sound that starts at frame `s0` of the song, with their curves.
+fn run_blocks(specs: &[FxSpec], curves: &BTreeMap<String, Vec<Curve>>, moving: bool, ctx: &Ctx, s0: usize, l: &mut [f32], r: &mut [f32]) -> Result<()> {
+    FX_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut blocks = Vec::new();
+    for sp in specs {
+        let mut b = BlockRt::new(&sp.def, ctx.rate, false)?;
+        b.budget = f32::INFINITY;
+        b.set_slider(sp.slider);
+        for (k, v) in &sp.options {
+            b.set_option(k, *v);
+        }
+        blocks.push((b, sp.label.as_str()));
+    }
+    let mut first = true;
+    let mut at = 0;
+    while at < l.len() {
+        let len = (l.len() - at).min(BLOCK);
+        if moving || first {
+            let (p, tick) = ctx.at(s0 + at);
+            for (b, label) in &mut blocks {
+                if let Some(v) = curve_value(curves, &format!("fx:{label}"), p, tick) {
+                    b.set_slider(v);
+                }
+                if let Some(cs) = curves.get(&p.id) {
+                    for c in cs {
+                        if let Some(opt) = c.param.strip_prefix(&format!("fx:{label}."))
+                            && let Some(v) = c.value_at(tick)
+                        {
+                            b.set_option(opt, v);
+                        }
+                    }
+                }
+                if first {
+                    b.snap();
+                }
+            }
+            first = false;
+        }
+        for (b, _) in &mut blocks {
+            b.process(&mut l[at..at + len], &mut r[at..at + len]);
+        }
+        at += len;
+    }
+    Ok(())
+}
+
+/// Runs `jobs` on all the threads there are, in order of index, and gives back the results by index.
+fn on_threads<T: Send>(n: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let workers = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(n).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, T)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..workers)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        out.push((i, job(i)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().expect("a piece of a render panicked")).collect()
+    });
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// Puts pieces (each from its start to `XF_S` past its end) together over the song, each crossing over into the
+/// next.
+fn assemble(dst: &mut Stem, ps: &[(usize, usize)], got: &[Arc<Stem>], xf: usize) {
+    for (i, &(a, b)) in ps.iter().enumerate() {
+        let piece = &got[i];
+        let has_next = i + 1 < ps.len();
+        for (d, src) in [(&mut dst.l, &piece.l), (&mut dst.r, &piece.r)] {
+            for (k, v) in src.iter().enumerate() {
+                let f = a + k;
+                if f >= d.len() || (f >= b && !has_next) {
+                    break;
+                }
+                let w_in = if i > 0 && k < xf { k as f32 / xf as f32 } else { 1.0 };
+                let w_out = if f >= b { 1.0 - (f - b) as f32 / xf as f32 } else { 1.0 };
+                if i > 0 && k < xf {
+                    // The previous piece's tail is already here, fading out.
+                    d[f] += v * w_in * w_out;
+                } else {
+                    d[f] = v * w_in * w_out;
+                }
+            }
+        }
+    }
+}
+
+/// Runs a whole sound (a bus) through blocks in place, piece by piece. Each piece starts its blocks fresh `PRE_S`
+/// earlier and crosses over into the next in `XF_S`; a piece whose input, blocks and curves are as before is
+/// taken from the last render, so a change in one section runs the blocks again only around it.
+fn run_fx(st: &mut Stem, fx: &[Fx], curves: &BTreeMap<String, Vec<Curve>>, ctx: &Ctx, who: &str) -> Result<()> {
+    let (specs, stamps) = fx_specs(fx, ctx, who)?;
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let moving = ctx.perf.placed.iter().any(|p| !fx_curves(curves, &specs, &p.id).is_empty());
+    let n = ctx.frames;
+    let r = ctx.rate as f64;
+    let pre = (PRE_S * r) as usize;
+    let xf = (XF_S * r) as usize;
+    let base = hash_of(&[&json(&fx.iter().filter(|f| !f.bypass).collect::<Vec<_>>()), &stamps, &ctx.rate, &n]);
+    let ps = pieces(ctx);
+    let keys: Vec<u64> = ps
+        .iter()
+        .map(|&(a, b)| {
+            let s0 = a.saturating_sub(pre);
+            let e = (b + xf).min(n);
+            let nr: Vec<_> = near(ctx, curves, s0, e).into_iter().map(|(id, st, tp, cs)| (id, st, tp, cs.map(|v| v.iter().filter(|c| c.param.starts_with("fx:")).collect::<Vec<_>>()))).collect();
+            hash_of(&[&base, &a, &b, &json(&nr), &audio_hash(&st.l[s0..e], &st.r[s0..e])])
+        })
+        .collect();
+    let cached: Vec<Option<Arc<Stem>>> = {
+        let mut c = fx_pieces().lock().unwrap();
+        keys.iter().map(|k| c.get(*k)).collect()
+    };
+    let missing: Vec<usize> = (0..ps.len()).filter(|&i| cached[i].is_none()).collect();
+    let input: &Stem = st;
+    let made = on_threads(missing.len(), |j| -> Result<Stem> {
+        let (a, b) = ps[missing[j]];
+        let s0 = a.saturating_sub(pre);
+        let e = (b + xf).min(n);
+        let mut l = input.l[s0..e].to_vec();
+        let mut rr = input.r[s0..e].to_vec();
+        run_blocks(&specs, curves, moving, ctx, s0, &mut l, &mut rr)?;
+        Ok(Stem { l: l[a - s0..].to_vec(), r: rr[a - s0..].to_vec() })
+    });
+    let mut got = cached;
+    {
+        let mut c = fx_pieces().lock().unwrap();
+        for (j, res) in made.into_iter().enumerate() {
+            let i = missing[j];
+            let piece = Arc::new(res?);
+            c.put(keys[i], piece.clone(), (piece.l.len() + piece.r.len()) * 4);
+            got[i] = Some(piece);
+        }
+    }
+    let got: Vec<Arc<Stem>> = got.into_iter().map(|g| g.expect("every piece is made")).collect();
+    assemble(st, &ps, &got, xf);
+    Ok(())
+}
+
+/// Level and pan (with their curves) over a stretch of sound that starts at frame `from` of the song. The gain
+/// moves in straight lines between points every `BLOCK` frames of the song, so pieces join without a step.
+#[allow(clippy::too_many_arguments)]
+fn level_pan(l: &mut [f32], r: &mut [f32], from: usize, curves: &BTreeMap<String, Vec<Curve>>, level_db: f32, pan: f32, ctx: &Ctx) {
+    let n = ctx.frames;
+    if !(has_curve(curves, "level") || has_curve(curves, "pan")) {
+        let (gl0, gr0) = pan_gains(pan);
+        let (gl, gr) = (db(level_db) * gl0, db(level_db) * gr0);
+        if gl != 1.0 || gr != 1.0 {
+            l.iter_mut().for_each(|v| *v *= gl);
+            r.iter_mut().for_each(|v| *v *= gr);
+        }
+        return;
+    }
+    let gains = |f: usize| {
+        let (p, tick) = ctx.at(f.min(n.saturating_sub(1)));
+        let lv = curve_value(curves, "level", p, tick).unwrap_or(level_db);
+        let pn = curve_value(curves, "pan", p, tick).unwrap_or(pan);
+        let (gl, gr) = pan_gains(pn);
+        (db(lv) * gl, db(lv) * gr)
+    };
+    let mut k = 0;
+    while k < l.len() {
+        let f = from + k;
+        let g = f / BLOCK * BLOCK;
+        let end = (g + BLOCK - from).min(l.len());
+        let (g0, g1) = (gains(g), gains(g + BLOCK));
+        for j in k..end {
+            let t = (from + j - g) as f32 / BLOCK as f32;
+            l[j] *= g0.0 + (g1.0 - g0.0) * t;
+            r[j] *= g0.1 + (g1.1 - g0.1) * t;
+        }
+        k = end;
+    }
+}
+
 /// Runs a sound through blocks, ducking, level and pan, with their curves, in place.
 #[allow(clippy::too_many_arguments)]
 fn channel_strip(st: &mut Stem, fx: &[Fx], curves: &BTreeMap<String, Vec<Curve>>, level_db: f32, pan: f32, duck: Option<&Duck>, ctx: &Ctx, who: &str) -> Result<()> {
-    let mut blocks: Vec<(BlockRt, String)> = Vec::new();
-    for f in fx.iter().filter(|f| !f.bypass) {
-        let (def, _) = ctx.block(&f.block).with_context(|| format!("{who}: the block '{}'", f.block))?;
-        let mut b = BlockRt::new(&def, ctx.rate, false)?;
-        b.budget = f32::INFINITY;
-        b.set_slider(f.slider.unwrap_or(def.manifest.slider.default));
-        for (k, v) in &f.options {
-            b.set_option(k, *v);
-        }
-        b.snap();
-        blocks.push((b, f.label().to_string()));
-    }
-    let moving = !blocks.is_empty() && blocks.iter().any(|(_, l)| curves.values().flatten().any(|c| c.param == format!("fx:{l}") || c.param.starts_with(&format!("fx:{l}."))));
     let level_moves = has_curve(curves, "level") || has_curve(curves, "pan");
     let dg = duck.and_then(|d| duck_gain(d, ctx));
     let n = ctx.frames;
@@ -689,38 +1005,7 @@ fn channel_strip(st: &mut Stem, fx: &[Fx], curves: &BTreeMap<String, Vec<Curve>>
     }
     st.l.truncate(n);
     st.r.truncate(n);
-    if !blocks.is_empty() {
-        let mut first = true;
-        let mut at = 0;
-        while at < n {
-            let len = (n - at).min(BLOCK);
-            if moving {
-                let (p, tick) = ctx.at(at);
-                for (b, label) in &mut blocks {
-                    if let Some(v) = curve_value(curves, &format!("fx:{label}"), p, tick) {
-                        b.set_slider(v);
-                    }
-                    if let Some(cs) = curves.get(&p.id) {
-                        for c in cs {
-                            if let Some(opt) = c.param.strip_prefix(&format!("fx:{label}."))
-                                && let Some(v) = c.value_at(tick)
-                            {
-                                b.set_option(opt, v);
-                            }
-                        }
-                    }
-                    if first {
-                        b.snap();
-                    }
-                }
-                first = false;
-            }
-            for (b, _) in &mut blocks {
-                b.process(&mut st.l[at..at + len], &mut st.r[at..at + len]);
-            }
-            at += len;
-        }
-    }
+    run_fx(st, fx, curves, ctx, who)?;
     if level_moves {
         let gains = |f: usize| {
             let (p, tick) = ctx.at(f.min(n.saturating_sub(1)));
@@ -759,15 +1044,51 @@ fn channel_strip(st: &mut Stem, fx: &[Fx], curves: &BTreeMap<String, Vec<Curve>>
     Ok(())
 }
 
-/// One track, finished: its clips everywhere they play, through its strip.
+/// Where clips land and how long they sound, by their key, so that a piece of a track can tell which clips
+/// reach it without rendering them.
+fn extents() -> &'static Mutex<HashMap<u64, (f64, usize)>> {
+    static C: OnceLock<Mutex<HashMap<u64, (f64, usize)>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// A track as last rendered: its pieces' keys, the start and end of each piece as made (where they cross over),
+/// and the whole track.
+struct Last {
+    ps: Vec<(usize, usize)>,
+    keys: Vec<u64>,
+    heads: Vec<Stem>,
+    tails: Vec<Stem>,
+    whole: Arc<Stem>,
+}
+
+/// Each track's finished sound (after level, pan and ducking), by everything it was made from.
+fn posts() -> &'static Mutex<Lru<Arc<Stem>>> {
+    static C: OnceLock<Mutex<Lru<Arc<Stem>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(Lru::new(1536 << 20)))
+}
+
+/// Each track's last render, by project, track, length and rate.
+fn lasts() -> &'static Mutex<Lru<Arc<Last>>> {
+    static C: OnceLock<Mutex<Lru<Arc<Last>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(Lru::new(3072 << 20)))
+}
+
+/// One track, finished: its clips everywhere they play, through its blocks, level, pan and ducking.
+///
+/// The song is cut in pieces (`pieces`); a piece is made again only when something that reaches it changed (a
+/// clip sounding there, the blocks, the curves near it, the notes it ducks under). Blocks start `PRE_S` before
+/// their piece so that echoes and reverb are going when it starts.
 fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Arc<Stem>> {
+    let t0 = std::time::Instant::now();
+    let r = ctx.rate as f64;
+    let n = ctx.frames;
     // Every clip in every place, by what it holds: a section that plays again with the same tempo is rendered once.
     let mut jobs: Vec<(u64, &Placed, &Clip)> = Vec::new();
     for p in &ctx.perf.placed {
         for c in t.parts.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]) {
             let k = match c {
-                Clip::Notes(n) => {
-                    let s = if n.sound.is_empty() { &t.sound } else { &n.sound };
+                Clip::Notes(nc) => {
+                    let s = if nc.sound.is_empty() { &t.sound } else { &nc.sound };
                     let moving: Vec<&Curve> = t.curves.get(&p.id).map(|v| v.iter().filter(|c| c.param.starts_with("sound:")).collect()).unwrap_or_default();
                     hash_of(&[&json(c), s, &sound_stamp(s, &ctx.lib, ctx.dir), &p.tempo.to_bits(), &ctx.rate, &ctx.song.seed, &t.id, &json(&moving)])
                 }
@@ -776,32 +1097,29 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Arc<Ste
             jobs.push((k, p, c));
         }
     }
-    let fx_stamps: Vec<String> = t.fx.iter().filter(|f| !f.bypass).map(|f| ctx.block(&f.block).map(|b| b.1).unwrap_or_default()).collect();
-    let duck_by = t.duck.as_ref().and_then(|d| find_track(ctx.song, &d.by)).map(|b| json(&b.parts)).unwrap_or_default();
-    let places: Vec<(String, u64, u64)> = ctx.perf.placed.iter().map(|p| (p.id.clone(), p.start_s.to_bits(), p.tempo.to_bits())).collect();
-    let key = hash_of(&[&jobs.iter().map(|j| j.0).collect::<Vec<_>>(), &json(&t.fx), &json(&t.curves), &json(&t.duck), &t.level_db.to_bits(), &t.pan.to_bits(), &fx_stamps, &duck_by, &places, &ctx.frames, &ctx.rate]);
-    if let Some(s) = finished().lock().unwrap().get(key) {
-        return Ok(s);
-    }
-    let mut st = Stem { l: vec![0.0; ctx.frames], r: vec![0.0; ctx.frames] };
     let mut sounds: BTreeMap<String, Sound> = BTreeMap::new();
-    for (k, p, c) in jobs {
+    let mut held: HashMap<usize, Arc<Chunk>> = HashMap::new();
+    let mut chunk = |j: usize, notes: &mut Vec<String>, held: &mut HashMap<usize, Arc<Chunk>>| -> Result<Arc<Chunk>> {
+        if let Some(c) = held.get(&j) {
+            return Ok(c.clone());
+        }
+        let (k, p, c) = jobs[j];
         let got = chunks().lock().unwrap().get(k);
         let ch = match got {
             Some(c) => c,
             None => {
                 let made = match c {
-                    Clip::Notes(n) => {
-                        let s = if n.sound.is_empty() { t.sound.clone() } else { n.sound.clone() };
+                    Clip::Notes(nc) => {
+                        let s = if nc.sound.is_empty() { t.sound.clone() } else { nc.sound.clone() };
                         if s.is_empty() {
                             bail!("the track '{}' has notes but no sound to play them", t.name);
                         }
                         if !sounds.contains_key(&s) {
                             sounds.insert(s.clone(), sound(&s, &ctx.lib).with_context(|| format!("the track '{}'", t.name))?);
                         }
-                        let seed = crate::perform::seed_for(ctx.song.seed, 0, &format!("{}/{}", t.id, n.id));
+                        let seed = crate::perform::seed_for(ctx.song.seed, 0, &format!("{}/{}", t.id, nc.id));
                         let curves = t.curves.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]);
-                        note_chunk(n, curves, &sounds[&s], p, ctx, seed, notes)?
+                        note_chunk(nc, curves, &sounds[&s], p, ctx, seed, notes)?
                     }
                     Clip::Audio(a) => audio_chunk(a, p, ctx).with_context(|| format!("the track '{}', clip '{}'", t.name, a.id))?,
                 };
@@ -811,21 +1129,168 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Arc<Ste
                 c
             }
         };
-        // Clips play to their end (a vocal across several sections), cut only by the end of the song.
-        let at = ((p.start_s + ch.offset_s) * ctx.rate as f64).round() as i64;
-        for (dst, src) in [(&mut st.l, &ch.st.l), (&mut st.r, &ch.st.r)] {
-            for (i, v) in src.iter().enumerate() {
-                let f = at + i as i64;
-                if f >= 0 && (f as usize) < dst.len() {
-                    dst[f as usize] += v;
-                }
+        {
+            let mut e = extents().lock().unwrap();
+            if e.len() > 1_000_000 {
+                e.clear();
+            }
+            e.insert(k, (ch.offset_s, ch.st.l.len()));
+        }
+        held.insert(j, ch.clone());
+        Ok(ch)
+    };
+    // Where each clip lands and how long it sounds (a clip never rendered is rendered now).
+    let mut span: Vec<(i64, usize)> = Vec::with_capacity(jobs.len());
+    for j in 0..jobs.len() {
+        let known = extents().lock().unwrap().get(&jobs[j].0).copied();
+        let (off, len) = match known {
+            Some(e) => e,
+            None => {
+                let c = chunk(j, notes, &mut held)?;
+                (c.offset_s, c.st.l.len())
+            }
+        };
+        span.push((((jobs[j].1.start_s + off) * r).round() as i64, len));
+    }
+    let t1 = std::time::Instant::now();
+    let (specs, stamps) = fx_specs(&t.fx, ctx, &t.name)?;
+    let moving = ctx.perf.placed.iter().any(|p| !fx_curves(&t.curves, &specs, &p.id).is_empty());
+    let pre = if specs.is_empty() { 0 } else { (PRE_S * r) as usize };
+    let xf = (XF_S * r) as usize;
+    let duck_ons: Vec<usize> = match &t.duck {
+        Some(d) => find_track(ctx.song, &d.by).map(|by| onsets(by, ctx).iter().map(|t| (t * r).round().max(0.0) as usize).collect()).unwrap_or_default(),
+        None => vec![],
+    };
+    // Pieces hold the sound after the blocks; level, pan and ducking go on after, over the whole track, so a
+    // change to them runs no block again.
+    let base = hash_of(&[&json(&t.fx.iter().filter(|f| !f.bypass).collect::<Vec<_>>()), &stamps, &ctx.rate, &n]);
+    let fx_curves_only: BTreeMap<String, Vec<Curve>> = t.curves.iter().map(|(k, v)| (k.clone(), v.iter().filter(|c| c.param.starts_with("fx:")).cloned().collect::<Vec<_>>())).filter(|(_, v)| !v.is_empty()).collect();
+    let mix_curves: BTreeMap<String, Vec<Curve>> = t.curves.iter().map(|(k, v)| (k.clone(), v.iter().filter(|c| c.param == "level" || c.param == "pan").cloned().collect::<Vec<_>>())).filter(|(_, v)| !v.is_empty()).collect();
+    let ps = pieces(ctx);
+    let reach: Vec<(usize, usize)> = ps.iter().map(|&(a, b)| (a.saturating_sub(pre), (b + xf).min(n))).collect();
+    let keys: Vec<u64> = ps
+        .iter()
+        .zip(&reach)
+        .map(|(&(a, b), &(s0, e))| {
+            let here: Vec<(u64, i64)> = jobs.iter().zip(&span).filter(|(_, (at, len))| *at < e as i64 && at + *len as i64 > s0 as i64).map(|(j, (at, _))| (j.0, *at)).collect();
+            hash_of(&[&base, &a, &b, &json(&near(ctx, &fx_curves_only, s0, e)), &here])
+        })
+        .collect();
+    // By the track's settings too: a change to them remakes every piece anyway, and going back to earlier
+    // settings (trying a slider both ways) then finds that render still here.
+    let who = hash_of(&[&ctx.dir, &t.id, &base]);
+    let post_key = hash_of(&[&who, &keys, &t.level_db.to_bits(), &t.pan.to_bits(), &json(&t.duck), &duck_ons, &json(&near(ctx, &mix_curves, 0, n))]);
+    if let Some(done) = posts().lock().unwrap().get(post_key) {
+        return Ok(done);
+    }
+    let last = lasts().lock().unwrap().get(who).filter(|l| l.ps == ps);
+    let missing: Vec<usize> = (0..ps.len()).filter(|&i| last.as_ref().is_none_or(|l| l.keys[i] != keys[i])).collect();
+    // The clips the missing pieces hear, held for this render.
+    for &i in &missing {
+        let (s0, e) = reach[i];
+        for j in 0..jobs.len() {
+            let (at, len) = span[j];
+            if at < e as i64 && at + len as i64 > s0 as i64 {
+                chunk(j, notes, &mut held)?;
             }
         }
     }
-    channel_strip(&mut st, &t.fx, &t.curves, t.level_db, t.pan, t.duck.as_ref(), ctx, &t.name)?;
-    let st = Arc::new(st);
-    finished().lock().unwrap().put(key, st.clone(), ctx.frames * 8);
-    Ok(st)
+    let made = on_threads(missing.len(), |m| -> Result<Stem> {
+        let i = missing[m];
+        let (a, _) = ps[i];
+        let (s0, e) = reach[i];
+        let mut l = vec![0.0f32; e - s0];
+        let mut rr = vec![0.0f32; e - s0];
+        for (j, &(at, len)) in span.iter().enumerate() {
+            if !(at < e as i64 && at + len as i64 > s0 as i64) {
+                continue;
+            }
+            let ch = &held[&j];
+            // Source frames that fall in [s0, e).
+            let from = (s0 as i64 - at).max(0) as usize;
+            let to = ((e as i64 - at) as usize).min(len).min(ch.st.l.len());
+            let dst0 = (at + from as i64 - s0 as i64) as usize;
+            for (d, s) in [(&mut l, &ch.st.l), (&mut rr, &ch.st.r)] {
+                for (x, y) in d[dst0..dst0 + (to - from)].iter_mut().zip(&s[from..to]) {
+                    *x += y;
+                }
+            }
+        }
+        if !specs.is_empty() {
+            run_blocks(&specs, &t.curves, moving, ctx, s0, &mut l, &mut rr)?;
+        }
+        Ok(Stem { l: l.split_off(a - s0), r: rr.split_off(a - s0) })
+    });
+    let mut made_by_index: HashMap<usize, Stem> = HashMap::new();
+    for (m, res) in made.into_iter().enumerate() {
+        made_by_index.insert(missing[m], res.with_context(|| format!("the track '{}'", t.name))?);
+    }
+    // Start from the last render of this track (pieces that did not change are already there) and write the
+    // pieces made now, then the seams around them.
+    let mut st = match &last {
+        Some(l) => (*l.whole).clone(),
+        None => Stem { l: vec![0.0; n], r: vec![0.0; n] },
+    };
+    let mut heads: Vec<Stem> = Vec::with_capacity(ps.len());
+    let mut tails: Vec<Stem> = Vec::with_capacity(ps.len());
+    for (i, &(a, b)) in ps.iter().enumerate() {
+        match made_by_index.get(&i) {
+            Some(piece) => {
+                let body = if i > 0 { xf.min(piece.l.len()) } else { 0 };
+                let end = (b - a).min(piece.l.len());
+                st.l[a + body..a + end].copy_from_slice(&piece.l[body..end]);
+                st.r[a + body..a + end].copy_from_slice(&piece.r[body..end]);
+                heads.push(Stem { l: piece.l[..body].to_vec(), r: piece.r[..body].to_vec() });
+                tails.push(Stem { l: piece.l[end..].to_vec(), r: piece.r[end..].to_vec() });
+            }
+            None => {
+                let l = last.as_ref().expect("a piece not made comes from the last render");
+                heads.push(l.heads[i].clone());
+                tails.push(l.tails[i].clone());
+            }
+        }
+    }
+    for i in 0..ps.len().saturating_sub(1) {
+        if !(made_by_index.contains_key(&i) || made_by_index.contains_key(&(i + 1))) {
+            continue;
+        }
+        let b = ps[i].1;
+        let (tl, hd) = (&tails[i], &heads[i + 1]);
+        for k in 0..hd.l.len().min(st.l.len().saturating_sub(b)) {
+            let w_in = k as f32 / xf as f32;
+            let (ol, or) = (tl.l.get(k).copied().unwrap_or(0.0), tl.r.get(k).copied().unwrap_or(0.0));
+            st.l[b + k] = ol * (1.0 - w_in) + hd.l[k] * w_in;
+            st.r[b + k] = or * (1.0 - w_in) + hd.r[k] * w_in;
+        }
+    }
+    if std::env::var_os("SJ_TIMES").is_some() {
+        eprintln!("[track {}] clips {:.0} ms, {} of {} pieces made, {:.0} ms", t.id, (t1 - t0).as_secs_f64() * 1000.0, missing.len(), ps.len(), t1.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut post = if missing.is_empty() { (*last.as_ref().expect("nothing made means a last render").whole).clone() } else { st.clone() };
+    if !missing.is_empty() {
+        lasts().lock().unwrap().put(who, Arc::new(Last { ps, keys, heads, tails, whole: Arc::new(st) }), n * 8);
+    }
+    let dg = t.duck.as_ref().and_then(|d| duck_gain(d, ctx));
+    let parts = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+    let step = n.div_ceil(parts).div_ceil(BLOCK) * BLOCK;
+    std::thread::scope(|sc| {
+        for (k, (l, rr)) in post.l.chunks_mut(step.max(BLOCK)).zip(post.r.chunks_mut(step.max(BLOCK))).enumerate() {
+            let (mc, dg) = (&mix_curves, &dg);
+            sc.spawn(move || {
+                let from = k * step.max(BLOCK);
+                level_pan(l, rr, from, mc, t.level_db, t.pan, ctx);
+                if let Some(g) = dg {
+                    for (j, (x, y)) in l.iter_mut().zip(rr.iter_mut()).enumerate() {
+                        *x *= g[from + j];
+                        *y *= g[from + j];
+                    }
+                }
+            });
+        }
+    });
+    let whole = Arc::new(post);
+    posts().lock().unwrap().put(post_key, whole.clone(), n * 8);
+    Ok(whole)
 }
 
 /// A send's level over the song (linear, per frame), or one level when it does not move.
@@ -895,7 +1360,9 @@ pub fn render(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolv
     }
     let frames = (perf.total_s * rate as f64).ceil() as usize;
     let dir = song.dir.as_deref();
+    let lap = Lap::new("tracks");
     let ctx = Ctx { song, perf, rate, frames, dir, lib: dir.map(Library::load).unwrap_or_default(), resolve };
+    lap.at("library");
     let results: Vec<Result<(Arc<Stem>, Vec<String>)>> = std::thread::scope(|sc| {
         let hs: Vec<_> = song
             .tracks
@@ -910,6 +1377,7 @@ pub fn render(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolv
             .collect();
         hs.into_iter().map(|h| h.join().map_err(|_| anyhow!("a track render panicked"))?).collect()
     });
+    lap.at("each track");
     let mut tracks = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     for (t, r) in song.tracks.iter().zip(results) {
@@ -946,6 +1414,7 @@ pub fn render(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolv
             }
         }
     }
+    lap.at("sum");
     for i in bus_order(&song.buses)? {
         let b = &song.buses[i];
         let Some(mut st) = inputs[i].take() else { continue };
@@ -958,6 +1427,7 @@ pub fn render(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolv
             _ => add_scaled(&mut master, &st, &Err(1.0)),
         }
     }
+    lap.at("buses");
     if song.ending == "fade" {
         let r = rate as f64;
         let fade_s = 8f64.min(perf.end_s * 0.3);
@@ -975,31 +1445,48 @@ pub fn render(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolv
 
 /// Each track's peak and its loudness in every place a section plays (before mute and solo).
 pub fn meters(song: &Song, perf: &Performance, mix: &FreeMix, rate: u32) -> Vec<TrackMeter> {
+    static SEEN: OnceLock<Mutex<HashMap<u64, f32>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
     let r = rate as f64;
-    mix.tracks
-        .iter()
-        .map(|(id, s)| {
-            let name = song.tracks.iter().find(|t| &t.id == id).map(|t| t.name.clone()).unwrap_or_default();
-            let peak = s.l.iter().chain(&s.r).fold(0f32, |m, v| m.max(v.abs()));
-            let sections = perf
-                .placed
-                .iter()
-                .map(|p| {
-                    let a = ((p.start_s * r) as usize).min(s.l.len());
-                    let b = (((p.start_s + p.len_s) * r) as usize).min(s.l.len());
-                    let part = Stem { l: s.l[a..b].to_vec(), r: s.r[a..b].to_vec() };
-                    // Gated loudness reads a short tail as loud as a part playing all through; scaled by how much
-                    // of the section sounds, it is the loudness over the whole section.
-                    let win = (rate / 10) as usize;
-                    let all = part.l.len().div_ceil(win).max(1);
-                    let on = part.l.chunks(win).zip(part.r.chunks(win)).filter(|(l, r)| l.iter().chain(*r).map(|v| v * v).sum::<f32>() / (2 * l.len()) as f32 > 1e-6).count();
-                    let l = if on == 0 { -70.0 } else { (render::measure::lufs(&part, rate) + 10.0 * (on as f32 / all as f32).log10()).max(-70.0) };
-                    (p.id.clone(), p.nth, l)
-                })
-                .collect();
-            TrackMeter { id: id.clone(), name, peak_db: if peak > 0.0 { 20.0 * peak.log10() } else { -120.0 }, sections }
-        })
-        .collect()
+    let one = |id: &String, s: &Stem| -> TrackMeter {
+        let name = song.tracks.iter().find(|t| &t.id == id).map(|t| t.name.clone()).unwrap_or_default();
+        let peak = s.l.iter().chain(&s.r).fold(0f32, |m, v| m.max(v.abs()));
+        let sections = perf
+            .placed
+            .iter()
+            .map(|p| {
+                let a = ((p.start_s * r) as usize).min(s.l.len());
+                let b = (((p.start_s + p.len_s) * r) as usize).min(s.l.len());
+                let key = hash_of(&[&audio_hash(&s.l[a..b], &s.r[a..b]), &rate]);
+                if let Some(l) = seen.lock().unwrap().get(&key) {
+                    return (p.id.clone(), p.nth, *l);
+                }
+                // Gated loudness reads a short tail as loud as a part playing all through; scaled by how much
+                // of the section sounds, it is the loudness over the whole section.
+                let (pl, pr) = (&s.l[a..b], &s.r[a..b]);
+                let win = (rate / 10) as usize;
+                let all = pl.len().div_ceil(win).max(1);
+                let on = pl.chunks(win).zip(pr.chunks(win)).filter(|(l, r)| l.iter().chain(*r).map(|v| v * v).sum::<f32>() / (2 * l.len()) as f32 > 1e-6).count();
+                let l = if on == 0 {
+                    -70.0
+                } else {
+                    let part = Stem { l: pl.to_vec(), r: pr.to_vec() };
+                    (render::measure::lufs(&part, rate) + 10.0 * (on as f32 / all as f32).log10()).max(-70.0)
+                };
+                let mut m = seen.lock().unwrap();
+                if m.len() > 100_000 {
+                    m.clear();
+                }
+                m.insert(key, l);
+                (p.id.clone(), p.nth, l)
+            })
+            .collect();
+        TrackMeter { id: id.clone(), name, peak_db: if peak > 0.0 { 20.0 * peak.log10() } else { -120.0 }, sections }
+    };
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = mix.tracks.iter().map(|(id, s)| sc.spawn(move || one(id, s))).collect();
+        hs.into_iter().map(|h| h.join().expect("a track meter panicked")).collect()
+    })
 }
 
 /// Finds a project's own block: the newest version in `<project>/blocks/<id>/`.
@@ -1013,6 +1500,71 @@ pub fn project_block(dir: &Path, id: &str) -> Result<(BlockDef, String)> {
     let vd = base.join(format!("v{v}"));
     let def = BlockDef::load_dir(&vd)?;
     Ok((def, format!("{}:{v}:{:?}", vd.display(), stamp(&vd.join("block.wasm")))))
+}
+
+/// A number that changes when a file the song's tracks read changes outside the song: the project's
+/// library.json, the sample files its kits and samplers name, the audio files the clips play, and the
+/// project blocks the tracks and buses use. 0 for a song without tracks. Cheap enough to ask on every look.
+pub fn inputs_stamp(song: &Song) -> u64 {
+    if song.tracks.is_empty() {
+        return 0;
+    }
+    let dir = song.dir.as_deref();
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Some(d) = dir {
+        files.push(d.join("library.json"));
+    }
+    let lib = dir.map(Library::load).unwrap_or_default();
+    let mut used: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut blocks: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for t in &song.tracks {
+        used.insert(t.sound.as_str());
+        for c in t.parts.values().flatten() {
+            match c {
+                Clip::Notes(n) if !n.sound.is_empty() => {
+                    used.insert(n.sound.as_str());
+                }
+                Clip::Audio(a) => files.push(resolve_file(dir, &a.file)),
+                _ => {}
+            }
+        }
+        blocks.extend(t.fx.iter().map(|f| f.block.as_str()));
+    }
+    for b in &song.buses {
+        blocks.extend(b.fx.iter().map(|f| f.block.as_str()));
+    }
+    for s in used {
+        if let Some(id) = s.strip_prefix("kit:") {
+            if let Some(k) = lib.kits.get(id) {
+                for row in k.rows.values() {
+                    files.push(resolve_file(dir, &row.file));
+                    files.extend(row.alt.iter().map(|f| resolve_file(dir, f)));
+                }
+            }
+        } else if let Some(id) = s.strip_prefix("sampler:") {
+            if let Some(sm) = lib.samplers.get(id) {
+                files.extend(sm.zones.iter().map(|z| resolve_file(dir, &z.file)));
+            }
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    for f in &files {
+        stamp(f).hash(&mut h);
+    }
+    if let Some(d) = dir {
+        for id in blocks {
+            let base = d.join("blocks").join(id);
+            let mut vs: Vec<_> = std::fs::read_dir(&base).map(|r| r.filter_map(|e| e.ok().map(|e| e.file_name())).collect()).unwrap_or_default();
+            vs.sort();
+            for v in vs {
+                v.hash(&mut h);
+                stamp(&base.join(&v).join("block.wasm")).hash(&mut h);
+                stamp(&base.join(&v).join("manifest.json")).hash(&mut h);
+            }
+        }
+    }
+    h.finish()
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@
 //!   shot NAME                 save a picture of the window as OUT/NAME.png
 //!   click LABEL               click the control with this text (exact, else containing)
 //!   click-at X Y              click at a point (in the units `look` prints)
+//!   rclick-at X Y             right-click at a point (opens context menus)
 //!   drag X1 Y1 X2 Y2          press at one point, release at another
 //!   hover LABEL               rest the pointer on a control (shows its hint)
 //!   key K                     press a key: K, Space, Enter, Escape, Tab, or a letter
@@ -198,7 +199,7 @@ fn main() {
         {
             let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
             match (cmd, v.len()) {
-                ("click-at" | "dclick-at" | "hover-at", 2) => last_ptr = Some(egui::pos2(v[0], v[1])),
+                ("click-at" | "dclick-at" | "rclick-at" | "hover-at", 2) => last_ptr = Some(egui::pos2(v[0], v[1])),
                 ("drag", 4) => last_ptr = Some(egui::pos2(v[2], v[3])),
                 ("type" | "key", _) => {
                     if let Some(p) = last_ptr {
@@ -302,6 +303,20 @@ fn main() {
                         for down in [true, false] {
                             h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() });
                         }
+                        h.step();
+                    }
+                    settle(&mut h, 0.3);
+                }
+                "rclick-at" => {
+                    let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                    if v.len() != 2 {
+                        return Err("rclick-at needs X Y".into());
+                    }
+                    let p = egui::pos2(v[0], v[1]);
+                    h.hover_at(p);
+                    h.step();
+                    for down in [true, false] {
+                        h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed: down, modifiers: Default::default() });
                         h.step();
                     }
                     settle(&mut h, 0.3);

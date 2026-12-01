@@ -276,6 +276,10 @@ How the band locks together:
 - Vary sections: a second verse with `copy_from` and one change (busier drums, an added part), a bridge
   with new chords, `half time` drums and a different bass style, a last chorus with higher intensity.
 - `intensity`: verse 0.4 to 0.55, chorus 0.75 to 0.9, bridge 0.5 to 0.65.
+- The window's one-press moves are tools too: `set_energy {section, level: quiet|normal|big}` sets drums, bass
+  and the rest of a section together; `copy_part {from, lane, to?}` puts one section's drums, bass or part in the
+  others (each follows its own chords); `bring_back_part {section, lane}` returns a built-in part the person
+  replaced with a take.
 
 Levels: `level_db` on `set_drums`, `set_bass` and `set_part` sets that part's level in this section only
 (-40 to +12 dB; written notes included). `vel` changes how hard it is played (the tone more than the level);
@@ -491,6 +495,42 @@ The blocks' advice ("Words to signal") holds; for instruments:
 - Licences: `en.adsr` is LGPL with an exception, `en.adsre` and `en.ar` are permissive; avoid the GPL
   functions in `reverbs.lib` and `compressors.lib` (the checks warn).
 
+### Sounds: one-shot drums and effects
+
+A sound with no pitch (a kick of your own, a laser zap, a riser, a noise burst, an impact) is made with
+`create_sound {name, code, length?, kit?, row?, controls?, description?}`. It is rendered once to a WAV in the
+project (`sounds/<kit>/<row>.wav`, the program beside it) and becomes a row of a project kit: a track with
+sound `"kit:sounds"` (the default kit) plays it with hits on the row, named from the sound ("Laser zap" is row
+`laser-zap`). Making it again with the same kit and row replaces it. The kit is the project's, not a draft;
+the song change that plays it is.
+
+The contract:
+- No input; one output (centre) or two (stereo). No `freq`: the sound has its own pitch.
+- `gate = button("gate");` is required and is a trigger: 1 for the first 10 ms, then 0. Start every envelope
+  from it (`en.ar(attack, decay, gate)`): `en.adsr` would cut the sound after 10 ms.
+- `length` (optional control) is set to the asked length in seconds (default 1, at most 12): use it to
+  stretch a riser (`en.ar(length * 0.95, 0.01, gate)` rises over the whole length). `gain` (optional) is 1.
+- Other controls take their default, or the values in `controls` (`{"tune": 45}`): one program, several rows.
+
+Checks before it is kept: it compiles; it sounds (peak above -40 dBFS); it ends (the last 5% of `length` is
+60 dB below the peak: lengthen it or shorten the decay); no DC offset (end with `fi.dcblocker` if a falling
+pitch or an envelope drives it off centre); peak under -0.3 dBFS; no NaN. The answer measures brightness,
+where it starts and when it falls 40 dB below its peak. Aim for a peak of -6 to -3 dBFS; the hit's strength
+then sets its level in the song.
+
+```faust
+import("stdfaust.lib");
+gate = button("gate");
+tune = hslider("tune", 50, 30, 90, 1);
+env = en.ar(0.001, 0.9, gate);          // body
+pe = en.ar(0.0005, 0.06, gate);         // pitch drop at the hit
+process = os.osc(tune * (1 + 3 * pe)) * env * 0.8 : ma.tanh;
+```
+
+A zap: `f = 200 + 3000 * env * env; process = os.sawtooth(f) * env * 0.5 : fi.lowpass(2, 6000);` with
+`env = en.ar(0.001, 0.35, gate)`. A riser: noise through a band-pass whose centre climbs with
+`en.ar(length * 0.95, 0.02, gate)`, at `length` 4 or 8 s.
+
 ## Tracks
 
 Free tracks sit next to the band parts of `## Songs`: any number of them, each with its own sound, notes or
@@ -518,6 +558,11 @@ nothing else can hold it, and then say how it was made in `made_by`.
   `points`: `[[tick, value], [tick, value, "step"|"lin"|"exp"], ...]`, ticks from the section's start.
 - **Buses** (`add_bus`): a group tracks play into (`out`) or a return they send to (`sends`), with blocks, level,
   `duck` and curves of its own.
+- **Master**: `set_bus {"bus": "master", "fx": [...], "level_db": -2}`, or `master` in a change (`song.master(...)` in
+  Python). It is the chain everything goes through, the same one the person builds in Blocks. Your list replaces the
+  blocks an agent put there before; the person's own stay. Each block is a draft they keep or not.
+- **Blocks for `fx`**: `list_blocks {query?}` lists every recipe and project block with what its slider does and its
+  options with their ranges; those are the names for `fx:<block>` and `fx:<block>.<option>` curves.
 
 Small tools change one thing: `add_track`, `set_track`, `remove_track`, `set_clip`, `remove_clip`, `set_curve`,
 `add_bus`, `set_bus`, `remove_bus`, `add_kit`, `add_sampler`. `get_tracks` gives it all as JSON.
@@ -536,3 +581,12 @@ folder). The script builds one change and sends it.
 Every change by an agent is a draft. `review_draft` lists it as paths (`song`, `section:drop`, `track:Bass`,
 `track:Bass/drop`, `track:Bass/drop/main`, `bus:Verb`); `keep_draft` with `paths` keeps only those, without
 keeps it all. The person decides; tell them what to listen for.
+
+Checking the mix without ears: `measure_tracks {section?, tracks?}` renders the song once (no file) and gives, per
+section and track, loudness, peak, crest, width and six bands (sub, low, low-mid, mid, high, air) against the track's
+own average, then the clashes: two tracks loud in the same band of a section, with the fix to try (duck, cut low on
+one, move it an octave). Use it instead of writing your own analysis; a 4-minute song takes a few seconds.
+`render_song` adds, for a song with tracks: each track's and bus's peak and loudness per section (in LUFS, the same
+scale as the section rows), the curves that played and how far each moved, how deep each duck pushed, and how much the
+safety limiter took off. `render_song {"stems": true}` also writes each track and bus as its own WAV;
+`export_song_wav {"track": "Lead"}` writes one; `export_song_wav {"everything": true}` plays muted parts too.

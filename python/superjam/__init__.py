@@ -208,6 +208,11 @@ def _file(f) -> str:
         p = Path.cwd() / p
     if not p.exists():
         raise SuperJamError(f"{p} does not exist")
+    with p.open("rb") as fh:
+        head = fh.read(12)
+    if head[:4] not in (b"RIFF", b"RF64") or head[8:12] != b"WAVE":
+        raise SuperJamError(f"{p.name} is not a WAV file; SuperJam plays WAV only. Convert it first, e.g. "
+                            f"`ffmpeg -i '{p.name}' '{p.stem}.wav'`")
     return str(p.resolve())
 
 
@@ -348,6 +353,18 @@ class _Owner:
         self._set["fx"] = self._fx
         return self
 
+    def _chain(self, k, v) -> bool:
+        """`fx=[...]` replaces the whole chain, `sends={bus: db}` all sends."""
+        if k == "fx":
+            self._fx = [b if isinstance(b, dict) else fx(b) for b in v]
+            self._set["fx"] = self._fx
+        elif k == "sends":
+            self._sends = {b: float(d) for b, d in dict(v).items()}
+            self._set["sends"] = self._sends
+        else:
+            return False
+        return True
+
     def send(self, bus: str, db: float):
         self._sends[bus] = float(db)
         self._set["sends"] = self._sends
@@ -384,11 +401,14 @@ class Track(_Owner):
         self._auto: dict[str, int] = {}
 
     def set(self, **settings):
-        """Change settings: sound, role, out, level_db, pan, mute, solo, color, rename."""
+        """Change settings: sound, role, out, level_db, pan, mute, solo, color, rename; fx=[...] replaces the chain,
+        sends={bus: db} all sends."""
         for k, v in settings.items():
+            if self._chain(k, v):
+                continue
             if k not in ("sound", "role", "out", "level_db", "pan", "mute", "solo", "color", "rename"):
                 raise SuperJamError(f"track '{self.name}': no setting '{k}' (sound, role, out, level_db, pan, mute, "
-                                    "solo, color, rename)")
+                                    "solo, color, rename, fx, sends)")
             self._set[k] = v
         return self
 
@@ -528,8 +548,10 @@ class Bus(_Owner):
 
     def set(self, **settings):
         for k, v in settings.items():
+            if self._chain(k, v):
+                continue
             if k not in ("level_db", "pan", "out", "mute"):
-                raise SuperJamError(f"bus '{self.name}': no setting '{k}' (level_db, pan, out, mute)")
+                raise SuperJamError(f"bus '{self.name}': no setting '{k}' (level_db, pan, out, mute, fx, sends)")
             self._set[k] = v
         return self
 
@@ -546,6 +568,7 @@ class Song:
         self._tracks: dict[str, Track] = {}
         self._buses: dict[str, Bus] = {}
         self._removed = {"tracks": [], "buses": [], "sections": []}
+        self._master: dict = {}
         self.existing_tracks = [t["name"] for t in state.get("tracks", [])]
 
     # -- song settings
@@ -702,6 +725,14 @@ class Song:
             b._set["out"] = out
         return b
 
+    def master(self, fx: list | None = None, level_db: float | None = None):
+        """The master chain everything plays through (before SuperJam's safety limiter). `fx=` replaces the
+        blocks an agent put there before; the person's own master blocks stay. level_db runs from -24 to 12."""
+        if fx is not None:
+            self._master["fx"] = list(fx)
+        if level_db is not None:
+            self._master["level_db"] = level_db
+
     def remove_track(self, name: str):
         self._removed["tracks"].append(name)
 
@@ -790,10 +821,14 @@ class Song:
         lib = {k: list(v.values()) for k, v in _LIB.items() if v}
         if lib:
             ch["library"] = lib
+        if self._master:
+            ch["master"] = dict(self._master)
         ch["buses"] = []
         for b in self._buses.values():
             d = {"name": b.name, **b._set}
             cv = self._curves(b)
+            if self.whole_song:
+                self._forget_old(self._old("buses", b.name), d, None, cv, _BUS_DEFAULTS)
             if cv:
                 d["curves"] = cv
             ch["buses"].append(d)
@@ -834,12 +869,14 @@ class Song:
                 if a["fade_out_s"] == 0:
                     c["fade_out_s"] = 0.0
                 parts.setdefault(sid, []).append(c)
-            if parts:
-                d["parts"] = parts
             cv = self._curves(t)
             for sid in t._cleared:
                 if sid.startswith("curves:"):
                     cv.setdefault(sid[7:], [])
+            if self.whole_song:
+                self._forget_old(self._old("tracks", t.name), d, parts, cv, _TRACK_DEFAULTS)
+            if parts:
+                d["parts"] = parts
             if cv:
                 d["curves"] = cv
             ch["tracks"].append(d)
@@ -848,6 +885,24 @@ class Song:
         if self.whole_song:
             ch["replace_all"] = True
         return ch
+
+    def _old(self, kind: str, name: str) -> dict:
+        return next((x for x in self._state.get(kind, []) if x.get("name") == name), {})
+
+    @staticmethod
+    def _forget_old(old: dict, d: dict, parts: dict | None, cv: dict, defaults: dict):
+        """whole_song: what the script no longer writes goes away. Sections the track played in before and the
+        script leaves out are emptied, their curves too, and settings it does not give return to their defaults
+        (no blocks, no sends, no ducking, level 0, not muted or soloed)."""
+        if parts is not None:
+            for sid in old.get("parts", []) or []:
+                parts.setdefault(sid, [])
+        for sid in old.get("curves", {}) or {}:
+            cv.setdefault(sid, [])
+        for k, v in defaults.items():
+            if k not in d and old.get(k) not in (None, v, [] if isinstance(v, list) else None,
+                                                 {} if isinstance(v, dict) else None):
+                d[k] = v
 
     def summary(self, ch: dict | None = None) -> str:
         ch = ch or self.change()
@@ -864,20 +919,16 @@ class Song:
         return "\n".join(lines)
 
     def submit(self, note: str = "", out: str | None = None) -> str:
-        """Send everything this script placed to SuperJam as one change (one draft version, one undo). Prints and
-        returns SuperJam's answer: what changed per track and section, warnings, and what it would undo of the
+        """Send everything this script placed to SuperJam as one change (one draft version, one undo). Returns
+        (does not print) SuperJam's answer: what changed per track and section, warnings, and what it would undo of the
         person's own edits. Without a project (SJ_DRY=1) it writes the change to a file and prints a summary."""
         ch = self.change(note)
         path = Path(out or os.environ.get("SJ_CHANGE_OUT") or Path(tempfile.gettempdir()) /
                     f"superjam-change-{os.getpid()}.json")
         path.write_text(json.dumps(ch, indent=None, separators=(",", ":")))
         if _dry():
-            msg = f"(dry run: no project; the change is in {path})\n" + self.summary(ch)
-            print(msg)
-            return msg
-        ans = _call("apply_song_change", {"file": str(path), "as": self.as_})
-        print(ans)
-        return ans
+            return f"(dry run: no project; the change is in {path})\n" + self.summary(ch)
+        return _call("apply_song_change", {"file": str(path), "as": self.as_})
 
     def render(self, sections: list[str] | None = None) -> str:
         """render_song: SuperJam renders the song (draft included) and answers with measurements per section and per
@@ -887,9 +938,7 @@ class Song:
         a = {"as": self.as_}
         if sections:
             a["sections"] = sections
-        ans = _call("render_song", a)
-        print(ans)
-        return ans
+        return _call("render_song", a)
 
     def export(self, path, loudness: float | None = None) -> str:
         """Writes the song to a WAV at `path` (absolute or relative to the current folder)."""
@@ -898,9 +947,12 @@ class Song:
         a = {"as": self.as_, "path": str(Path(path).expanduser().resolve())}
         if loudness is not None:
             a["loudness"] = loudness
-        ans = _call("export_song_wav", a)
-        print(ans)
-        return ans
+        return _call("export_song_wav", a)
+
+
+_TRACK_DEFAULTS = {"out": "master", "level_db": 0.0, "pan": 0.0, "mute": False, "solo": False, "sends": {}, "fx": [],
+                   "duck": None}
+_BUS_DEFAULTS = {"out": "master", "level_db": 0.0, "pan": 0.0, "mute": False, "fx": [], "duck": None}
 
 
 def _interp(pts, t):

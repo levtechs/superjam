@@ -78,3 +78,64 @@ so their events change and they render again (7 pieces above). Removing the last
 only the new last place's drums (its fill led into the removed section) and the ending ring.
 Seeding by section id and occurrence number in `perform.rs` would make a removal render nothing
 new. That file was not part of this change.
+
+## Free tracks
+
+The song's own tracks (`song.tracks`, rendered by `crates/song/src/track_render.rs`) have their own caches,
+all in memory and shared by everything in the process (the window, `sj`, an MCP server):
+
+- **Clips.** Every clip in every placed occurrence is rendered once per what it reads: the clip itself, its
+  sound and that sound's library entry and sample files (by mtime), the section's tempo and meter and its
+  `sound:` curves, the seed. A section that plays four times with the same tempo renders its clips once.
+  1280 MB cap.
+- **Pieces.** A track's sound after its blocks is made in pieces: each placed occurrence, split into parts of
+  at most 16 s. A piece runs fresh blocks from 5 s before it and crosses into the next over 10 ms, so a long
+  echo or reverb carries across. A piece's key is the blocks (their settings and block files), the clips
+  that reach into it and where, the `fx:` curves near it, and the occurrence starts and tempos. After a
+  change only the pieces whose key changed run again; the track's last render is kept (3 GB cap) and the new
+  pieces and their seams are written into a copy of it. A test checks that pieces match one long run of the
+  block within 1e-4.
+- **Level, pan, ducking** go on after the pieces, over the whole track (about 20 ms a track), so changing
+  them runs no block. The finished track is kept by everything above plus those (1.5 GB cap).
+- **Buses** run in the same pieces, keyed by their input, so a bus re-runs only where what reaches it
+  changed. A change to a track sent to a bus everywhere (its level) runs the whole bus again.
+- **Meters** (loudness per section per track) are kept by a hash of the section's audio.
+
+The window's whole-song sound is kept by the song's version plus `track_render::inputs_stamp(song)`: the
+mtimes of library.json, the sample and audio files the tracks name, and the project blocks they use. Editing
+any of those plays the new sound without a new song version. The same stamp keys the per-section loops
+in `sj::ctx`, and those now run the tracks' blocks too (a track whose block cannot be found plays without it).
+
+Bench: `cargo run -q -p sj --example track_rerender <scratch folder>` builds a 4:55 song (295 s, 15
+tracks: kit drums, synth basses and leads, pads, piano, three 60 s audio clips; 5820 notes played; drive,
+chorus, delay, room, tilt, compression and transient blocks; a reverb bus with sends) and times each
+change. `SJ_TIMES=1` prints the phases. `WINDOW_FIRST=1` times the window's path (band stems plus
+`add_tracks`) before `render_song`; otherwise `render_song` goes first and the window's path finds
+everything made. Dev profile (optimized), on a machine with a load of 12-17 from other builds, so the
+numbers are high and vary by about a third:
+
+| change | render_song, first | window path, first |
+| --- | --- | --- |
+| cold (nothing cached) | 13.0-14.2 s | 11.8 s |
+| again, nothing changed | 0.64-0.66 s | 0.16-0.20 s |
+| one pluck note in the chorus | 1.56 s | 0.86 s |
+| one snare hit in a verse (sent to the reverb bus) | 0.98 s | 0.43 s |
+| the vocal's level (sent to the reverb bus) | 2.10 s | 1.46 s |
+| the lead's delay slider | 1.64 s | 0.90 s |
+
+Where the time goes after a one-note change:
+- **The clip itself.** The pluck's chorus clip (16 bars) is rendered again whole: about 400-600 ms of synth.
+  Clips are the smallest unit; a note-level cache would cut this.
+- **Its pieces.** The chorus plays four times, so 18 of 24 pieces of that track run their blocks again
+  (about 330 ms on all cores).
+- **render_song's floor** is about 0.6 s whatever changed: the band's mixer over the whole song (about 430
+  ms, the same as for a song without tracks), meters, lanes and the picture. The band stems are not cached
+  in `render_song` because `stems_cached` is not bit-identical to `stems()` and a song without tracks must
+  render exactly as before. The window's path uses its own `StemCache`.
+
+So a one-note change is under 1 s in the window (0.2-0.9 s) and about 1-1.6 s through `render_song`. The
+target of well under 1 s is met in the window but not in `render_song`, where the fixed 0.6 s floor is the
+mixer, not the tracks.
+
+Memory: peak resident about 6 GB in the bench (cold render of both paths plus all caches); the caps above
+bound it.

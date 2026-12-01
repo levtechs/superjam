@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
-const NAMES: [&str; 6] = ["create_instrument", "revise_instrument", "accept_instrument", "reject_instrument", "list_instruments", "audition_instrument"];
+const NAMES: [&str; 7] = ["create_sound", "create_instrument", "revise_instrument", "accept_instrument", "reject_instrument", "list_instruments", "audition_instrument"];
 const RATE: u32 = render::RATE;
 /// Peaks above this (-0.5 dB of full scale) for a 4-note chord at full strength fail.
 const CLIP: f32 = 0.944;
@@ -74,6 +74,7 @@ pub fn defs() -> Vec<ToolDef> {
             description: "Plays a project instrument alone through a short phrase, offline, and writes it to a WAV in the project's renders folder. Returns the path, measurements (level, brightness, attack, sustain, width, the pitch of each single note, how long notes ring after release) and a picture: plain sine tones of the same notes against the instrument, at matched loudness. `notes`: steps separated by spaces, chords joined with '+', like \"C3 E3 G3 C4 C3+E3+G3\" (each step half a second, the last one longer). Default: a phrase across its range, soft and loud.",
             schema: schema(json!({"id": id, "notes": {"type": "string"}}), &["id"]),
         },
+        sound_def(),
     ]
 }
 
@@ -87,6 +88,7 @@ pub fn call(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
         "reject_instrument" => reject(&project, a),
         "list_instruments" => Ok(list(&project)),
         "audition_instrument" => audition(&project, a),
+        "create_sound" => create_sound(&project, a),
         other => bail!("no instrument tool named '{other}'"),
     }
 }
@@ -583,4 +585,228 @@ fn audition(project: &Path, a: &Value) -> Result<Out> {
         pictures: vec![(format!("{}: plain sine tones of the same notes against the instrument, at matched loudness", m.name), png)],
         is_error: false,
     })
+}
+
+// ------------------------------------------------------------------ one-shot sounds
+
+/// Longest one-shot sound: a long riser or impact tail fits.
+const SOUND_MAX_S: f64 = 12.0;
+/// How long `gate` stays 1 at the start: a trigger, not a held key.
+const TRIGGER_S: f64 = 0.01;
+
+fn sound_def() -> ToolDef {
+    ToolDef {
+        name: "create_sound",
+        description: "Makes a one-shot sound (a drum, a hit, a riser, a zap, any effect) from a Faust program and adds it to a kit of this project, so a track plays it as a row: kit:<kit>, row <row>. The program takes no input and has no pitch: `gate` is 1 for the first 10 ms (a trigger: use en.ar(attack, decay, gate) or a decay driven by it), `length` (if the program has it) is set to the length in seconds, and `gain` (if it has it) to 1. Other controls can be set with `controls` to make variants of one program. It is kept only when the checks pass: it compiles, makes sound (peak above -40 dBFS), ends (the last 5% of `length` is 60 dB below its peak), has no DC offset, peaks under -0.3 dBFS, no NaN. The sound is written to sounds/<kit>/<row>.wav with its program beside it; making it again with the same kit and row replaces it. get_guide(\"Making instruments\") has starting programs.",
+        schema: schema(
+            json!({
+                "name": {"type": "string", "description": "What it is, like 'Laser zap'. The row is named from it unless `row` is given."},
+                "code": {"type": "string", "description": "The Faust program."},
+                "length": {"type": "number", "description": "Seconds the sound lasts, 0.05 to 12. Default 1."},
+                "kit": {"type": "string", "description": "The project kit it joins (made if new). Default 'sounds' (played as kit:sounds)."},
+                "row": {"type": "string", "description": "The row name in the kit. Default: from the name."},
+                "controls": {"type": "object", "description": "Values for the program's other controls, like {\"tune\": 52}."},
+                "description": {"type": "string"}
+            }),
+            &["name", "code"],
+        ),
+    }
+}
+
+/// Renders a one-shot program: gate as a trigger, `length`, `gain` and the given controls set.
+fn render_shot(module: &pedal::DspModule, length: f64, controls: &serde_json::Map<String, Value>) -> Result<(Stem, usize, bool)> {
+    let info = &module.info;
+    if info.inputs > 0 {
+        bail!("a sound takes no input, but this program has {} (its `process` must start from nothing, like `process = no.noise * en.ar(0.001, 0.2, gate)`)", info.inputs);
+    }
+    if info.outputs == 0 || info.outputs > 2 {
+        bail!("a sound gives one (mono) or two (stereo) outputs; this program gives {}", info.outputs);
+    }
+    let gate = info.find("gate").map(|p| p.index).ok_or_else(|| anyhow!("the program has no `gate` control (write `gate = button(\"gate\");` and start the sound from it, like en.ar(0.001, 0.3, gate): Faust leaves out a control the sound does not use)"))?;
+    let mut d = pedal::Dsp::new(module, RATE)?;
+    if let Some(p) = info.find("length") {
+        d.set_param(p.index, length as f32);
+    }
+    if let Some(p) = info.find("gain") {
+        d.set_param(p.index, 1.0);
+    }
+    for (k, v) in controls {
+        let x = v.as_f64().ok_or_else(|| anyhow!("controls: {k} needs a number"))? as f32;
+        let p = info.params.iter().find(|p| p.shortname.eq_ignore_ascii_case(k)).ok_or_else(|| {
+            let names: Vec<&str> = info.params.iter().map(|p| p.shortname.as_str()).filter(|n| !matches!(*n, "gate" | "gain" | "length")).collect();
+            anyhow!("the program has no control '{k}'{}", if names.is_empty() { String::new() } else { format!(". Controls: {}", names.join(", ")) })
+        })?;
+        if x < p.min.min(p.max) || x > p.max.max(p.min) {
+            bail!("control {k} runs from {} to {} (got {x})", p.min, p.max);
+        }
+        d.set_param(p.index, x);
+    }
+    let total = (length * RATE as f64).round() as usize;
+    let off = ((TRIGGER_S * RATE as f64) as usize).max(1);
+    let (mut l, mut r) = (Vec::with_capacity(total), Vec::with_capacity(total));
+    let n_out = info.outputs;
+    let mut bufs = vec![vec![0.0f32; pedal::host::MAX_FRAMES]; n_out];
+    let mut pos = 0;
+    let mut bad = 0;
+    let mut trapped = false;
+    d.set_param(gate, 1.0);
+    while pos < total {
+        let mut n = (total - pos).min(pedal::host::MAX_FRAMES);
+        if pos < off {
+            n = n.min(off - pos);
+        } else if pos == off {
+            d.set_param(gate, 0.0);
+        }
+        let mut outs: Vec<&mut [f32]> = bufs.iter_mut().map(|b| &mut b[..n]).collect();
+        if !d.process(&[], &mut outs) {
+            trapped = true;
+            break;
+        }
+        for i in 0..n {
+            let a = bufs[0][i];
+            let b = if n_out > 1 { bufs[1][i] } else { a };
+            for x in [a, b] {
+                if !x.is_finite() {
+                    bad += 1;
+                }
+            }
+            l.push(if a.is_finite() { a } else { 0.0 });
+            r.push(if b.is_finite() { b } else { 0.0 });
+        }
+        pos += n;
+    }
+    Ok((Stem { l, r }, bad, trapped))
+}
+
+fn create_sound(project: &Path, a: &Value) -> Result<Out> {
+    let name = s(a, "name").ok_or_else(|| anyhow!("give the sound a name, like 'Laser zap'"))?;
+    let code = a.get("code").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty()).ok_or_else(|| anyhow!("give the Faust program in `code`; get_guide(\"Making instruments\") has starting programs for sounds"))?;
+    let length = a.get("length").and_then(|v| v.as_f64()).unwrap_or(1.0);
+    if !(0.05..=SOUND_MAX_S).contains(&length) {
+        bail!("length runs from 0.05 to {SOUND_MAX_S} seconds (got {length})");
+    }
+    let kit_id = slug(&s(a, "kit").unwrap_or_else(|| "sounds".into()));
+    if crate::track_check::builtin_kits().iter().any(|k| k.id == kit_id) || kit_id == "naked-drums" {
+        bail!("{kit_id} is a built-in kit; put your sounds in a kit of your own (kit: \"sounds\", or any other name)");
+    }
+    let row = slug(&s(a, "row").unwrap_or_else(|| name.clone()));
+    let controls = a.get("controls").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let dir = project.join("sounds").join(&kit_id);
+    let tmp = dir.join(format!(".{row}.build"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let fail = |text: String| -> Result<Out> {
+        let _ = std::fs::remove_dir_all(project.join("sounds").join(&kit_id).join(format!(".{row}.build")));
+        Ok(Out { text, is_error: true, ..Default::default() })
+    };
+    let compiled = match pedal::faust::compile(code, "sound", &tmp) {
+        Ok(c) => c,
+        Err(e) => return fail(format!("Not kept: the program does not compile.\n{}", e.message)),
+    };
+    let module = match pedal::DspModule::load(&compiled.wasm, &compiled.json) {
+        Ok(x) => x,
+        Err(e) => return fail(format!("Not kept: the compiled program does not load: {e:#}")),
+    };
+    let t0 = Instant::now();
+    let (mut stem, bad, trapped) = match render_shot(&module, length, &controls) {
+        Ok(x) => x,
+        Err(e) => return fail(format!("Not kept: {e:#}")),
+    };
+    let took = t0.elapsed().as_secs_f64();
+    // The checks.
+    let (mut fails, mut warnings) = (vec![], vec![]);
+    if trapped {
+        fails.push("the program crashed while playing".to_string());
+    }
+    if bad > 0 {
+        fails.push(format!("it produced {bad} invalid samples (NaN or infinity): look for a division by zero or a filter that blows up"));
+    }
+    let pk = peak(&stem);
+    let frames = stem.l.len().max(1);
+    let end_n = ((frames as f64 * 0.05) as usize).max((0.02 * RATE as f64) as usize).min(frames);
+    let end_pk = stem.l[frames - end_n..].iter().chain(&stem.r[frames - end_n..]).fold(0.0f32, |m, v| m.max(v.abs()));
+    let dc = stem.l.iter().chain(&stem.r).map(|v| *v as f64).sum::<f64>() / (2 * frames) as f64;
+    let m = mono(&stem);
+    // Where it sounds: from the first sample within 40 dB of the peak to the last.
+    let thr = pk * 0.01;
+    let first = m.iter().position(|v| v.abs() >= thr).unwrap_or(0);
+    let last = m.iter().rposition(|v| v.abs() >= thr * 0.1).unwrap_or(0);
+    let rms_all = db(rms(&m[first..last.max(first + 1).min(m.len())]));
+    if db(pk) < -40.0 {
+        fails.push(format!("it makes almost no sound (peak {:.0} dBFS): the trigger must start it (gate is 1 for the first 10 ms only), and the level must reach at least -40 dBFS", db(pk)));
+    } else if db(end_pk) - db(pk) > -60.0 {
+        fails.push(format!(
+            "it does not end within its {length} s: the last {:.0} ms are only {:.0} dB below the peak (they must be 60 dB below). Make the decay shorter, or ask for a longer `length`",
+            end_n as f64 * 1000.0 / RATE as f64,
+            db(pk) - db(end_pk)
+        ));
+    }
+    if dc.abs() > 0.01 && dc.abs() as f32 > 0.05 * pk {
+        fails.push(format!("it has a DC offset (the average sits at {dc:+.3}): put fi.dcblocker at the end, or centre what drives it"));
+    }
+    if pk > 0.966 {
+        fails.push(format!("it peaks at {:+.1} dBFS, over -0.3: multiply the output by about {:.2}", db(pk), 0.8 / pk));
+    } else if db(pk) < -18.0 && db(pk) >= -40.0 {
+        warnings.push(format!("quiet: it peaks at {:.0} dBFS; multiply the output by about {:.1}, or the row will need a gain_db", db(pk), 0.7 / pk.max(1e-6)));
+    }
+    for (what, lic) in &module.info.licences {
+        let l = lic.to_uppercase();
+        if l.contains("GPL") && !l.contains("EXCEPTION") && !l.contains("LGPL") {
+            warnings.push(format!("uses library code under a share-alike licence ({what}: {lic}); fine for your own music"));
+        }
+    }
+    let ms = render::measure::measures(&stem, RATE);
+    let g = |k: &str| ms.get(k).copied().unwrap_or(0.0);
+    let measured = format!(
+        "  peak {:.1} dBFS, loudness while it sounds {rms_all:.1} dB RMS, brightness (centroid) {:.0} Hz, width {:.2}\n  starts at {:.0} ms, falls 40 dB below its peak at {:.2} s, the end is {:.0} dB below the peak\n  rendering took {:.0} ms",
+        db(pk),
+        g("centroid_hz"),
+        g("width"),
+        first as f64 * 1000.0 / RATE as f64,
+        last as f64 / RATE as f64,
+        db(pk) - db(end_pk),
+        took * 1000.0
+    );
+    let checks = json!({"peak_db": db(pk), "end_db_below_peak": db(pk) - db(end_pk), "dc": dc, "starts_s": first as f64 / RATE as f64, "sounds_until_s": last as f64 / RATE as f64, "centroid_hz": g("centroid_hz"), "width": g("width")});
+    if !fails.is_empty() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut t = format!("Not kept: '{name}' failed the checks.\n");
+        for f in &fails {
+            t.push_str(&format!("- {f}\n"));
+        }
+        t.push_str(&format!("Measured:\n{measured}"));
+        return Ok(Out { text: t, data: Some(json!({"kept": false, "fails": fails, "checks": checks})), is_error: true, ..Default::default() });
+    }
+    // A short fade so the last sample is zero.
+    let fade = ((0.003 * RATE as f64) as usize).min(frames);
+    for i in 0..fade {
+        let g = i as f32 / fade as f32;
+        let k = frames - 1 - i;
+        stem.l[k] *= g;
+        stem.r[k] *= g;
+    }
+    let wav = dir.join(format!("{row}.wav"));
+    render::sources::write_wav(&wav, &stem, RATE)?;
+    std::fs::write(dir.join(format!("{row}.dsp")), code)?;
+    std::fs::write(
+        dir.join(format!("{row}.json")),
+        serde_json::to_vec_pretty(&json!({"name": name, "description": s(a, "description").unwrap_or_default(), "length": length, "controls": controls}))?,
+    )?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut lib = song::tracks::Library::load(project);
+    let file = format!("sounds/{kit_id}/{row}.wav");
+    let kit = lib.kits.entry(kit_id.clone()).or_insert_with(|| song::tracks::KitDef { id: kit_id.clone(), rows: Default::default() });
+    let had = kit.rows.contains_key(&row);
+    let entry: song::tracks::KitRow = serde_json::from_value(json!({"file": file}))?;
+    kit.rows.insert(row.clone(), entry);
+    let rows = kit.rows.keys().cloned().collect::<Vec<_>>().join(", ");
+    lib.save(project)?;
+    let mut t = format!(
+        "{} '{name}': row \"{row}\" of kit:{kit_id} ({length} s, {file}). Checks passed:\n{measured}\n",
+        if had { "Replaced" } else { "Made" }
+    );
+    for w in &warnings {
+        t.push_str(&format!("Warning: {w}\n"));
+    }
+    t.push_str(&format!("The kit's rows: {rows}. A track with sound \"kit:{kit_id}\" plays it with a hit on row \"{row}\"; the hit's strength sets its level."));
+    Ok(ok(t, json!({"kept": true, "kit": format!("kit:{kit_id}"), "row": row, "file": file, "replaced": had, "warnings": warnings, "checks": checks})))
 }

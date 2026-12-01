@@ -161,6 +161,42 @@ fn audio_clip_reverse_semitones_speed_loop() {
 }
 
 #[test]
+fn audio_clip_tempo_fades_and_speed() {
+    let d = tmp("audio2");
+    wav(&d.join("ones.wav"), &vec![0.5; R as usize]);
+    wav(&d.join("sine.wav"), &sine(300.0, R as usize));
+    let one = |c: AudioClip| {
+        let mut s = song(&d, 2);
+        s.tracks.push(track("t1", "", vec![Clip::Audio(c)]));
+        mix(&s).stereo.l
+    };
+    // Played at 60 a minute in a 120 section: half as long, the same pitch (300 rises a second).
+    let l = one(AudioClip { played_bpm: Some(60.0), ..audio("c", "sine.wav") });
+    let n = crossings(&l[2400..21_600]);
+    assert!((110..=130).contains(&n), "{n} rises in 0.4 s");
+    // Played at 240: twice as long, the same pitch.
+    let l = one(AudioClip { played_bpm: Some(240.0), ..audio("c", "sine.wav") });
+    assert!(l[(1.9 * R as f64) as usize..(1.98 * R as f64) as usize].iter().any(|v| v.abs() > 0.05));
+    let n = crossings(&l[48_000..86_400]);
+    assert!((230..=250).contains(&n), "{n} rises in 0.8 s");
+    // A fade in of 0.1 s and a fade out of 0.2 s: half way up at 0.05 s, full in the middle, half way down 0.1 s
+    // before the end.
+    let l = one(AudioClip { fade_in_s: Some(0.1), fade_out_s: Some(0.2), ..audio("c", "ones.wav") });
+    assert!(l[0].abs() < 0.01);
+    assert!((l[2400] - 0.25).abs() < 0.05, "{}", l[2400]);
+    assert!((l[24_000] - 0.5).abs() < 1e-4);
+    assert!((l[43_200] - 0.25).abs() < 0.05, "{}", l[43_200]);
+    // A fade of 0 is no fade at all: full from the first sample.
+    let l = one(AudioClip { fade_in_s: Some(0.0), fade_out_s: Some(0.0), ..audio("c", "ones.wav") });
+    assert!((l[0] - 0.5).abs() < 1e-4 && (l[47_999] - 0.5).abs() < 1e-4, "{} {}", l[0], l[47_999]);
+    // Twice as fast all the way: an octave up and half as long.
+    let l = one(AudioClip { speed: Some([2.0, 2.0]), ..audio("c", "sine.wav") });
+    let n = crossings(&l[2400..21_600]);
+    assert!((230..=250).contains(&n), "{n} rises in 0.4 s");
+    assert!(l[(0.51 * R as f64) as usize..].iter().all(|v| v.abs() < 1e-6));
+}
+
+#[test]
 fn clips_play_past_their_section() {
     let d = tmp("past");
     wav(&d.join("long.wav"), &vec![0.3; 5 * R as usize]);
@@ -273,8 +309,8 @@ fn unchanged_tracks_come_from_the_cache() {
     let a = mix(&s);
     s.tracks[1].level_db = -3.0;
     let b = mix(&s);
-    assert!(Arc::ptr_eq(&a.tracks[0].1, &b.tracks[0].1));
-    assert!(!Arc::ptr_eq(&a.tracks[1].1, &b.tracks[1].1));
+    assert_eq!(a.tracks[0].1.l, b.tracks[0].1.l);
+    assert_ne!(a.tracks[1].1.l, b.tracks[1].1.l);
     let perf = crate::perform::perform(&s).unwrap();
     let m = meters(&s, &perf, &b, R);
     assert_eq!(m.len(), 2);
@@ -359,4 +395,151 @@ fn sound_curves_move_a_synth_control() {
     let m = mix(&k);
     assert!(m.notes.iter().any(|n| n.contains("only a synth")), "{:?}", m.notes);
     assert!(m.stereo.l.iter().any(|v| v.abs() > 0.01));
+}
+
+#[test]
+fn glide_slides_from_the_note_before() {
+    let d = tmp("glide");
+    // 120 a minute: 960 ticks is half a second.
+    let two = |glide: i64| {
+        let mut s = song(&d, 1);
+        let mut b = note(960, 960, Key::Pitch(43), 100);
+        b.glide = glide;
+        // A gap before the second note: without the glide the synth starts it again.
+        s.tracks.push(track("t1", "sub", vec![notes("n", vec![note(0, 840, Key::Pitch(36), 100), b])]));
+        mix(&s)
+    };
+    let (plain, glided) = (two(0), two(60));
+    assert!(glided.notes.is_empty(), "{:?}", glided.notes);
+    let half = R as usize / 2;
+    // The same until the first note would have ended, different after (it is held into the second, which slides).
+    let before = plain.stereo.l[..half - R as usize / 16 - 512].iter().zip(&glided.stereo.l[..half - R as usize / 16 - 512]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(before < 1e-6, "{before}");
+    let after = plain.stereo.l[half..half + R as usize / 4].iter().zip(&glided.stereo.l[half..half + R as usize / 4]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(after > 1e-3, "{after}");
+    // A kit cannot glide: it says so and plays the hits.
+    let mut k = song(&d, 1);
+    let mut hit = note(480, 240, Key::Row("SD".into()), 100);
+    hit.glide = 30;
+    k.tracks.push(track("t2", "kit:naked-drums", vec![notes("n", vec![note(0, 240, Key::Row("BD".into()), 100), hit])]));
+    let m = mix(&k);
+    assert!(m.notes.iter().any(|n| n.contains("glides")), "{:?}", m.notes);
+}
+
+#[test]
+fn section_loops_run_track_blocks() {
+    let d = tmp("secloop");
+    let mut s = song(&d, 2);
+    wav(&d.join("click.wav"), &{
+        let mut x = vec![0.0; 4800];
+        x[0] = 0.8;
+        x
+    });
+    let mut t = track("t1", "", vec![Clip::Audio(AudioClip { fade_in_s: Some(0.0), fade_out_s: Some(0.0), ..audio("c", "click.wav") })]);
+    t.fx.push(Fx { block: "echo".into(), slider: Some(1.0), ..Default::default() });
+    s.tracks.push(t);
+    let def = echo_block();
+    let resolve = move |_: &str| -> Result<(BlockDef, String)> { Ok((def.clone(), "echo-1".into())) };
+    let n = render::sources::SOURCES.len();
+    let with = crate::render::section_loops_with(&s, "a", Some(&resolve)).unwrap();
+    let st = &with.tracks[n];
+    assert!(st.l[0].abs() > 0.5, "{}", st.l[0]);
+    assert!(st.l[4800].abs() > 0.5, "the echo: {}", st.l[4800]);
+    // A block that cannot be found: the track still plays, without it.
+    let without = crate::render::section_loops(&s, "a").unwrap();
+    let st = &without.tracks[n];
+    assert!(st.l[0].abs() > 0.5);
+    assert!(st.l[4800].abs() < 1e-6);
+}
+
+#[test]
+fn inputs_stamp_follows_the_files_tracks_read() {
+    let d = tmp("stamp");
+    let mut s = song(&d, 1);
+    assert_eq!(inputs_stamp(&s), 0, "no tracks, nothing to follow");
+    wav(&d.join("a.wav"), &[0.1; 100]);
+    let mut t = track("t1", "", vec![Clip::Audio(audio("c", "a.wav"))]);
+    t.fx.push(Fx { block: "mine".into(), ..Default::default() });
+    s.tracks.push(t);
+    let a = inputs_stamp(&s);
+    assert_eq!(a, inputs_stamp(&s));
+    std::fs::write(d.join("library.json"), "{}").unwrap();
+    let b = inputs_stamp(&s);
+    assert_ne!(a, b, "library.json");
+    std::fs::create_dir_all(d.join("blocks/mine/v1")).unwrap();
+    std::fs::write(d.join("blocks/mine/v1/manifest.json"), "{}").unwrap();
+    let c = inputs_stamp(&s);
+    assert_ne!(b, c, "a block");
+    wav(&d.join("a.wav"), &[0.2; 300]);
+    assert_ne!(c, inputs_stamp(&s), "an audio file");
+}
+
+fn echo_block() -> BlockDef {
+    let dir = tmp("echo-block");
+    let c = pedal::faust::compile(
+        r#"import("stdfaust.lib");
+process = _ <: _, (@(4800) * hslider("mix", 0, 0, 1, 0.01)) :> _;"#,
+        "echo",
+        &dir,
+    )
+    .unwrap_or_else(|e| panic!("the echo did not compile: {}", e.message));
+    let m: pedal::manifest::Manifest = serde_json::from_str(
+        r#"{"id":"echo","name":"Echo","description":"One echo.","target":"guitar","match_loudness":false,
+            "slider":{},"params":[{"param":"mix","points":[[0,0],[1,1]]}]}"#,
+    )
+    .unwrap();
+    BlockDef::from_parts(m, &c).unwrap()
+}
+
+#[test]
+fn blocks_run_in_pieces_that_match_one_long_run_and_only_changed_pieces_run_again() {
+    let d = tmp("fx-pieces");
+    // 20 bars at 120: 40 s, three pieces.
+    let mut s = song(&d, 20);
+    let x: Vec<f32> = (0..40 * R as usize).map(|i| ((i as f32 * 0.37).sin() * (i as f32 * 0.0013).cos()) * 0.3).collect();
+    wav(&d.join("long.wav"), &x);
+    let mut t = track("t1", "", vec![Clip::Audio(audio("c", "long.wav")), Clip::Audio(AudioClip { at: 67200, len_s: Some(1.0), ..audio("end", "long.wav") })]);
+    t.fx.push(Fx { block: "echo".into(), slider: Some(1.0), ..Default::default() });
+    s.tracks.push(t);
+    let def = echo_block();
+    let resolve = move |_: &str| -> Result<(BlockDef, String)> { Ok((def.clone(), "echo-1".into())) };
+    let go = |s: &Song| {
+        let perf = crate::perform::perform(s).unwrap();
+        render(s, &perf, R, Some(&resolve)).unwrap().unwrap()
+    };
+    let runs = || FX_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+    let before = runs();
+    let a = go(&s);
+    let cold = runs() - before;
+    assert!(cold >= 3, "{cold} pieces");
+    // The same as running the block over the whole song in one go.
+    let mut dry_song = s.clone();
+    dry_song.tracks[0].fx.clear();
+    let dry = go(&dry_song).tracks[0].1.l.clone();
+    let mut whole = BlockRt::new(&echo_block(), R, false).unwrap();
+    whole.budget = f32::INFINITY;
+    whole.set_slider(1.0);
+    whole.snap();
+    let (mut wl, mut wr) = (dry.clone(), dry.clone());
+    for (l, r) in wl.chunks_mut(64).zip(wr.chunks_mut(64)) {
+        whole.process(l, r);
+    }
+    let out = &a.tracks[0].1.l;
+    let worst = out.iter().zip(&wl).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(worst < 1e-4, "pieces differ from one run by {worst}");
+    assert!((out[4800 + 3] - (dry[4800 + 3] + dry[3])).abs() < 0.02);
+    // Nothing changed: no piece runs.
+    let before = runs();
+    let b = go(&s);
+    assert_eq!(runs(), before);
+    assert_eq!(a.stereo.l, b.stereo.l);
+    // The clip near the end quieter: only the last piece runs again.
+    if let Some(Clip::Audio(c)) = s.tracks[0].parts.get_mut("a").and_then(|v| v.get_mut(1)) {
+        c.gain_db = -12.0;
+    }
+    let before = runs();
+    let c = go(&s);
+    assert_eq!(runs() - before, 1);
+    assert_eq!(c.stereo.l[20 * R as usize], b.stereo.l[20 * R as usize]);
+    assert!(c.stereo.l[38 * R as usize].abs() < b.stereo.l[38 * R as usize].abs() + 1e-6);
 }

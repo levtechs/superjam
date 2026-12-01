@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use song::tracks::{AudioClip, Clip, Curve, Key, Note, Point, Shape, Track};
 
 const TPQ: i64 = song::TPQ as i64;
-const KEYS_W: f32 = 64.0;
+const KEYS_W: f32 = 84.0;
 const VEL_H: f32 = 44.0;
 const CURVE_H: f32 = 54.0;
 
@@ -47,6 +47,10 @@ pub struct Editor {
     lo: u8,
     hi: u8,
     new_row: String,
+    /// Kit rows on show; it only grows while the editor is open, so a row never vanishes under a drag.
+    used: Vec<String>,
+    /// The kit's other rows are shown too.
+    more: bool,
 }
 
 impl Editor {
@@ -67,6 +71,8 @@ impl Editor {
             lo: 48,
             hi: 84,
             new_row: String::new(),
+            used: vec![],
+            more: false,
         }
     }
 
@@ -160,10 +166,9 @@ impl St {
         };
         let Some(t) = tv.track(&ed.track).cloned() else {
             // The track went away (removed or undone).
-            eprintln!("DBG notrack");
             return;
         };
-        let Some(sec) = tv.secs.get(&ed.section).cloned() else { eprintln!("DBG nosec"); return };
+        let Some(sec) = tv.secs.get(&ed.section).cloned() else { return };
         if !ed.loaded || (ed.rev != tv.rev && ed.drag.is_none()) {
             ed.load(&t, tv.rev);
         }
@@ -177,7 +182,6 @@ impl St {
             .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| self.editor_body(ui, &mut ed, &tv, &t, &sec));
-        eprintln!("DBG open={open}");
         if open {
             self.tracks_ui.editor = Some(ed);
         }
@@ -201,6 +205,17 @@ impl St {
         }
         let is_kit = tv.is_kit(t);
         let colour = track_colour(t);
+        // Kit rows: the ones in use on top (in the kit's order), the rest folded under "More sounds".
+        let (kit_shown, hidden) = if is_kit {
+            let mut all = tv.rows_of(t);
+            if all.is_empty() {
+                all = ["kick", "snare", "clap", "hat", "open-hat"].iter().map(|s| s.to_string()).collect();
+            }
+            let (shown, hidden) = kit_rows(&all, &mut ed.used, &ed.notes, ed.more);
+            (shown, hidden)
+        } else {
+            (vec![], 0)
+        };
         // The top line: which notes, snap, zoom, more keys.
         ui.horizontal(|ui| {
             let ids: Vec<String> = t.parts.get(&ed.section).map(|c| c.iter().filter(|c| matches!(c, Clip::Notes(_))).map(|c| c.id().to_string()).collect()).unwrap_or_default();
@@ -231,18 +246,21 @@ impl St {
                 if ui.small_button("Higher keys").clicked() {
                     ed.hi = (ed.hi + 12).min(127);
                 }
-            } else {
-                ui.add(egui::TextEdit::singleline(&mut ed.new_row).hint_text("another row").desired_width(80.0));
+            } else if hidden > 0 || ed.more {
+                let label = if ed.more { "Fewer sounds".to_string() } else { format!("More sounds ({hidden})") };
+                if ui.small_button(label).on_hover_text("The kit's other sounds, as more rows.").clicked() {
+                    ed.more = !ed.more;
+                }
+                if ed.more {
+                    ui.add(egui::TextEdit::singleline(&mut ed.new_row).hint_text("another row").desired_width(80.0));
+                }
             }
             ui.label(RichText::new("Click to add a note, drag to move it, drag its end to make it longer, right-click to remove it.").weak().small());
         });
         let mut rows: Vec<Key> = if is_kit {
-            let mut r = tv.rows_of(t);
-            if r.is_empty() {
-                r = ["kick", "snare", "clap", "hat", "open hat"].iter().map(|s| s.to_string()).collect();
-            }
+            let mut r = kit_shown;
             let extra = ed.new_row.trim().to_string();
-            if !extra.is_empty() && !r.contains(&extra) {
+            if ed.more && !extra.is_empty() && !r.contains(&extra) {
                 r.push(extra);
             }
             r.into_iter().map(Key::Row).collect()
@@ -252,7 +270,6 @@ impl St {
         if rows.is_empty() {
             rows.push(Key::Pitch(60));
         }
-        let row_h = if is_kit { 22.0 } else { 13.0 };
         let ticks = sec.ticks().max(TPQ);
         let px_tick = ed.zoom / TPQ as f32;
         let grid_w = ticks as f32 * px_tick;
@@ -262,6 +279,10 @@ impl St {
         let mut remove_curve: Option<usize> = None;
         // Room is kept under the grid for a recording's settings and the "make a setting move" line.
         let grid_max = (ui.available_height() - if ed.audio.is_empty() { 40.0 } else { 80.0 }).max(160.0);
+        // Rows shrink (down to a limit) so the "how hard" strip and the setting lanes stay in view.
+        let below = VEL_H + ed.curves.len() as f32 * CURVE_H + if ed.audio.is_empty() { 0.0 } else { 30.0 } + 24.0;
+        let fit = (grid_max - below) / rows.len() as f32;
+        let row_h = if is_kit { fit.clamp(15.0, 22.0) } else { fit.clamp(9.0, 13.0) };
         egui::ScrollArea::both().id_salt("editor-grid").auto_shrink([false, true]).max_height(grid_max).show(ui, |ui| {
             let curves_h = ed.curves.len() as f32 * CURVE_H;
             let audio_h = if ed.audio.is_empty() { 0.0 } else { 30.0 };
@@ -649,9 +670,55 @@ fn audio_strip(ui: &mut Ui, a: &mut AudioClip) -> bool {
     done
 }
 
+/// The kit rows to draw and how many are folded away. `used` remembers rows already on show (it starts as
+/// the rows the notes use, or the plain drum rows) and only grows, so a row never vanishes mid-drag.
+fn kit_rows(all: &[String], used: &mut Vec<String>, notes: &[Note], more: bool) -> (Vec<String>, usize) {
+    let in_notes: Vec<String> = notes.iter().filter_map(|n| if let Key::Row(r) = &n.key { Some(r.clone()) } else { None }).collect();
+    if used.is_empty() {
+        *used = if in_notes.is_empty() { super::tracks::core_rows(all) } else { in_notes.clone() };
+    }
+    for r in in_notes {
+        if !used.contains(&r) {
+            used.push(r);
+        }
+    }
+    // In the kit's order; rows the kit does not have (written by a script) come after.
+    let mut shown: Vec<String> = all.iter().filter(|r| used.contains(r)).cloned().collect();
+    shown.extend(used.iter().filter(|r| !all.contains(r)).cloned());
+    let rest: Vec<String> = all.iter().filter(|r| !shown.contains(r)).cloned().collect();
+    let hidden = rest.len();
+    if more {
+        shown.extend(rest);
+    }
+    (shown, hidden)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kit_rows_used_first_rest_folded() {
+        let all: Vec<String> = sj::track_check::CLUB_ROWS.iter().map(|s| s.to_string()).collect();
+        let mut sorted = all.clone();
+        sorted.sort();
+        sorted.sort_by_key(|r| super::super::tracks::kit_rank("kit:club", r));
+        assert_eq!(sorted, all, "the kit's own order comes back from a sorted list");
+        let mut used = vec![];
+        let (shown, hidden) = kit_rows(&all, &mut used, &[], false);
+        assert_eq!(shown, vec!["kick", "clap", "snare", "hat", "open-hat"]);
+        assert_eq!(hidden, all.len() - 5);
+        let n = |k: &str| Note { at: 0, len: 240, key: Key::Row(k.into()), vel: 100, glide: 0 };
+        let (shown, _) = kit_rows(&all, &mut used, &[n("shaker"), n("kick")], false);
+        assert_eq!(shown.last().map(|s| s.as_str()), Some("shaker"));
+        assert!(shown.contains(&"snare".to_string()), "rows on show stay while the editor is open");
+        let (shown, hidden) = kit_rows(&all, &mut used, &[], true);
+        assert_eq!(shown.len(), all.len());
+        assert_eq!(hidden, all.len() - 6, "the folded count stays for the button");
+        let mut fresh = vec![];
+        let (shown, _) = kit_rows(&all, &mut fresh, &[n("ride")], false);
+        assert_eq!(shown, vec!["ride"]);
+    }
 
     #[test]
     fn snapping() {
