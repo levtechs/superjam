@@ -164,7 +164,9 @@ package and run it with `sj run`. It is the same timeline you would write in num
 
 ## 8. Working without ears
 
-Work in rounds: change, render, read, fix. `render_song` takes about a second for every 20 s of song. It returns
+Work in rounds: change, render, read, fix. The first `render_song` of a big song makes everything (tens of
+seconds for 30 tracks); after that SuperJam keeps each track's sound in the project's `tmp/pieces` folder and
+makes only what changed, so the next render takes a few seconds, even from a new `sj` process. It returns
 the loudness of each section, each part's level, a Tracks block (each track's peak and loudness per section), the
 balance against pink noise, warnings, the WAV path and a picture. When the master's safety limiter eats the
 difference between sections, a Contrast line says how much and how far to lower the master. `measure_tracks` goes

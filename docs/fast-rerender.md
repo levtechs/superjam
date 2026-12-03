@@ -232,4 +232,13 @@ included):
 
 Of the 8.7 s: tracks 1.1 s, the mixer (the band lanes and the master chain over the whole song) 3.1 s, the
 meters 1.4 s, the answer's measures and picture about 2.3 s. After a change the meters read every track again (2.8 s):
-their per-section memory is in the process, not in the files. The release build is several times faster.
+their per-section memory is in the process, not in the files. The installed release build, same copy:
+
+| | release |
+| --- | --- |
+| cold (files from another build) | 21.9 s |
+| nothing changed (new process) | 8.4 s |
+| one note of Organ Bass changed | 7.9 s (tracks 1.1 s, mixer 2.1 s, meters 1.6 s, answer about 2 s) |
+
+What is left is mostly the mixer (the eleven band sources and the master chain over the whole song, even
+where the band lanes are silent) and the meters; both could be kept per piece the same way.
