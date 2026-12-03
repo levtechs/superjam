@@ -979,10 +979,23 @@ fn run_fx(st: &mut Stem, fx: &[Fx], curves: &BTreeMap<String, Vec<Curve>>, ctx: 
         let nr: Vec<_> = near(ctx, curves, s0, e).into_iter().map(|(id, st, tp, cs)| (id, st, tp, cs.map(|v| v.iter().filter(|c| c.param.starts_with("fx:")).collect::<Vec<_>>()))).collect();
         hash_of(&[&base, &a, &b, &json(&nr), &audio_hash(&inp.l[s0..e], &inp.r[s0..e])])
     });
-    let cached: Vec<Option<BusPiece>> = {
+    let mut cached: Vec<Option<BusPiece>> = {
         let mut c = fx_pieces().lock().unwrap();
         keys.iter().map(|k| c.get(*k)).collect()
     };
+    let disk_dir = disk::dir(ctx);
+    if let Some(d) = &disk_dir {
+        let want: Vec<usize> = (0..ps.len()).filter(|&i| cached[i].is_none()).collect();
+        let found = on_threads(want.len(), |w| disk::load_bus(d, keys[want[w]]));
+        let mut c = fx_pieces().lock().unwrap();
+        for (w, got) in found.into_iter().enumerate() {
+            if let Some(p) = got {
+                let i = want[w];
+                c.put(keys[i], p.clone(), p.1.as_ref().map_or(64, |b| b.bytes()));
+                cached[i] = Some(p);
+            }
+        }
+    }
     let missing: Vec<usize> = (0..ps.len()).filter(|&i| cached[i].is_none()).collect();
     let input: &Stem = st;
     let made = on_threads(missing.len(), |j| -> Result<Stem> {
@@ -1002,6 +1015,9 @@ fn run_fx(st: &mut Stem, fx: &[Fx], curves: &BTreeMap<String, Vec<Curve>>, ctx: 
             let res = res?;
             let len = res.l.len();
             let piece = Arc::new((len, Body::of(&res.l, &res.r)));
+            if let Some(d) = &disk_dir {
+                disk::save_bus(d, keys[i], &piece);
+            }
             c.put(keys[i], piece.clone(), piece.1.as_ref().map_or(64, |b| b.bytes()));
             got[i] = Some(piece);
         }
@@ -1168,10 +1184,27 @@ fn silence(n: usize) -> Stem {
     Stem { l: vec![0.0; n], r: vec![0.0; n] }
 }
 
+/// Piece folders a track's last render was read back from (tests check the files are used).
+#[cfg(test)]
+static DISK_LOADS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Drops every render kept in memory, as a new process starts.
+#[cfg(test)]
+fn forget_memory() {
+    *lasts().lock().unwrap() = Lru::new(1024 << 20);
+    *chunks().lock().unwrap() = Lru::new(512 << 20);
+    *fx_pieces().lock().unwrap() = Lru::new(512 << 20);
+    extents().lock().unwrap().clear();
+}
+
 /// Each track's last render, by project, track, length and rate.
 fn lasts() -> &'static Mutex<Lru<Arc<Last>>> {
     static C: OnceLock<Mutex<Lru<Arc<Last>>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(Lru::new(1024 << 20)))
+}
+
+fn last_size(l: &Last) -> usize {
+    l.bodies.iter().flatten().map(|b| b.bytes()).sum::<usize>() + l.heads.iter().chain(&l.tails).map(|h| (h.l.len() + h.r.len()) * 4).sum::<usize>()
 }
 
 /// One track, finished: its clips everywhere they play, through its blocks, level, pan and ducking.
@@ -1240,6 +1273,33 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Posted>
         held.insert(j, ch.clone());
         Ok(ch)
     };
+    let (specs, stamps) = fx_specs(&t.fx, ctx, &t.name)?;
+    // Pieces hold the sound after the blocks; level, pan and ducking go on after, over the whole track, so a
+    // change to them runs no block again.
+    let base = hash_of(&[&json(&t.fx.iter().filter(|f| !f.bypass).collect::<Vec<_>>()), &stamps, &ctx.rate, &n]);
+    // By the track's settings too: a change to them remakes every piece anyway, and going back to earlier
+    // settings (trying a slider both ways) then finds that render still here.
+    let who = hash_of(&[&ctx.dir, &t.id, &base]);
+    // A new process finds the last render in the project's piece files (with where its clips land, so no clip
+    // is rendered just to place it).
+    let disk_dir = disk::dir(ctx);
+    if let Some(d) = &disk_dir {
+        let in_memory = lasts().lock().unwrap().get(who).is_some();
+        if !in_memory {
+            if let Some((l, ext)) = disk::load_last(d, who) {
+                #[cfg(test)]
+                DISK_LOADS.lock().unwrap().push(d.clone());
+                {
+                    let mut e = extents().lock().unwrap();
+                    for (k, v) in ext {
+                        e.insert(k, v);
+                    }
+                }
+                let size = last_size(&l);
+                lasts().lock().unwrap().put(who, Arc::new(l), size);
+            }
+        }
+    }
     // Where each clip lands and how long it sounds (a clip never rendered is rendered now).
     let mut span: Vec<(i64, usize)> = Vec::with_capacity(jobs.len());
     for j in 0..jobs.len() {
@@ -1254,51 +1314,11 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Posted>
         span.push((((jobs[j].1.start_s + off) * r).round() as i64, len));
     }
     let t1 = std::time::Instant::now();
-    let (specs, stamps) = fx_specs(&t.fx, ctx, &t.name)?;
     let moving = ctx.perf.placed.iter().any(|p| !fx_curves(&t.curves, &specs, &p.id).is_empty());
     let pre = if specs.is_empty() { 0 } else { (PRE_S * r) as usize };
     let xf = (XF_S * r) as usize;
-    // Pieces hold the sound after the blocks; level, pan and ducking go on after, over the whole track, so a
-    // change to them runs no block again.
-    let base = hash_of(&[&json(&t.fx.iter().filter(|f| !f.bypass).collect::<Vec<_>>()), &stamps, &ctx.rate, &n]);
     let fx_curves_only: BTreeMap<String, Vec<Curve>> = t.curves.iter().map(|(k, v)| (k.clone(), v.iter().filter(|c| c.param.starts_with("fx:")).cloned().collect::<Vec<_>>())).filter(|(_, v)| !v.is_empty()).collect();
     let mix_curves: BTreeMap<String, Vec<Curve>> = t.curves.iter().map(|(k, v)| (k.clone(), v.iter().filter(|c| c.param == "level" || c.param == "pan").cloned().collect::<Vec<_>>())).filter(|(_, v)| !v.is_empty()).collect();
-    if specs.is_empty() {
-        // Without blocks a track is just its clips where they play: it is put together from them every time
-        // (a section that plays again is one clip, so this keeps far less than the whole track).
-        let mut st = silence(n);
-        let mut sounding: Vec<(usize, usize)> = Vec::new();
-        let mut order: Vec<usize> = (0..jobs.len()).collect();
-        order.sort_by_key(|&j| span[j].0);
-        for j in order {
-            let (at, len) = span[j];
-            let from = (-at).max(0) as usize;
-            let a = at.max(0) as usize;
-            let ch = chunk(j, notes, &mut held)?;
-            let len = len.min(ch.st.l.len());
-            if from >= len || a >= n {
-                continue;
-            }
-            let b = (a + len - from).min(n);
-            if ch.st.l[from..from + (b - a)].iter().chain(&ch.st.r[from..from + (b - a)]).all(|&x| x == 0.0) {
-                continue;
-            }
-            for (d, src) in [(&mut st.l, &ch.st.l), (&mut st.r, &ch.st.r)] {
-                for (x, y) in d[a..b].iter_mut().zip(&src[from..from + (b - a)]) {
-                    *x += y;
-                }
-            }
-            match sounding.last_mut() {
-                Some(l) if a <= l.1 => l.1 = l.1.max(b),
-                _ => sounding.push((a, b)),
-            }
-            held.remove(&j);
-        }
-        if std::env::var_os("SJ_TIMES").is_some() {
-            eprintln!("[track {}] clips {:.0} ms, no blocks, put together in {:.0} ms", t.id, (t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
-        }
-        return Ok(finish_track(t, ctx, st, sounding, &mix_curves));
-    }
     let ps = pieces(ctx);
     let reach: Vec<(usize, usize)> = ps.iter().map(|&(a, b)| (a.saturating_sub(pre), (b + xf).min(n))).collect();
     let keys: Vec<u64> = ps
@@ -1309,9 +1329,6 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Posted>
             hash_of(&[&base, &a, &b, &json(&near(ctx, &fx_curves_only, s0, e)), &here])
         })
         .collect();
-    // By the track's settings too: a change to them remakes every piece anyway, and going back to earlier
-    // settings (trying a slider both ways) then finds that render still here.
-    let who = hash_of(&[&ctx.dir, &t.id, &base]);
     let last = lasts().lock().unwrap().get(who).filter(|l| l.ps == ps);
     let missing: Vec<usize> = (0..ps.len()).filter(|&i| last.as_ref().is_none_or(|l| l.keys[i] != keys[i])).collect();
     // The clips the missing pieces hear, held for this render.
@@ -1428,8 +1445,15 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Posted>
         v
     });
     if !missing.is_empty() {
-        let size = bodies.iter().flatten().map(|b| b.bytes()).sum::<usize>() + heads.iter().chain(&tails).map(|h| (h.l.len() + h.r.len()) * 4).sum::<usize>();
-        lasts().lock().unwrap().put(who, Arc::new(Last { ps, keys, heads, tails, bodies }), size);
+        let l = Arc::new(Last { ps, keys, heads, tails, bodies });
+        lasts().lock().unwrap().put(who, l.clone(), last_size(&l));
+        if let Some(d) = &disk_dir {
+            let ext: Vec<(u64, (f64, usize))> = {
+                let e = extents().lock().unwrap();
+                jobs.iter().filter_map(|j| e.get(&j.0).map(|v| (j.0, *v))).collect()
+            };
+            disk::save_last(d, who, &l, &ext);
+        }
     }
     Ok(finish_track(t, ctx, st, sounding, &mix_curves))
 }
@@ -1718,6 +1742,9 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
             }
         }
     }
+    if let Some(d) = disk::dir(&ctx) {
+        disk::prune(&d);
+    }
     Ok(Some(FreeMix { stereo: master, tracks, notes, buses: bus_out, ducks, sounding }))
 }
 
@@ -1847,6 +1874,248 @@ pub fn inputs_stamp(song: &Song) -> u64 {
         }
     }
     h.finish()
+}
+
+// ---------------------------------------------------------------- pieces kept on disk
+
+/// Track and bus pieces kept in `<project>/tmp/pieces`, so that a new process (each `sj call`, a window opened
+/// again) finds what an earlier one made instead of rendering the whole song. Files carry the build that wrote
+/// them: another build's files are not read (a new one replaces them). The folder is trimmed to `CAP`, the
+/// least recently used first. `SJ_NO_PIECE_FILES` turns it off.
+mod disk {
+    use super::*;
+    use std::io::Write;
+
+    pub const CAP: u64 = 1536 << 20;
+    const MAGIC: &[u8; 4] = b"SJP1";
+    const HEAD: usize = 12;
+
+    pub fn dir(ctx: &Ctx) -> Option<PathBuf> {
+        if std::env::var_os("SJ_NO_PIECE_FILES").is_some() {
+            return None;
+        }
+        ctx.dir.map(|d| d.join("tmp").join("pieces"))
+    }
+
+    /// The installed programs (`sj` and the window, side by side), so both share the files of one build.
+    fn build() -> u64 {
+        static B: OnceLock<u64> = OnceLock::new();
+        *B.get_or_init(|| {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let near = exe.parent().map(|d| ["sj", "superjam"].iter().map(|n| d.join(n)).filter(|p| p.is_file()).map(|p| stamp(&p)).collect::<Vec<_>>()).unwrap_or_default();
+            let st = if near.is_empty() { vec![stamp(&exe)] } else { near };
+            hash_of(&[&st, &env!("CARGO_PKG_VERSION")])
+        })
+    }
+
+    struct W(Vec<u8>);
+    impl W {
+        fn u64(&mut self, v: u64) {
+            self.0.extend_from_slice(&v.to_le_bytes());
+        }
+        fn f32(&mut self, v: f32) {
+            self.0.extend_from_slice(&v.to_le_bytes());
+        }
+        fn f64(&mut self, v: f64) {
+            self.0.extend_from_slice(&v.to_le_bytes());
+        }
+        fn f32s(&mut self, v: &[f32]) {
+            self.u64(v.len() as u64);
+            self.0.reserve(v.len() * 4);
+            v.iter().for_each(|x| self.0.extend_from_slice(&x.to_le_bytes()));
+        }
+        fn i16s(&mut self, v: &[i16]) {
+            self.u64(v.len() as u64);
+            self.0.reserve(v.len() * 2);
+            v.iter().for_each(|x| self.0.extend_from_slice(&x.to_le_bytes()));
+        }
+        fn stem(&mut self, s: &Stem) {
+            self.f32s(&s.l);
+            self.f32s(&s.r);
+        }
+        fn body(&mut self, b: Option<&Body>) {
+            match b {
+                None => self.0.push(0),
+                Some(b) => {
+                    self.0.push(if b.r.is_some() { 2 } else { 1 });
+                    self.f32(b.scale);
+                    self.i16s(&b.l);
+                    if let Some(r) = &b.r {
+                        self.i16s(r);
+                    }
+                }
+            }
+        }
+    }
+
+    struct R<'a>(&'a [u8], usize);
+    impl R<'_> {
+        fn take(&mut self, n: usize) -> Option<&[u8]> {
+            let s = self.0.get(self.1..self.1.checked_add(n)?)?;
+            self.1 += n;
+            Some(s)
+        }
+        fn u8(&mut self) -> Option<u8> {
+            Some(self.take(1)?[0])
+        }
+        fn u64(&mut self) -> Option<u64> {
+            Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        }
+        fn len(&mut self) -> Option<usize> {
+            usize::try_from(self.u64()?).ok()
+        }
+        fn f32(&mut self) -> Option<f32> {
+            Some(f32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        fn f64(&mut self) -> Option<f64> {
+            Some(f64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        }
+        fn f32s(&mut self) -> Option<Vec<f32>> {
+            let n = self.len()?;
+            let b = self.take(n.checked_mul(4)?)?;
+            Some(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        }
+        fn i16s(&mut self) -> Option<Vec<i16>> {
+            let n = self.len()?;
+            let b = self.take(n.checked_mul(2)?)?;
+            Some(b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
+        }
+        fn stem(&mut self) -> Option<Stem> {
+            Some(Stem { l: self.f32s()?, r: self.f32s()? })
+        }
+        fn body(&mut self) -> Option<Option<Body>> {
+            match self.u8()? {
+                0 => Some(None),
+                k @ (1 | 2) => {
+                    let scale = self.f32()?;
+                    let l = self.i16s()?;
+                    let r = if k == 2 { Some(self.i16s()?) } else { None };
+                    Some(Some(Body { scale, l, r }))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn path(dir: &Path, kind: char, key: u64) -> PathBuf {
+        dir.join(format!("{kind}-{key:016x}.bin"))
+    }
+
+    /// Written whole to a temporary name, then renamed: a reader never sees half a file.
+    fn write(dir: &Path, kind: char, key: u64, w: W) {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = dir.join(format!(".{kind}-{key:016x}.{}.tmp", std::process::id()));
+        let ok = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(MAGIC)?;
+            f.write_all(&build().to_le_bytes())?;
+            f.write_all(&w.0)
+        });
+        if ok.is_ok() {
+            let _ = std::fs::rename(&tmp, path(dir, kind, key));
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn read(dir: &Path, kind: char, key: u64) -> Option<Vec<u8>> {
+        let p = path(dir, kind, key);
+        let data = std::fs::read(&p).ok()?;
+        if data.len() < HEAD || &data[..4] != MAGIC || data[4..HEAD] != build().to_le_bytes() {
+            return None;
+        }
+        // Used now: the folder is trimmed oldest first.
+        if let Ok(f) = std::fs::File::options().write(true).open(&p) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        Some(data)
+    }
+
+    pub fn save_last(dir: &Path, who: u64, l: &Last, ext: &[(u64, (f64, usize))]) {
+        let mut w = W(Vec::new());
+        w.u64(l.ps.len() as u64);
+        for (i, &(a, b)) in l.ps.iter().enumerate() {
+            w.u64(a as u64);
+            w.u64(b as u64);
+            w.u64(l.keys[i]);
+            w.stem(&l.heads[i]);
+            w.stem(&l.tails[i]);
+            w.body(l.bodies[i].as_deref());
+        }
+        w.u64(ext.len() as u64);
+        for (k, (off, len)) in ext {
+            w.u64(*k);
+            w.f64(*off);
+            w.u64(*len as u64);
+        }
+        write(dir, 't', who, w);
+    }
+
+    pub fn load_last(dir: &Path, who: u64) -> Option<(Last, Vec<(u64, (f64, usize))>)> {
+        let data = read(dir, 't', who)?;
+        let mut r = R(&data, HEAD);
+        let n = r.len()?;
+        let (mut ps, mut keys, mut heads, mut tails, mut bodies) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..n {
+            let a = r.len()?;
+            let b = r.len()?;
+            ps.push((a, b));
+            keys.push(r.u64()?);
+            heads.push(r.stem()?);
+            tails.push(r.stem()?);
+            bodies.push(r.body()?.map(Arc::new));
+        }
+        let m = r.len()?;
+        let mut ext = Vec::with_capacity(m.min(1 << 20));
+        for _ in 0..m {
+            let k = r.u64()?;
+            let off = r.f64()?;
+            let len = r.len()?;
+            ext.push((k, (off, len)));
+        }
+        Some((Last { ps, keys, heads, tails, bodies }, ext))
+    }
+
+    pub fn save_bus(dir: &Path, key: u64, p: &(usize, Option<Body>)) {
+        let mut w = W(Vec::new());
+        w.u64(p.0 as u64);
+        w.body(p.1.as_ref());
+        write(dir, 'b', key, w);
+    }
+
+    pub fn load_bus(dir: &Path, key: u64) -> Option<BusPiece> {
+        let data = read(dir, 'b', key)?;
+        let mut r = R(&data, HEAD);
+        let len = r.len()?;
+        let b = r.body()?;
+        Some(Arc::new((len, b)))
+    }
+
+    /// Keeps the folder under `CAP`, removing the files used longest ago (and stray half-written ones).
+    pub fn prune(dir: &Path) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                m.is_file().then(|| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), e.path()))
+            })
+            .collect();
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        if total <= CAP {
+            return;
+        }
+        files.sort_by_key(|f| f.0);
+        for (_, len, p) in files {
+            if total <= CAP {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total -= len;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

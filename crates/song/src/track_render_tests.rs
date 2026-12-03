@@ -3,6 +3,9 @@ use crate::model::Section;
 use crate::tracks::{KitRow, Lfo, LfoShape, Point, Shape, Zone};
 
 const R: u32 = 48_000;
+/// How close a rendered sample comes to the exact value: tracks are kept as 16-bit pieces scaled to each
+/// piece's peak (about 1/32767 of it).
+const Q: f32 = 1e-4;
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sj-track-render-{}-{name}", std::process::id()));
@@ -83,12 +86,12 @@ fn kit_rows_round_robin_and_choke() {
     // One bar (2 s) and the three seconds a stopped song is left to ring.
     assert_eq!(l.len(), 5 * R as usize);
     assert_eq!(l[23_999], 0.0);
-    assert!((l[24_000 + 10] - 0.5).abs() < 1e-6, "{}", l[24_010]);
-    assert!((l[48_000 + 10] - 0.25).abs() < 1e-6, "{}", l[48_010]);
+    assert!((l[24_000 + 10] - 0.5).abs() < Q, "{}", l[24_010]);
+    assert!((l[48_000 + 10] - 0.25).abs() < Q, "{}", l[48_010]);
     // The open hat is on until the closed hat comes in, then gone 5 ms later; the closed hat ignores velocity.
-    assert!((l[100] - 0.4).abs() < 1e-6);
-    assert!((l[12_000 + 400] - 0.1).abs() < 1e-6, "{}", l[12_400]);
-    assert!((l[11_000] - 0.4).abs() < 1e-6);
+    assert!((l[100] - 0.4).abs() < Q);
+    assert!((l[12_000 + 400] - 0.1).abs() < Q, "{}", l[12_400]);
+    assert!((l[11_000] - 0.4).abs() < Q);
     assert_eq!(m.stereo.l, m.stereo.r);
 }
 
@@ -125,14 +128,14 @@ fn audio_clip_reverse_semitones_speed_loop() {
     // As it is, a beat in.
     let l = one(AudioClip { at: 960, ..audio("c", "ramp.wav") });
     assert_eq!(l[23_999], 0.0);
-    assert!((l[24_000 + 1000] - 1000.0 / 48000.0).abs() < 1e-5);
+    assert!((l[24_000 + 1000] - 1000.0 / 48000.0).abs() < Q);
     assert_eq!(l[24_000 + 48_000 + 10], 0.0);
     // Turned round.
     let l = one(AudioClip { reverse: true, ..audio("c", "ramp.wav") });
-    assert!((l[1000] - (47_999.0 - 1000.0) / 48000.0).abs() < 1e-5, "{}", l[1000]);
+    assert!((l[1000] - (47_999.0 - 1000.0) / 48000.0).abs() < Q, "{}", l[1000]);
     // A cut: from 0.25 s, 0.5 s long; then a click guard when the fades are left out.
     let l = one(AudioClip { src_start_s: 0.25, len_s: Some(0.5), ..audio("c", "ramp.wav") });
-    assert!((l[100] - (12_100.0 / 48000.0)).abs() < 1e-5);
+    assert!((l[100] - (12_100.0 / 48000.0)).abs() < Q);
     assert_eq!(l[24_000 + 5], 0.0);
     let l = one(AudioClip { fade_in_s: None, ..audio("c", "ramp.wav") });
     assert!(l[120] < 120.0 / 48000.0 * 0.6);
@@ -153,7 +156,7 @@ fn audio_clip_reverse_semitones_speed_loop() {
     // Played at 60 bpm in a 120 section: stretched to half its length.
     let l = one(AudioClip { played_bpm: Some(60.0), ..audio("c", "sine.wav") });
     assert!(l[(0.45 * R as f64) as usize..(0.49 * R as f64) as usize].iter().any(|v| v.abs() > 0.05));
-    assert!(l[(0.51 * R as f64) as usize..].iter().all(|v| v.abs() < 1e-6));
+    assert!(l[(0.51 * R as f64) as usize..].iter().all(|v| v.abs() < Q));
     // Gain points: 0 dB at the start, -20 dB a beat in.
     let l = one(AudioClip { file: "ramp.wav".into(), gain_points: vec![[0.0, 0.0], [960.0, -20.0]], ..audio("c", "ramp.wav") });
     let at = 36_000;
@@ -320,6 +323,30 @@ fn unchanged_tracks_come_from_the_cache() {
 }
 
 #[test]
+fn a_new_process_reads_the_piece_files() {
+    let d = tmp("disk");
+    let mut s = song(&d, 2);
+    wav(&d.join("tone.wav"), &sine(440.0, 3 * R as usize));
+    s.tracks.push(track("t1", "", vec![Clip::Audio(audio("c", "tone.wav"))]));
+    let a = mix(&s);
+    let pieces = d.join("tmp").join("pieces");
+    assert!(std::fs::read_dir(&pieces).unwrap().count() > 0, "no piece files written");
+    forget_memory();
+    let b = mix(&s);
+    assert!(DISK_LOADS.lock().unwrap().contains(&pieces), "the second render did not read the files");
+    assert_eq!(a.stereo.l, b.stereo.l);
+    assert_eq!(a.stereo.r, b.stereo.r);
+    // A file that does not read back whole is skipped, and the track is rendered again.
+    for e in std::fs::read_dir(&pieces).unwrap().flatten() {
+        let data = std::fs::read(e.path()).unwrap();
+        std::fs::write(e.path(), &data[..data.len() / 2]).unwrap();
+    }
+    forget_memory();
+    let c = mix(&s);
+    assert_eq!(a.stereo.l, c.stereo.l);
+}
+
+#[test]
 fn a_song_without_tracks_has_no_mix() {
     let d = tmp("none");
     let s = song(&d, 1);
@@ -416,7 +443,7 @@ fn glide_slides_from_the_note_before() {
     let half = R as usize / 2;
     // The same until the first note would have ended, different after (it is held into the second, which slides).
     let before = plain.stereo.l[..half - R as usize / 16 - 512].iter().zip(&glided.stereo.l[..half - R as usize / 16 - 512]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-    assert!(before < 1e-6, "{before}");
+    assert!(before < Q, "{before}");
     let after = plain.stereo.l[half..half + R as usize / 4].iter().zip(&glided.stereo.l[half..half + R as usize / 4]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
     assert!(after > 1e-3, "{after}");
     // A kit cannot glide: it says so and plays the hits.

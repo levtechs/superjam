@@ -1713,14 +1713,18 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         o.retain(|x| seen.insert(x.clone()));
         song.order = o;
     }
+    let lap = song::track_render::Lap::new("render_song tool");
     let st = ctx.session.load()?;
     let setup = ctx.setup(&st)?;
     let r = render_with_tracks(ctx, &song, &setup)?;
+    lap.at("render");
     let heard = song::render::heard(&r.loops, &setup)?;
+    lap.at("heard");
     let rate = RATE;
     let ms = song::picture::section_measures(&r.audio, rate, &r.perf.placed);
     let loud: Vec<f32> = ms.iter().map(|m| m.get("lufs").copied().unwrap_or(-70.0)).collect();
     let png = song::picture::song_png(&r.audio, rate, &r.perf.placed, &r.lanes, &loud, &song.title);
+    lap.at("measures + picture");
     let dur = r.audio.l.len() as f64 / rate as f64;
     let peak = r.audio.l.iter().chain(r.audio.r.iter()).fold(0f32, |m, x| m.max(x.abs()));
     let whole = render::measure::measures(&r.audio, rate);
@@ -1775,7 +1779,9 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         for (tid, tr) in &r.track_stems {
             let Some(trk) = song.tracks.iter().find(|x| &x.id == tid) else { continue };
             let name = if trk.name.is_empty() { trk.id.clone() } else { trk.name.clone() };
-            let l = lufs_in(tr, a0, a1);
+            // The render already measured each track per section (the same numbers as the Tracks block below).
+            let metered = r.track_meters.iter().find(|m| &m.id == tid).and_then(|m| m.sections.iter().find(|x| x.0 == p.id && x.1 == p.nth)).map(|x| x.2 as f64);
+            let l = metered.unwrap_or_else(|| lufs_in(tr, a0, a1));
             let plays = trk.parts.get(&p.id).is_some_and(|c| !c.is_empty());
             // Sound with nothing starting here is the tail of the section before (a reverb, a long note).
             let tail = !plays && l > -69.9;
@@ -1806,13 +1812,13 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         rows.push(json!({"section": p.id, "start_s": p.start_s, "len_s": p.len_s, "measures": m, "heard_lufs": levels}));
     }
     let secs_at: Vec<(String, f64, f64)> = r.perf.placed.iter().map(|p| (song::picture::repeat_label(&p.id, p.nth), p.start_s, p.len_s)).collect();
+    lap.at("rows");
     let (ct, cd) = crate::render_notes::contrast(&r.audio, rate, &secs_at);
     t.push_str(&ct);
     let (tt, td) = track_text(&r);
     t.push_str(&tt);
     let free = !song.tracks.is_empty();
     let mut extra = Map::new();
-    let mut bus_stems = vec![];
     if free {
         let (cl, cd) = crate::render_notes::curve_lines(&song, &r.perf);
         if !cl.is_empty() {
@@ -1822,14 +1828,9 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             }
         }
         extra.insert("curves".into(), cd);
-        match crate::render_notes::measure(&ctx.session.dir, &song, &r.perf, rate) {
-            Ok(m) => {
-                t.push_str(&m.text);
-                extra.insert("measured".into(), m.data);
-                bus_stems = m.buses;
-            }
-            Err(e) => t.push_str(&format!("\nBuses and ducks could not be measured: {e:#}\n")),
-        }
+        let m = crate::render_notes::measure(&song, &r.perf, rate, &r.bus_stems, &r.track_ducks, &r.track_meters);
+        t.push_str(&m.text);
+        extra.insert("measured".into(), m.data);
     }
     t.push_str(&check_text(&song));
     if !r.perf.notes_for_agent.is_empty() {
@@ -1841,6 +1842,7 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     if !r.faults.is_empty() {
         t.push_str(&format!("\nBlock faults: {}\n", r.faults.join("; ")));
     }
+    lap.at("contrast + measure");
     let (bt, bd) = balance(&r.audio, &heard, &r.perf.placed, &song.style);
     t.push_str(&bt);
     let dir = ctx.session.renders_dir();
@@ -1853,7 +1855,7 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let _ = pruned; // older automatic renders are removed; named ones and `path` files stay
     t.push_str(&format!("\nWAV: {}\n", path.display()));
     if a.get("stems").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let stems = write_stems(&song, &r, &bus_stems, &dir, &name, None)?;
+        let stems = write_stems(&song, &r, &dir, &name, None)?;
         if stems.is_empty() {
             t.push_str("Stems: the song has no free tracks to write one by one.\n");
         } else {
@@ -1890,7 +1892,7 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
 }
 
 /// Writes each free track (or only `only`) and each measured bus to `<dir>/<name>-<track>.wav`. Returns (name, path).
-fn write_stems(song: &Song, r: &song::SongRender, buses: &[(String, kit::Stem)], dir: &std::path::Path, name: &str, only: Option<&str>) -> Result<Vec<(String, String)>> {
+fn write_stems(song: &Song, r: &song::SongRender, dir: &std::path::Path, name: &str, only: Option<&str>) -> Result<Vec<(String, String)>> {
     let safe = |s: &str| -> String { s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect() };
     let mut out = vec![];
     for (id, st) in &r.track_stems {
@@ -1904,7 +1906,7 @@ fn write_stems(song: &Song, r: &song::SongRender, buses: &[(String, kit::Stem)],
         out.push((n, p.display().to_string()));
     }
     if only.is_none() {
-        for (n, st) in buses {
+        for (n, st) in &r.bus_stems {
             let p = dir.join(format!("{name}-bus-{}.wav", safe(n)));
             render::sources::write_wav(&p, st, RATE)?;
             out.push((format!("bus {n}"), p.display().to_string()));

@@ -198,3 +198,38 @@ Where the 0.8 s goes now: about 0.5 s putting the 30 tracks back together from t
 ducking, the sum), about 0.35 s for the buses (summing their inputs, recognising unchanged pieces by their
 sound, reading them back). Going lower would mean keeping the summed mix and patching only the changed
 pieces into it.
+
+### Piece files: a new process starts warm
+
+Each `sj` call is a new process, so the memory caches above were empty on every `render_song` an agent
+made: on happy2's remix that was 18-20 s of tracks and 6-17 s of buses each time, about 48 s a call. Now
+every track's last render and every bus piece is also written to `<project>/tmp/pieces/` (`t-<key>.bin` for
+a track, with where its clips land; `b-<key>.bin` for a bus piece). A process that has none of them in
+memory reads them back, so it only makes what changed.
+- The files carry the build that wrote them (the stamps of the `sj` and `superjam` programs beside each
+  other, and the version). Files from another build are passed over, never read: a reinstall starts cold
+  once. The window and `sj` of one install share them.
+- Writes go to a temporary file renamed into place, so a half-written file is never read; a file that does
+  not read back whole is skipped and the track is made again (test `a_new_process_reads_the_piece_files`).
+- At most 1.5 GB per project: after each render the least recently read files go first. Reading a file
+  touches it.
+- Tracks without blocks also go through pieces now, so they are kept like the rest (16-bit, scaled per
+  piece, as above).
+- `SJ_NO_PIECE_FILES=1` turns the files off.
+
+The `render_song` answer also reads each track's loudness per section from the render's own meters (one
+measure, shared with the Tracks block) and buses and ducks from the one render, where it used to render the
+free tracks again once per bus and once with the ducks off.
+
+Measured on a copy of happy2's remix, debug build, `sj call render_song` (whole call, answer and picture
+included):
+
+| | before | after |
+| --- | --- | --- |
+| cold (no files) | 66 s | 28-39 s |
+| nothing changed (new process) | 48 s | 8.7 s |
+| one note of Organ Bass changed | about 48 s | 15 s (that track's blocks run again: 3.6 s) |
+
+Of the 8.7 s: tracks 1.1 s, the mixer (the band lanes and the master chain over the whole song) 3.1 s, the
+meters 1.4 s, the answer's measures and picture about 2.3 s. After a change the meters read every track again (2.8 s):
+their per-section memory is in the process, not in the files. The release build is several times faster.
