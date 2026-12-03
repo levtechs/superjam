@@ -667,3 +667,46 @@ fn an_lfo_on_level_moves_without_steps() {
     let biggest = x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
     assert!(biggest < 0.003, "a step of {biggest}");
 }
+
+#[test]
+fn a_curve_in_one_section_does_not_carry_into_the_next() {
+    let _one_at_a_time = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let d = tmp("curve-carry");
+    let mut seed = 7u32;
+    let noise: Vec<f32> = (0..9 * R as usize)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        })
+        .collect();
+    wav(&d.join("noise.wav"), &noise);
+    let def = filter_block();
+    let resolve = move |_: &str| -> Result<(BlockDef, String)> { Ok((def.clone(), "filter-1".into())) };
+    // Section a (2 bars, 4 s) sweeps the filter open; b (2 bars) has no curve, so the filter is back at its slider
+    // (0.1: nearly closed; 0 would take the block out).
+    let build = |curved: bool| {
+        let mut s = song(&d, 2);
+        let mut b = Section::new("b");
+        b.bars = 2;
+        b.tempo = 120.0;
+        s.sections.push(b);
+        s.order.push("b".into());
+        let mut t = track("t", "", vec![Clip::Audio(audio("n", "noise.wav"))]);
+        t.fx.push(Fx { block: "filter".into(), slider: Some(0.1), ..Default::default() });
+        if curved {
+            let pts = vec![Point { at: 0, value: 0.1, shape: Shape::Lin }, Point { at: 2 * 4 * 960, value: 1.0, shape: Shape::Lin }];
+            t.curves.insert("a".into(), vec![Curve { param: "fx:filter".into(), points: pts, lfos: vec![] }]);
+        }
+        s.tracks.push(t);
+        let perf = crate::perform::perform(&s).unwrap();
+        render(&s, &perf, R, Some(&resolve)).unwrap().unwrap().stereo.l
+    };
+    let (with, without) = (build(true), build(false));
+    let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    let b = 5 * R as usize..8 * R as usize;
+    let (cb, pb) = (rms(&with[b.clone()]), rms(&without[b]));
+    assert!((cb / pb - 1.0).abs() < 0.02, "section b with a curve in a: {cb:.4}, without: {pb:.4}");
+    // And the sweep in a really opened the filter.
+    let end_a = 3 * R as usize..4 * R as usize;
+    assert!(rms(&with[end_a.clone()]) > 2.0 * rms(&without[end_a]));
+}

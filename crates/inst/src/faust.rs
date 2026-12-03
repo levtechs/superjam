@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 pub const MAX_VOICES: usize = 16;
 /// A released voice is stopped once it stays under this (-80 dB of full scale) ...
 pub const QUIET: f32 = 1e-4;
+/// The control every instrument has for bending its notes, in semitones either way.
+pub const PITCH: &str = "pitch";
+const PITCH_RANGE: f32 = 48.0;
 /// ... for this long.
 pub const QUIET_S: f64 = 0.05;
 /// A released voice is stopped this long after its gate dropped, whatever it does.
@@ -264,24 +267,43 @@ impl Custom {
         Ok(Self { name: name.to_string(), range, module, freq, gain, gate, mono: false, legato, human: true })
     }
 
-    /// The controls other than `freq`, `gain`, `gate` and `legato`: what a curve can move.
+    /// The controls other than `freq`, `gain`, `gate` and `legato`: what a curve can move. Every instrument also
+    /// has `pitch` (semitones, -48 to 48), which bends the notes that sound (sirens, risers, dives), unless its
+    /// program has a control of that name itself.
     pub fn control_list(&self) -> Vec<Control> {
-        self.module
+        let mut v: Vec<Control> = self
+            .module
             .info
             .params
             .iter()
             .filter(|p| p.kind != "button" && p.kind != "checkbox")
             .filter(|p| !matches!(p.shortname.as_str(), "freq" | "gain" | "gate" | "legato"))
             .map(|p| Control { name: p.shortname.clone(), min: p.min, max: p.max, init: p.init })
-            .collect()
+            .collect();
+        if !v.iter().any(|c| c.name.eq_ignore_ascii_case(PITCH)) {
+            v.push(Control { name: PITCH.into(), min: -PITCH_RANGE, max: PITCH_RANGE, init: 0.0 });
+        }
+        v
     }
 
-    /// Finds each moved control: (param index, min, max, the move).
-    fn resolve<'a>(&self, moves: &'a [Move]) -> Result<Vec<(i32, f32, f32, &'a Move)>> {
+    /// Whether `pitch` is the built-in bend (the program has no control of that name).
+    fn bends(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case(PITCH) && self.module.info.find(PITCH).is_none()
+    }
+
+    /// Finds each moved control: (param index, min, max, the move), and the pitch bend if one moves.
+    fn resolve<'a>(&self, moves: &'a [Move]) -> Result<(Vec<(i32, f32, f32, &'a Move)>, Option<&'a Move>)> {
         let ok = self.control_list();
         let mut v = Vec::new();
+        let mut bend = None;
         for m in moves {
             let name = m.control.trim();
+            if self.bends(name) {
+                if !m.points.is_empty() {
+                    bend = Some(m);
+                }
+                continue;
+            }
             let found = ok.iter().any(|c| c.name.eq_ignore_ascii_case(name));
             let p = self.module.info.find(name).filter(|_| found);
             let Some(p) = p else {
@@ -295,7 +317,7 @@ impl Custom {
                 v.push((p.index, p.min, p.max, m));
             }
         }
-        Ok(v)
+        Ok((v, bend))
     }
 
     pub fn has_gain(&self) -> bool {
@@ -313,7 +335,10 @@ impl Custom {
 
     /// Renders with controls moving (set every 32 samples). Fails on a control the program does not have.
     pub fn render_moves(&self, notes: &[Note], rate: u32, total_s: f64, seed: u64, human: bool, moves: &[Move]) -> Result<(kit::Stem, Stats)> {
-        let moves = self.resolve(moves)?;
+        let (moves, bend_move) = self.resolve(moves)?;
+        // The pitch bend in semitones now; it is read with the other moves, every 32 samples.
+        let bend_at = |pos: usize| bend_move.and_then(|m| m.at(pos as f64 / rate as f64)).filter(|x| x.is_finite()).map(|x| x.clamp(-PITCH_RANGE, PITCH_RANGE) as f64).unwrap_or(0.0);
+        let mut bend = bend_at(0);
         let frames = (total_s.max(0.0) * rate as f64).round() as usize;
         let mut out = kit::Stem { l: vec![0.0; frames], r: vec![0.0; frames] };
         let mut stats = Stats::default();
@@ -379,7 +404,7 @@ impl Custom {
                     if let Some(l) = self.legato {
                         v.dsp.set_param(l, if slide { 1.0 } else { 0.0 });
                     }
-                    v.dsp.set_param(self.freq, midi_hz(key as f64) as f32);
+                    v.dsp.set_param(self.freq, midi_hz(key as f64 + bend) as f32);
                     if let Some(g) = self.gain {
                         v.dsp.set_param(g, gains[i]);
                     }
@@ -435,7 +460,7 @@ impl Custom {
                 let v = &mut voices[j];
                 let sounding = v.active;
                 age += 1;
-                v.dsp.set_param(self.freq, midi_hz(key as f64) as f32);
+                v.dsp.set_param(self.freq, midi_hz(key as f64 + bend) as f32);
                 if let Some(g) = self.gain {
                     v.dsp.set_param(g, gains[i]);
                 }
@@ -457,9 +482,15 @@ impl Custom {
             if retrig {
                 next = next.min(pos + 1);
             }
-            if !moves.is_empty() {
+            if !moves.is_empty() || bend_move.is_some() {
                 next = next.min(pos + 32);
                 let t = pos as f64 / rate as f64;
+                if bend_move.is_some() {
+                    bend = bend_at(pos);
+                    for v in voices.iter_mut().filter(|v| v.active && !v.dead) {
+                        v.dsp.set_param(self.freq, midi_hz(v.key as f64 + bend) as f32);
+                    }
+                }
                 for (idx, lo, hi, m) in &moves {
                     if let Some(x) = m.at(t) {
                         let x = if x.is_finite() { x.clamp(*lo, *hi) } else { *lo };

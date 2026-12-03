@@ -24,7 +24,7 @@ pub fn defs() -> Vec<ToolDef> {
         schema: json!({"type": "object", "properties": {
             "section": {"description": "A section id or a list of them; all when left out."},
             "tracks": {"type": "array", "items": {"type": "string"}, "description": "Track names; all when left out."},
-            "by": {"type": "string", "enum": ["bar"], "description": "\"bar\": loudness of every bar of each track (LUFS), a table per section."},
+            "by": {"type": "string", "enum": ["bar"], "description": "\"bar\": loudness of every bar of each track (LUFS), a table per section, with all of them together and their low end (under 120 Hz) per bar."},
             "bands": {"type": "string", "enum": ["low"], "description": "\"low\": the low end in 1/3 octaves (25-250 Hz) per track and all together, and where two tracks both fill a band (kick against sub)."},
             "detail": {"type": "boolean", "description": "Peak, crest, width and six bands for every track, and every clash. Left out: one line a section."},
             "as": {"type": "string", "description": "Your short name."}
@@ -270,6 +270,34 @@ fn bar_lufs(l: &[f32], r: &[f32], rate: u32, bars: &[(usize, usize)]) -> Vec<f32
     }).collect()
 }
 
+/// Level of the low end of each bar of `l`/`r`: the mid through a 4th-order low-pass at 120 Hz, RMS in dBFS
+/// (-70 for silence). The row to read for "is the drop's low end bigger than the build's".
+fn bar_lows(l: &[f32], r: &[f32], rate: u32, bars: &[(usize, usize)]) -> Vec<f32> {
+    // RBJ low-pass, Q = 1/sqrt(2), run twice (24 dB an octave).
+    let w0 = 2.0 * std::f64::consts::PI * 120.0 / rate as f64;
+    let (c, al) = (w0.cos(), w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2));
+    let a0 = 1.0 + al;
+    let b = [(1.0 - c) / 2.0 / a0, (1.0 - c) / a0, (1.0 - c) / 2.0 / a0];
+    let a = [-2.0 * c / a0, (1.0 - al) / a0];
+    let mut s = [[0f64; 2]; 2];
+    let mut y = Vec::with_capacity(l.len());
+    for (x, z) in l.iter().zip(r) {
+        let mut u = 0.5 * (*x as f64 + *z as f64);
+        for st in &mut s {
+            let out = b[0] * u + st[0];
+            st[0] = b[1] * u - a[0] * out + st[1];
+            st[1] = b[2] * u - a[1] * out;
+            u = out;
+        }
+        y.push(u);
+    }
+    bars.iter().map(|&(p, q)| {
+        let v = &y[p.min(y.len())..q.min(y.len())];
+        let ms = v.iter().map(|x| x * x).sum::<f64>() / v.len().max(1) as f64;
+        if ms < 1e-10 { -70.0 } else { (10.0 * ms.log10()).max(-70.0) as f32 }
+    }).collect()
+}
+
 /// The song cut to what was asked: the order up to the last asked section (later ones cannot change it), and
 /// only the asked tracks with the tracks that duck them.
 fn trimmed(song: &Song, secs: Option<&BTreeSet<String>>, tracks: Option<&BTreeSet<String>>) -> Song {
@@ -369,10 +397,18 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             let bars: Vec<(usize, usize)> = (0..pl.bars as usize).map(|i| ((i as f64 * bar) as usize, ((i + 1) as f64 * bar) as usize)).collect();
             bar_lufs(&st.l[a..b], &st.r[a..b], rate, &bars)
         });
+        let lows = par(places.len(), Vec::new(), |p| {
+            let pl = places[p];
+            let (a, b) = span(pl, mix.stereo.l.len());
+            let bar = (b - a) as f64 / pl.bars.max(1) as f64;
+            let bars: Vec<(usize, usize)> = (0..pl.bars as usize).map(|i| ((i as f64 * bar) as usize, ((i + 1) as f64 * bar) as usize)).collect();
+            bar_lows(&mix.stereo.l[a..b], &mix.stereo.r[a..b], rate, &bars)
+        });
+        let low_name = "(lows, <120 Hz)";
         let mut secs = vec![];
-        text.push_str("Loudness per bar (LUFS, '.' for silence):\n");
+        text.push_str("Loudness per bar (LUFS, '.' for silence; the lows row is dBFS RMS under 120 Hz of all of them together):\n");
         for (pi, pl) in places.iter().enumerate() {
-            let w = stems.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0).max(sum_name.len());
+            let w = stems.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0).max(sum_name.len()).max(low_name.len());
             text.push_str(&format!("{} ({} bars at {:.0} bpm)\n  {:w$} {}\n", pl.id, pl.bars, pl.tempo, "bar", (1..=pl.bars).map(|b| format!("{b:>4}")).collect::<String>()));
             let mut tr = serde_json::Map::new();
             for t in 0..=stems.len() {
@@ -384,7 +420,9 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
                 text.push_str(&format!("  {name:w$} {}\n", v.iter().map(|x| if *x <= -69.9 { format!("{:>4}", ".") } else { format!("{:>4.0}", x) }).collect::<String>()));
                 tr.insert(if t < stems.len() { name.to_string() } else { "all".into() }, json!(v.iter().map(|x| r1(*x)).collect::<Vec<_>>()));
             }
-            secs.push(json!({"id": pl.id, "bars": pl.bars, "start_s": pl.start_s, "tracks": tr}));
+            let lv = &lows[pi];
+            text.push_str(&format!("  {low_name:w$} {}\n", lv.iter().map(|x| if *x <= -69.9 { format!("{:>4}", ".") } else { format!("{:>4.0}", x) }).collect::<String>()));
+            secs.push(json!({"id": pl.id, "bars": pl.bars, "start_s": pl.start_s, "tracks": tr, "lows": lv.iter().map(|x| r1(*x)).collect::<Vec<_>>()}));
         }
         data.insert("bars".into(), json!(secs));
     }
@@ -614,6 +652,11 @@ mod tests {
         let l = bar_lufs(&t, &t, 48000, &[(0, 48000), (48000, 96000)]);
         assert!(l[0] > -15.0 && l[0] < 0.0, "{l:?}");
         assert!(l[1] < -40.0 || !l[1].is_finite(), "{l:?}");
+        // The lows row hears a 50 Hz bar and not a 1 kHz one (the 50 Hz ring-down spills a little into bar 2).
+        let mut u = sine(50.0, 1.0, 0.5);
+        u.extend(sine(1000.0, 1.0, 0.5));
+        let lo = bar_lows(&u, &u, 48000, &[(0, 48000), (48000, 96000)]);
+        assert!(lo[0] > -12.0 && lo[0] - lo[1] > 20.0, "{lo:?}");
     }
 
     #[test]

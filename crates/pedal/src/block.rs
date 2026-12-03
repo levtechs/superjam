@@ -220,6 +220,11 @@ impl BlockRt {
         self.push_params();
     }
 
+    /// Every option's id and current value.
+    pub fn option_values(&self) -> Vec<(String, f32)> {
+        self.opts.iter().map(|o| (o.id.clone(), o.value)).collect()
+    }
+
     pub fn set_option(&mut self, id: &str, v: f32) -> bool {
         for o in &mut self.opts {
             if o.id == id {

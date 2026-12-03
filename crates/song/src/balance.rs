@@ -112,7 +112,73 @@ pub fn loudness_gain(s: &Stem, rate: u32, target: f32, ceiling: f32) -> (f32, f3
     if want > room { (room, now, true) } else { (want, now, false) }
 }
 
-/// A look-ahead peak limiter: the stem never passes `ceiling` dBFS (sample peak).
+const TP_TAPS: usize = 8;
+
+/// The interpolation kernels for the points a quarter, a half and three quarters of the way to the next sample:
+/// a Blackman-windowed sinc over 8 samples each side, normalised to sum to 1.
+fn tp_kernels() -> [[f32; 2 * TP_TAPS]; 3] {
+    let mut k = [[0f32; 2 * TP_TAPS]; 3];
+    for (p, row) in k.iter_mut().enumerate() {
+        let frac = (p + 1) as f64 / 4.0;
+        let mut sum = 0.0;
+        for (j, v) in row.iter_mut().enumerate() {
+            // Sample i + m with m = j - (TAPS - 1), seen from the point i + frac.
+            let t = (j as f64 - (TP_TAPS as f64 - 1.0)) - frac;
+            let sinc = if t.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t) };
+            let x = (t / TP_TAPS as f64 + 1.0) / 2.0; // 0..1 across the window
+            let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * x).cos() + 0.08 * (4.0 * std::f64::consts::PI * x).cos();
+            let h = sinc * w.max(0.0);
+            *v = h as f32;
+            sum += h;
+        }
+        for v in row.iter_mut() {
+            *v /= sum as f32;
+        }
+    }
+    k
+}
+
+/// Each sample's true peak: the larger of the sample and the three points between it and the next (4x
+/// oversampling, the way ITU-R BS.1770 measures true peak).
+pub fn true_peaks(x: &[f32]) -> Vec<f32> {
+    let k = tp_kernels();
+    let n = x.len();
+    let at = |i: isize| if i < 0 || i as usize >= n { 0.0 } else { x[i as usize] };
+    (0..n)
+        .map(|i| {
+            let mut m = x[i].abs();
+            let base = i as isize - (TP_TAPS as isize - 1);
+            let inside = base >= 0 && (base as usize + 2 * TP_TAPS) <= n;
+            for row in &k {
+                let mut y = 0f32;
+                if inside {
+                    let w = &x[base as usize..base as usize + 2 * TP_TAPS];
+                    for (a, b) in w.iter().zip(row.iter()) {
+                        y += a * b;
+                    }
+                } else {
+                    for (j, b) in row.iter().enumerate() {
+                        y += at(base + j as isize) * b;
+                    }
+                }
+                m = m.max(y.abs());
+            }
+            m
+        })
+        .collect()
+}
+
+/// The true peak of a stereo mix in dBTP.
+pub fn true_peak_db(s: &Stem) -> f32 {
+    let (l, r) = std::thread::scope(|sc| {
+        let l = sc.spawn(|| true_peaks(&s.l).into_iter().fold(0f32, f32::max));
+        let r = true_peaks(&s.r).into_iter().fold(0f32, f32::max);
+        (l.join().unwrap_or(0.0), r)
+    });
+    20.0 * l.max(r).max(1e-9).log10()
+}
+
+/// A look-ahead peak limiter: the stem never passes `ceiling` dBTP (true peak, measured with 4x oversampling).
 /// The gain falls smoothly over 2 ms before each peak and comes back over about
 /// 80 ms. Returns the deepest gain reduction in dB (0 when nothing was touched).
 pub fn limit(s: &mut Stem, rate: u32, ceiling: f32) -> f32 {
@@ -121,7 +187,14 @@ pub fn limit(s: &mut Stem, rate: u32, ceiling: f32) -> f32 {
         return 0.0;
     }
     let c = 10f32.powf(ceiling / 20.0);
-    let need: Vec<f32> = (0..n).map(|i| (c / s.l[i].abs().max(s.r[i].abs()).max(1e-9)).min(1.0)).collect();
+    // The true peak (between the samples too), so the file stays under the ceiling after a D/A converter or an
+    // MP3 encoder rebuilds the wave.
+    let (tl, tr) = std::thread::scope(|sc| {
+        let l = sc.spawn(|| true_peaks(&s.l[..n]));
+        let r = true_peaks(&s.r[..n]);
+        (l.join().unwrap_or_default(), r)
+    });
+    let need: Vec<f32> = (0..n).map(|i| (c / tl.get(i).copied().unwrap_or(0.0).max(tr[i]).max(1e-9)).min(1.0)).collect();
     if need.iter().all(|g| *g >= 1.0) {
         return 0.0;
     }

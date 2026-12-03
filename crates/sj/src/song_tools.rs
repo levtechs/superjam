@@ -2163,7 +2163,7 @@ fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         bail!("start_s is past the end of the song ({:.1} s)", n as f64 / RATE as f64);
     }
     // Loudness: taken over the whole song (not the cut), so parts of one song keep their levels;
-    // a look-ahead limiter holds the peak at -1 dBFS. `gain_db` sets the gain outright (for
+    // a look-ahead limiter holds the true peak at -1 dBTP. `gain_db` sets the gain outright (for
     // stems or stages that must match a mix made earlier); the limiter still guards the peak.
     let (full, loud_text, loud_data) = match (a.get("gain_db").and_then(|v| v.as_f64()), a.get("loudness")) {
         (Some(g), _) => {
@@ -2181,9 +2181,10 @@ fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
                 Some(v) => v.as_f64().ok_or_else(|| anyhow::anyhow!("loudness is a number (LUFS, e.g. -16) or \"as is\""))? as f32,
             };
             let (x, g, now, after, red) = song::balance::to_loudness(&r.audio, RATE, target, -1.0);
-            let lim = if red > 0.05 { format!("; the limiter held the peak at -1 dBFS, taking up to {red:.1} dB off the loudest peaks") } else { "; the peak stays under -1 dBFS".to_string() };
+            let tp = song::balance::true_peak_db(&x);
+            let lim = if red > 0.05 { format!("; the limiter held the true peak at {tp:.1} dBTP (ceiling -1), taking up to {red:.1} dB off the loudest peaks") } else { format!("; the true peak is {tp:.1} dBTP (ceiling -1)") };
             let txt = format!(" Loudness: the song was {now:.1} LUFS; gain {g:+.1} dB brought it to {after:.1} LUFS (target {target:.0}, measured over the whole song){lim}.");
-            (x, txt, json!({"target_lufs": target, "before_lufs": now, "gain_db": g, "after_lufs": after, "limited_db": red}))
+            (x, txt, json!({"target_lufs": target, "before_lufs": now, "gain_db": g, "after_lufs": after, "limited_db": red, "true_peak_db": tp}))
         }
     };
     let cut = kit::Stem { l: full.l[a0..a1].to_vec(), r: full.r[a0..a1].to_vec() };

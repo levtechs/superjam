@@ -83,3 +83,19 @@ fn loudness_reaches_the_target_with_the_peak_held() {
     let raw: Vec<f32> = s.l.iter().map(|v| v * k).collect();
     assert!(steps(&x.l) <= steps(&raw));
 }
+
+#[test]
+fn the_true_peak_between_samples_stays_under_the_ceiling() {
+    // A sine at a quarter of the rate with its samples at 45 degrees: every sample reads 0.707 while the wave
+    // itself reaches 1.0 between them (+3 dB the sample peak never shows).
+    let n = 48000 * 2;
+    let l: Vec<f32> = (0..n).map(|i| (std::f32::consts::FRAC_PI_2 * i as f32 + std::f32::consts::FRAC_PI_4).sin()).collect();
+    let s = kit::Stem { r: l.clone(), l };
+    let tp = song::balance::true_peak_db(&s);
+    assert!(tp > -0.3, "true peak {tp:.2} dBTP, want about 0");
+    let mut x = s.clone();
+    let red = song::balance::limit(&mut x, 48000, -1.0);
+    let after = song::balance::true_peak_db(&x);
+    assert!(red > 0.5, "limited {red:.2} dB");
+    assert!(after <= -0.95, "true peak after the limiter {after:.2} dBTP");
+}

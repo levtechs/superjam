@@ -84,12 +84,14 @@ fn every_synth_plays_in_tune_and_at_a_sane_level() {
         eprintln!("{:<11} key {key} peak {:.2} rms {:.3} bright(2k) {:.3} release {:.2}s", s.name, p, r, bright(&st.l[2400..36000], 2000.0), stats.longest_release_s);
         assert!(p > 0.1 && p < 0.9, "{}: peak {p} for one note", s.name);
         let want = midi_hz(key as f64);
-        // Pitch read with the filter nearly shut, so a moving resonance does not fool it.
-        let dark = c.render_moving(&[note(0.0, 1.0, key)], RATE, 1.0, 1, &[Move { control: "cutoff".into(), points: vec![(0.0, 400.0)] }]).unwrap();
-        let got = fundamental(&dark.l[9600..9600 + 8192], RATE, want).unwrap_or(0.0);
-        // The note or an octave under it (the supersaw has a sine an octave down).
-        let off = cents(got, want).rem_euclid(1200.0);
-        assert!(off < 30.0 || off > 1170.0, "{}: asked {want:.1} Hz, got {got:.1}", s.name);
+        // Pitch read with the filter nearly shut, so a moving resonance does not fool it. (Noise has no pitch.)
+        if s.name != "noise" {
+            let dark = c.render_moving(&[note(0.0, 1.0, key)], RATE, 1.0, 1, &[Move { control: "cutoff".into(), points: vec![(0.0, 400.0)] }]).unwrap();
+            let got = fundamental(&dark.l[9600..9600 + 8192], RATE, want).unwrap_or(0.0);
+            // The note or an octave under it (the supersaw has a sine an octave down).
+            let off = cents(got, want).rem_euclid(1200.0);
+            assert!(off < 30.0 || off > 1170.0, "{}: asked {want:.1} Hz, got {got:.1}", s.name);
+        }
         // The release ends well inside the tail cap.
         assert!(rms(&st.l[st.l.len() - 12000..]) < 1e-3, "{}: still sounding 2.75 s after the note", s.name);
         // Chords stay under full scale.
@@ -221,4 +223,38 @@ fn an_808_drops_into_its_note_fades_while_held_and_slides() {
     assert_eq!(stats.most_voices, 1);
     let between = hz_at(&st.l, 24000 + 1500);
     assert!(between > midi_hz(33.5) && between < midi_hz(39.8), "{between}");
+}
+
+#[test]
+fn pitch_bends_every_note_that_sounds() {
+    // A siren on the sub: two octaves up over 2 s, then back down to the note.
+    let c = inst::load("sub").unwrap();
+    assert!(c.controls().iter().any(|k| k.name == "pitch" && k.min == -48.0 && k.max == 48.0));
+    let mv = Move { control: "pitch".into(), points: vec![(0.0, 0.0), (2.0, 24.0), (3.0, 0.0)] };
+    let st = c.render_moving(&[note(0.0, 3.0, 45)], RATE, 3.0, 1, &[mv]).unwrap();
+    let base = midi_hz(45.0);
+    let at = |s: f64| hz_at(&st.l, (s * RATE as f64) as usize);
+    for (s, semis) in [(0.25, 3.0), (1.0, 12.0), (1.95, 23.4), (2.5, 12.0)] {
+        let want = base * 2f64.powf(semis / 12.0);
+        let got = at(s);
+        assert!((got / want - 1.0).abs() < 0.06, "at {s} s: {got:.1} Hz, want about {want:.1}");
+    }
+    // A note that starts during a bend starts bent.
+    let mv = Move { control: "pitch".into(), points: vec![(0.0, 12.0)] };
+    let st = c.render_moving(&[note(0.5, 1.0, 45)], RATE, 1.5, 1, &[mv]).unwrap();
+    let got = hz_at(&st.l, (1.0 * RATE as f64) as usize);
+    assert!((got / (base * 2.0) - 1.0).abs() < 0.04, "{got:.1} Hz, want {:.1}", base * 2.0);
+}
+
+#[test]
+fn noise_rises_when_its_cutoff_opens_and_is_wide() {
+    let c = inst::load("noise").unwrap();
+    let mv = Move { control: "cutoff".into(), points: vec![(0.0, 200.0), (4.0, 16000.0)] };
+    let st = c.render_moving(&[note(0.0, 4.0, 72)], RATE, 4.0, 1, &[mv]).unwrap();
+    let (early, late) = (bright(&st.l[4800..24000], 2000.0), bright(&st.l[168000..187200], 2000.0));
+    assert!(late > early * 4.0, "early {early:.3} late {late:.3}");
+    // Left and right differ (width), but not completely.
+    let (l, r) = (&st.l[96000..144000], &st.r[96000..144000]);
+    let corr = l.iter().zip(r).map(|(a, b)| a * b).sum::<f32>() / (rms(l) * rms(r) * l.len() as f32);
+    assert!(corr > 0.1 && corr < 0.9, "left-right correlation {corr:.2}");
 }

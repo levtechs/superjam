@@ -868,7 +868,10 @@ fn run_blocks(specs: &[FxSpec], curves: &BTreeMap<String, Vec<Curve>>, moving: b
         for (k, v) in &sp.options {
             b.set_option(k, *v);
         }
-        blocks.push((b, sp.label.as_str()));
+        // Where a section has no curve for the slider or an option, the block goes back to its own setting, so a
+        // curve in one section never carries over into the next (or depends on where a piece starts).
+        let base = b.option_values();
+        blocks.push((b, sp.label.as_str(), sp.slider, base));
     }
     let mut first = true;
     let mut at = 0;
@@ -876,18 +879,13 @@ fn run_blocks(specs: &[FxSpec], curves: &BTreeMap<String, Vec<Curve>>, moving: b
         let len = (l.len() - at).min(BLOCK);
         if moving || first {
             let (p, tick) = ctx.at(s0 + at);
-            for (b, label) in &mut blocks {
-                if let Some(v) = curve_value(curves, &format!("fx:{label}"), p, tick) {
-                    b.set_slider(v);
-                }
-                if let Some(cs) = curves.get(&p.id) {
-                    for c in cs {
-                        if let Some(opt) = c.param.strip_prefix(&format!("fx:{label}."))
-                            && let Some(v) = c.value_at(tick)
-                        {
-                            b.set_option(opt, v);
-                        }
-                    }
+            for (b, label, slider, base) in &mut blocks {
+                b.set_slider(curve_value(curves, &format!("fx:{label}"), p, tick).unwrap_or(*slider));
+                let cs = curves.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]);
+                let prefix = format!("fx:{label}.");
+                for (opt, v0) in base.iter() {
+                    let v = cs.iter().filter(|c| c.param.strip_prefix(&prefix) == Some(opt.as_str())).find_map(|c| c.value_at(tick)).unwrap_or(*v0);
+                    b.set_option(opt, v);
                 }
                 // A wobble moves faster than the slider's smoothing would follow: jump to each reading
                 // (64 frames apart, so it moves in small steps rather than lagging behind).
@@ -897,7 +895,7 @@ fn run_blocks(specs: &[FxSpec], curves: &BTreeMap<String, Vec<Curve>>, moving: b
             }
             first = false;
         }
-        for (b, _) in &mut blocks {
+        for (b, ..) in &mut blocks {
             b.process(&mut l[at..at + len], &mut r[at..at + len]);
         }
         at += len;

@@ -37,7 +37,7 @@ macro_rules! synth {
     };
 }
 
-pub const SYNTHS: [Synth; 10] = [
+pub const SYNTHS: [Synth; 11] = [
     synth!("supersaw", (36, 96), false, "a wide supersaw for big chords and leads: seven detuned saws spread left and right; controls cutoff, detune, resonance"),
     synth!("reese", (24, 60), true, "a dark drifting bass of detuned saws, driven, over a clean sine; mono with glide; controls cutoff, detune, drive, glide"),
     synth!("wobble", (24, 60), true, "a wobble bass: a resonant filter that opens and closes with an LFO, over a clean sine; mono with glide; controls rate (wobbles a second), cutoff, low, resonance, glide"),
@@ -48,6 +48,7 @@ pub const SYNTHS: [Synth; 10] = [
     synth!("brass-stab", (36, 84), false, "a punchy synth brass for stabs and riffs, scooping into each note; controls cutoff, detune"),
     synth!("fm-piano", (28, 103), false, "a glassy FM electric piano with a metal tine; controls cutoff, bright, rate (auto-pan, 0 is still)"),
     synth!("growl", (24, 60), true, "a growling FM bass that talks from 'oh' to 'ah', over a clean sine; mono with glide; controls rate, cutoff, index, glide"),
+    synth!("noise", (24, 108), true, "filtered noise for risers, sweeps, whooshes and air (one voice: every voice would play the same noise); the note places a resonant band in it (so the key and a pitch curve move it); controls cutoff, highpass, resonance, band (how much of the note's band), width, attack, release"),
 ];
 
 /// The built-in synth of that name.

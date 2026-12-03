@@ -104,7 +104,11 @@ swell into a drop, place it so it ends on the downbeat. Use `sj.slices` for chop
 
 **Curve params:** `level` (the fader in dB: it takes the place of `level_db` wherever the curve runs, so ramp
 between real fader values like -20 to -8, not offsets), `pan`, `send:<bus>`, `fx:<block>` (its slider), `fx:<block>.<option>`,
-`sound:<control>` (a control of a synth, e.g. `sound:cutoff`). A ramp across sections is split for you.
+`sound:<control>` (a control of a synth, e.g. `sound:cutoff`), and `sound:pitch` on any synth or `custom:` instrument
+(semitones, -48 to 48: it bends every note that sounds, so a siren is one long note with a pitch lfo, a riser a
+ramp up, a dive a ramp down). A ramp across sections is split for you. In a section where a param has no curve,
+it goes back to the track's own setting (the slider, option, level or pan you gave it), so a sweep in the build
+never leaks into the drop and there is no need to reset it.
 
 **Wobbles (lfo).** `.lfo(start, end, every, shape, lo, hi)` moves any curve param up and down in time: `every` is a
 length (`"1/16"`, `"1/8t"`, `"1 bar"`, beats), `shape` is sine, tri, saw (falls), ramp (rises) or square. Cycles
@@ -184,7 +188,7 @@ For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for 
 - Render WAVs: SuperJam keeps the last 3 automatic renders. To keep one for your own analysis, name it:
   `song.render(name="check-2")` keeps `<project>/renders/check-2.wav`. Before writing your own analysis, try
   `sj call measure_tracks` (loudness per track and section, bands, what masks what).
-- `sj call measure_tracks '{"by":"bar","section":["drop-1"],"tracks":["Kick","Sub"]}'`: loudness per bar per track.
+- `sj call measure_tracks '{"by":"bar","section":["drop-1"],"tracks":["Kick","Sub"]}'`: loudness per bar per track, all of them together, and the low end (under 120 Hz) per bar.
 - `sj call measure_tracks '{"bands":"low","section":"drop-1"}'`: the low end in 1/3 octaves (25-250 Hz) per track and
   which tracks fill the same band ("Kick and Sub both fill 40-63 Hz in drop-1").
 - `song.render()` also says when the safety limiter squeezed your loudest section toward the others (contrast before

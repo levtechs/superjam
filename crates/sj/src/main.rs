@@ -11,7 +11,7 @@ const HELP: &str = "sj: SuperJam's agent side
   sj mcp [--session DIR] [--as NAME]      run the MCP server on standard input and output
   sj call TOOL ['{json arguments}']       call one tool and print its answer (pictures go to the renders folder)
           --json                          print one JSON object instead: ok, text, data, pictures (caption, path)
-  sj tools                                list the tools
+  sj tools [NAME]                         list the tools (or the ones whose name holds NAME)
   sj guide [TOPIC]                        print the block-writing guide
   sj path                                 print the session folder
   sj run SCRIPT.py [ARGS...]              run a song script that uses the `superjam` Python package on the session
@@ -110,7 +110,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         "tools" => {
-            for d in sj::tools::defs() {
+            // `sj tools NAME...` shows only those tools (a word matches any tool whose name holds it).
+            let want: Vec<String> = args[1..].iter().map(|a| a.to_lowercase()).collect();
+            let defs: Vec<_> = sj::tools::defs().into_iter().filter(|d| want.is_empty() || want.iter().any(|w| d.name == *w || d.name.contains(w.as_str()))).collect();
+            if defs.is_empty() {
+                let names: Vec<String> = sj::tools::defs().into_iter().map(|d| d.name.to_string()).collect();
+                say!("No tool matches {}. The tools: {}", want.join(" "), names.join(", "));
+            }
+            for d in defs {
                 say!("{}\n    {}\n    {}\n", d.name, d.description, d.schema["properties"]);
             }
             Ok(())

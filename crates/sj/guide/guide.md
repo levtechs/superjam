@@ -599,7 +599,7 @@ section and track, loudness, peak, crest, width and six bands (sub, low, low-mid
 own average, then the clashes: two tracks loud in the same band of a section, with the fix to try (duck, cut low on
 one, move it an octave). Use it instead of writing your own analysis; a 4-minute song takes a few seconds.
 The default answer is one line per section; `detail: true` gives every number. `by: "bar"` gives loudness per bar per
-track; `bands: "low"` gives the low end in 1/3 octaves (25-250 Hz) per track and names tracks that fill the same band
+track, of all tracks together, and of their low end under 120 Hz (is the drop's low end bigger than the build's?); `bands: "low"` gives the low end in 1/3 octaves (25-250 Hz) per track and names tracks that fill the same band
 (kick fundamental against the sub). Name the sections (and tracks) you need: only those are rendered.
 `render_song` also says when the safety limiter closed the gap between the loudest section and the others, and by how
 much to lower the master.

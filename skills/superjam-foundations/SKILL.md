@@ -81,9 +81,9 @@ WAVs into SuperJam; the person could change nothing in it. That is what this sec
 | You want | In SuperJam |
 |---|---|
 | A drum pattern, fills, rolls that speed up | A track with a kit (`kit:club`, `kit:house`, your own WAVs via `sj.kit`, or a downloaded kit folder via `sj.kit(folder=...)`), `pattern()`, `hit()` in a loop over `grid()` |
-| Risers, impacts, sirens, horns, sweeps, reverse cymbals | Rows of `kit:club`; a one-shot you design yourself with `create_sound` (a small Faust program that becomes a row of a project kit); or your own WAV as a kit row or an audio clip |
+| Risers, impacts, sirens, horns, sweeps, reverse cymbals | Rows of `kit:club`; the `noise` synth with `sound:cutoff`/`sound:highpass` ramps (a riser or sweep of any length, as one note); any synth with a `sound:pitch` ramp or lfo (a siren, a dive, a pitch riser); a one-shot you design yourself with `create_sound`; or your own WAV as a kit row or an audio clip |
 | Vocal chops, a hook repeated and pitched up | `sj.slices()` on the separated vocal, then `hit()`; pitch with `semitones` per clip or a sampler |
-| Bass, 808s, leads, supersaws, pads, plucks, piano, organ, brass | Built-in instruments and synths with controls you can curve (`sj call list_sounds '{}'`: `supersaw`, `reese`, `wobble`, `sub`, `808`, `pluck`, `pad`, `brass-stab`, `fm-piano`, `growl`, ...), `custom:<id>` from `create_instrument`, a downloaded SFZ or a folder of notes (`sj.sampler(sfz=...)`, `folder=`), or one note you rendered, played from `sj.sampler()` |
+| Bass, 808s, leads, supersaws, pads, plucks, piano, organ, brass | Built-in instruments and synths with controls you can curve (`sj call list_sounds '{}'`: `supersaw`, `reese`, `wobble`, `sub`, `808`, `pluck`, `pad`, `brass-stab`, `fm-piano`, `growl`, `noise`, ...; every synth and `custom:` instrument also has `sound:pitch` in semitones), `custom:<id>` from `create_instrument`, a downloaded SFZ or a folder of notes (`sj.sampler(sfz=...)`, `folder=`), or one note you rendered, played from `sj.sampler()` |
 | A wobble, a filter opening over 8 bars, a volume build | Curves: `sound:<control>`, `fx:<block>.<option>`, `level`, `send:<bus>`; `.ramp()` for a build, `.lfo(start, end, every="1/8", shape, lo, hi)` for a wobble or tremolo in time with the beat (never bake a wobble into a WAV) |
 | Sidechain pumping | `duck(by="Kick", ...)` |
 | Reverb or delay throws | A bus with the effect and `send()` per track (or a `send:` curve) |
@@ -92,7 +92,7 @@ WAVs into SuperJam; the person could change nothing in it. That is what this sec
 | Effects (filter sweep, echo, hall, drive, width, limit, bitcrush, gate) and EQ (`lowcut`/`highcut` with 12/24/48 dB slopes, `bell`, `shelf`) | `sj.fx(...)` on a track, bus or the master; `sj call list_blocks '{}'` lists every block with its slider and options, which are also the curve names |
 | A whole lineup of tracks to start from | `add_lineup` (band, club, jazz, hip-hop), or make each track yourself |
 | Loudness for the club | `song.master(fx=[sj.fx("limit", ...)])` and `export(loudness=...)`, judged from `render()` numbers |
-| Your own analysis of the mix (loudness per track, per bar, the low end, clashes) | `measure_tracks` (`by: "bar"` for loudness per bar, `bands: "low"` for 25-250 Hz in thirds per track), and `render_song {stems: true}` for one WAV per track and bus if you must look closer |
+| Your own analysis of the mix (loudness per track, per bar, the low end, clashes) | `measure_tracks` (`by: "bar"` for loudness per bar, with a row for the whole low end under 120 Hz, `bands: "low"` for 25-250 Hz in thirds per track), and `render_song {stems: true}` for one WAV per track and bus if you must look closer |
 
 The one place for a whole rendered WAV: a stretch that truly needs sample-level processing SuperJam cannot express.
 Keep it as short as the effect needs, keep the notes around it as events, and tell the person which part is baked.
@@ -140,7 +140,7 @@ package and run it with `sj run`. It is the same timeline you would write in num
 1. `get_state`: the loop, every chain and block, drafts, and what others changed since you last looked.
 2. `get_song`: facts, order, every section's chords and parts. Add `section` and `grid: true` to get a sixteenth
    grid of one section, which shows whether a riff sits with the kick.
-3. Before you call a tool for the first time, read its argument names: `sj tools | grep -A3 '^NAME'`. These names
+3. Before you call a tool for the first time, read its argument names: `sj tools NAME` (any part of the name works: `sj tools curve`). These names
    are easy to guess wrong: `find_grooves` takes `words`, and `set_mix` takes `level_db`.
 4. Read the guide topic for your job, once and properly. Before writing parts, also call `get_song_options` for
    the instruments, comping patterns, bass styles and drum edits.
@@ -180,7 +180,7 @@ For one block, `render_and_measure` compares it off and on at matched loudness, 
 test signals. When an answer ends with "Next:", that is the tool's suggestion for the next step; follow it
 unless you have a reason not to.
 
-## 9. Traps (checked against the current build, 2026-11-30)
+## 9. Traps (checked against the current build, 2026-12-03)
 
 - **A relative `path` in `export_song_wav` or `export_wav` is relative to the project folder**, not to your
   working folder. Give an absolute path.
@@ -213,13 +213,19 @@ unless you have a reason not to.
 - **`sj.open(whole_song=True)` makes the script the whole song**: sections, tracks and buses it does not name are
   removed, including the starter jam a new project opens with. With `False` the script only adds and changes.
 - **Measure in SuperJam before writing your own analysis.** `measure_tracks` gives loudness per track and section,
-  per bar (`by: "bar"`), the low end per track (`bands: "low"`), width and what masks what. Write numpy analysis only for what it cannot tell you, and say what was missing
+  per bar (`by: "bar"`, which also gives the low end of all tracks together per bar), the low end per track (`bands: "low"`), width and what masks what. Write numpy analysis only for what it cannot tell you, and say what was missing
   in your report: that is how SuperJam learns.
 - **High-pass with `lowcut`, not `filter`.** `sj.fx("lowcut", 1, freq=40, slope=2)` is a clean 48 dB/octave cut;
   `filter` is for sweeps and has resonance.
 - **Two-way blocks** (weight, tilt, bell, shelf: `lighter..heavier`) take sliders from -1 to 1; the others 0 to 1.
   Choice options (filter `mode`, slopes) take the choice's number (0, 1, 2); `list_sounds` shows them.
 - **Tempo, bars, meter and chords belong to sections** (`song.section("drop", tempo=170)`), not to the song.
+- **Use one `as` name everywhere**: the MCP calls' `as`, `sj call ... '{"as": ...}'` and `sj run --as NAME`. A script
+  run without `--as` writes as "agent", and your next call then reports that 'agent' changed the song.
+- **A curve only lives in its sections.** Where a section has no curve for a param, the track goes back to its own
+  setting; you never need reset points at the start of the next section.
+- **Exports hold the true peak under -1 dBTP** (between samples too, so MP3 encoding does not clip). A master
+  `limit` block's ceiling is a sample peak; the export's limiter does the last decibel.
 
 ## 10. Reporting
 

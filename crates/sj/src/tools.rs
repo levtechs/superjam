@@ -410,7 +410,44 @@ fn human_news(ctx: &Ctx, who: &str) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    Some(format!("Since your last call, the human (or another agent):\n{}", lines.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")))
+    let since = std::fs::metadata(seen_path(ctx, who)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let others = authors_since(&ctx.session.dir.join("log.jsonl"), since, who);
+    let head = if others.is_empty() {
+        "the person in the window (or another agent)".to_string()
+    } else {
+        let names: Vec<String> = others.iter().map(|b| if b == "human" { "the person in the window".to_string() } else { format!("'{b}'") }).collect();
+        names.join(" and ")
+    };
+    let hint = if !others.is_empty() && others.iter().all(|b| b != "human") {
+        format!("\n(If that was you under another name, pass the same `as` (\"{who}\") everywhere, `sj run --as {who}` too.)")
+    } else {
+        String::new()
+    };
+    Some(format!("Since your last call, {head}:\n{}{hint}", lines.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")))
+}
+
+/// Who made changes (calls that did not fail) after `since` (ms), other than `who`, from the project's log, in
+/// the order they first appear.
+fn authors_since(log: &std::path::Path, since: u64, who: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(log) else { return vec![] };
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["t"].as_u64().unwrap_or(0) <= since {
+            break;
+        }
+        if v["error"].as_bool() == Some(true) || (v.get("call").is_none() && v.get("window").is_none()) {
+            continue;
+        }
+        if let Some(b) = v["by"].as_str()
+            && b != who
+            && !out.iter().any(|o| o == b)
+        {
+            out.push(b.to_string());
+        }
+    }
+    out.reverse();
+    out
 }
 
 // ---------------------------------------------------------------- reading
