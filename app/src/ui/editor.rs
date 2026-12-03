@@ -13,6 +13,41 @@ const TPQ: i64 = song::TPQ as i64;
 const KEYS_W: f32 = 84.0;
 const VEL_H: f32 = 44.0;
 const CURVE_H: f32 = 54.0;
+/// Row heights Option + pinch goes between.
+const ROW_MIN: f32 = 8.0;
+const ROW_MAX: f32 = 36.0;
+
+fn is_black(p: u8) -> bool {
+    matches!(p % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+/// One piano key in the row of note `n`: white keys run the full width and meet where a real keyboard's do (between
+/// E and F, and B and C, on the row's edge; elsewhere half-way under the black key); black keys are shorter and dark.
+/// Every C has its name, and so does the key under the pointer. `on`: a note on it is sounding or selected.
+fn piano_key(p: &egui::Painter, r: Rect, n: u8, on: bool, hover: bool, colour: Color32) {
+    let lit = |base: Color32| if on { crate::widgets::dim(colour, 1.0) } else if hover { base.lerp_to_gamma(Color32::from_rgb(150, 170, 200), 0.35) } else { base };
+    let edge = Color32::from_gray(120);
+    let black_w = r.width() * 0.6;
+    if is_black(n) {
+        // The white keys either side reach into this row; the black key sits on top of them.
+        p.rect_filled(r, 0.0, Color32::from_gray(228));
+        p.line_segment([pos2(r.left() + black_w, r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, edge));
+        let k = Rect::from_min_max(r.min + vec2(0.0, 0.5), pos2(r.left() + black_w, r.bottom() - 0.5));
+        p.rect_filled(k, egui::CornerRadius { nw: 0, sw: 0, ne: 2, se: 2 }, if on { crate::widgets::dim(colour, 1.0) } else if hover { Color32::from_gray(70) } else { Color32::from_gray(24) });
+    } else {
+        p.rect_filled(r, 0.0, lit(Color32::from_gray(228)));
+        // E/F and B/C meet on the row edge.
+        if matches!(n % 12, 4 | 11) {
+            p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, edge));
+        }
+    }
+    if n % 12 == 0 || hover {
+        let name = song::theory::key_name(n);
+        let ink = if on { Color32::WHITE } else { Color32::from_gray(40) };
+        let size = (r.height() * 0.72).clamp(8.0, 12.0);
+        p.text(pos2(r.right() - 4.0, r.center().y), egui::Align2::RIGHT_CENTER, name, egui::FontId::proportional(size), ink);
+    }
+}
 
 pub const SNAPS: [(&str, i64); 6] = [("1 beat", TPQ), ("1/8", TPQ / 2), ("1/16", TPQ / 4), ("1/32", TPQ / 8), ("triplet 1/8", TPQ / 3), ("off", 1)];
 
@@ -33,8 +68,16 @@ pub struct Editor {
     /// The notes clip being edited.
     clip: String,
     snap: i64,
-    /// Width of one beat on screen.
-    zoom: f32,
+    /// Width of one beat on screen; 0 fits the whole part to the panel.
+    px_beat: f32,
+    /// The tick at the left edge of the grid.
+    left_t: f32,
+    /// Height of one row; 0 is the starting height.
+    row_h: f32,
+    /// How far the rows are scrolled down, on screen.
+    scroll_y: f32,
+    /// Once, when opened: the piano key to put in the middle of the rows.
+    centre: Option<u8>,
     /// The song version the working copy was read from.
     rev: u64,
     loaded: bool,
@@ -43,7 +86,7 @@ pub struct Editor {
     curves: Vec<Curve>,
     selected: Option<usize>,
     drag: Option<Drag>,
-    /// Lowest and highest piano key shown.
+    /// Lowest and highest piano key there are rows for (a piano's, wider when notes are outside it).
     lo: u8,
     hi: u8,
     new_row: String,
@@ -53,8 +96,6 @@ pub struct Editor {
     more: bool,
     /// The path typed in a row's "Use a sound file" menu.
     file_path: String,
-    /// Where the grid should scroll to once, in ticks: the first note when the editor opens.
-    scroll_to: Option<i64>,
     /// Just opened: the Editor panel should come to the front.
     pub fresh: bool,
     /// The band's own drums in this part (the jam's groove), not a track.
@@ -73,7 +114,11 @@ impl Editor {
             section: section.into(),
             clip: String::new(),
             snap: TPQ / 4,
-            zoom: 64.0,
+            px_beat: 0.0,
+            left_t: 0.0,
+            row_h: 0.0,
+            scroll_y: 0.0,
+            centre: None,
             rev: 0,
             loaded: false,
             notes: vec![],
@@ -81,13 +126,12 @@ impl Editor {
             curves: vec![],
             selected: None,
             drag: None,
-            lo: 48,
-            hi: 84,
+            lo: 21,
+            hi: 108,
             new_row: String::new(),
             used: vec![],
             more: false,
             file_path: String::new(),
-            scroll_to: None,
             fresh: true,
             band_drums: false,
             hovered: false,
@@ -114,16 +158,17 @@ impl Editor {
         self.audio = clips.iter().filter_map(|c| if let Clip::Audio(a) = c { Some(a.clone()) } else { None }).collect();
         self.curves = t.curves.get(&self.section).cloned().unwrap_or_default();
         if !self.loaded {
-            // A part whose notes start late (bar 9 of 16) opens where they are, not on empty bars.
-            let first = self.notes.iter().map(|n| n.at).chain(self.audio.iter().map(|a| a.at)).min().unwrap_or(0);
-            self.scroll_to = (first >= TPQ * 4).then_some(first);
+            // The whole part fits the width; the rows open around the notes (middle C when there are none).
             let (lo, hi) = self.notes.iter().fold((127u8, 0u8), |m, n| match n.key {
                 Key::Pitch(k) => (m.0.min(k), m.1.max(k)),
                 _ => m,
             });
-            if lo <= hi {
-                self.lo = lo.saturating_sub(7).max(12);
-                self.hi = (hi + 7).min(115).max(self.lo + 24);
+            self.centre = Some(if lo <= hi { ((lo as u16 + hi as u16) / 2) as u8 } else { 60 });
+        }
+        for n in &self.notes {
+            if let Key::Pitch(k) = n.key {
+                self.lo = self.lo.min(k);
+                self.hi = self.hi.max(k);
             }
         }
         self.selected = self.selected.filter(|i| *i < self.notes.len());
@@ -273,7 +318,7 @@ impl St {
         ed.drawn = true;
         ed.hovered = ui.rect_contains_pointer(ui.max_rect());
         if ed.band_drums {
-            self.editor_band_drums(ui, &ed);
+            egui::ScrollArea::both().id_salt("editor-band-drums").auto_shrink([false, false]).show(ui, |ui| self.editor_band_drums(ui, &ed));
             self.tracks_ui.editor = Some(ed);
             return;
         }
@@ -346,7 +391,7 @@ impl St {
         } else {
             (vec![], 0)
         };
-        // The top line: which notes, snap, zoom, more keys.
+        // The top line: which notes, snap, the kit's other rows; a hint while there is nothing yet.
         ui.horizontal(|ui| {
             let ids: Vec<String> = t.parts.get(&ed.section).map(|c| c.iter().filter(|c| matches!(c, Clip::Notes(_))).map(|c| c.id().to_string()).collect()).unwrap_or_default();
             if ids.len() > 1 || (!ids.is_empty() && !ids.contains(&ed.clip)) {
@@ -367,16 +412,7 @@ impl St {
                     ui.selectable_value(&mut ed.snap, v, w);
                 }
             });
-            ui.label("Zoom");
-            ui.add(egui::Slider::new(&mut ed.zoom, 16.0..=240.0).show_value(false));
-            if !is_kit {
-                if ui.small_button("Lower keys").clicked() {
-                    ed.lo = ed.lo.saturating_sub(12).max(0);
-                }
-                if ui.small_button("Higher keys").clicked() {
-                    ed.hi = (ed.hi + 12).min(127);
-                }
-            } else if hidden > 0 || ed.more {
+            if is_kit && (hidden > 0 || ed.more) {
                 let label = if ed.more { "Fewer sounds".to_string() } else { format!("More sounds ({hidden})") };
                 if ui.small_button(label).on_hover_text("The kit's other sounds, as more rows.").clicked() {
                     ed.more = !ed.more;
@@ -385,7 +421,9 @@ impl St {
                     ui.add(egui::TextEdit::singleline(&mut ed.new_row).hint_text("another row").desired_width(80.0));
                 }
             }
-            ui.label(RichText::new("Click to add a note, drag to move it, drag its end to make it longer, right-click to remove it.").weak().small());
+            if ed.notes.is_empty() && ed.audio.is_empty() {
+                ui.label(RichText::new("Click in the grid to add a note. Drag it to move it, drag its end to make it longer, right-click to remove it.").weak().small());
+            }
         });
         let mut rows: Vec<Key> = if is_kit {
             let mut r = kit_shown;
@@ -400,9 +438,6 @@ impl St {
         if rows.is_empty() {
             rows.push(Key::Pitch(60));
         }
-        let ticks = sec.ticks().max(TPQ);
-        let px_tick = ed.zoom / TPQ as f32;
-        let grid_w = ticks as f32 * px_tick;
         let mut commit_notes = false;
         let mut commit_curve: Option<usize> = None;
         let mut commit_audio: Option<usize> = None;
@@ -418,56 +453,126 @@ impl St {
         // A sound file for a row (from its menu), and what a file dropped now would go to.
         let mut file_act: Option<(super::tracks::FileTo, String)> = None;
         let mut drop_to: Option<super::tracks::FileTo> = None;
-        // Room is kept under the grid for a recording's settings and the "make a setting move" line.
-        let grid_max = (ui.available_height() - if ed.audio.is_empty() { 40.0 } else { 80.0 }).max(160.0);
-        // Rows shrink (down to a limit) so the "how hard" strip and the setting lanes stay in view.
-        let below = VEL_H + ed.curves.len() as f32 * CURVE_H + if ed.audio.is_empty() { 0.0 } else { 30.0 } + 24.0;
-        let fit = (grid_max - below) / rows.len() as f32;
-        let row_h = if is_kit { fit.clamp(15.0, 22.0) } else { fit.clamp(9.0, 13.0) };
-        let mut area = egui::ScrollArea::both().id_salt(("editor-grid", &ed.track, &ed.section)).auto_shrink([false, true]).max_height(grid_max);
-        if let Some(at) = ed.scroll_to.take() {
-            // Lands a bar before the first note, so the start of the phrase is in view.
-            let bar = sec.bar_ticks().max(TPQ);
-            area = area.horizontal_scroll_offset(((at / bar - 1).max(0) * bar) as f32 * px_tick);
+        // The grid takes the panel's room; under it, the "how hard" strip, recordings and setting lanes, then one
+        // line for a recording's settings and "make a setting move". The names on the left never scroll.
+        let curves_h = ed.curves.len() as f32 * CURVE_H;
+        let audio_h = if ed.audio.is_empty() { 0.0 } else { 30.0 };
+        let footer = 34.0 + if ed.audio.is_empty() { 0.0 } else { 40.0 * ed.audio.len() as f32 };
+        let below = VEL_H + audio_h + curves_h + 8.0;
+        let total_h = (ui.available_height() - footer).max(below + 120.0);
+        let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width().max(KEYS_W + 80.0), total_h), Sense::hover());
+        let lanes_l = outer.left() + KEYS_W;
+        let nv = Rect::from_min_max(pos2(lanes_l, outer.top()), pos2(outer.right(), outer.bottom() - below));
+        let ticks = sec.ticks().max(TPQ);
+        let lanes_w = (outer.right() - lanes_l - 2.0).max(40.0);
+        let fit = lanes_w / ticks as f32;
+        let mut px_tick = if ed.px_beat <= 0.0 { fit } else { (ed.px_beat / TPQ as f32).max(fit) };
+        let mut row_h = if ed.row_h > 0.0 {
+            ed.row_h
+        } else if is_kit {
+            (nv.height() / rows.len() as f32).clamp(16.0, 26.0)
+        } else {
+            16.0
+        };
+        // Pinch or Cmd + wheel: wider or narrower beats. Option + pinch or Option + wheel: taller or shorter rows.
+        // Swiping moves around.
+        if ui.rect_contains_pointer(outer) {
+            let (zoom, scroll, alt, at) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.alt, i.pointer.hover_pos()));
+            let at = at.unwrap_or(nv.center());
+            if alt {
+                let f = zoom * (scroll.y * 0.01).exp();
+                if (f - 1.0).abs() > 1e-4 {
+                    let y = (at.y - nv.top()).clamp(0.0, nv.height());
+                    let row_at = (y + ed.scroll_y) / row_h;
+                    row_h = (row_h * f).clamp(ROW_MIN, ROW_MAX);
+                    ed.row_h = row_h;
+                    ed.scroll_y = row_at * row_h - y;
+                }
+            } else {
+                if (zoom - 1.0).abs() > 1e-4 {
+                    let x = (at.x - lanes_l).max(0.0);
+                    let t_at = ed.left_t + x / px_tick;
+                    px_tick = (px_tick * zoom).clamp(fit, 600.0 / TPQ as f32 * 4.0);
+                    ed.left_t = t_at - x / px_tick;
+                    ed.px_beat = if px_tick <= fit * 1.0005 { 0.0 } else { px_tick * TPQ as f32 };
+                }
+                ed.left_t -= scroll.x / px_tick;
+                ed.scroll_y -= scroll.y;
+            }
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
         }
-        let follow = self.playing;
-        area.show(ui, |ui| {
-            let curves_h = ed.curves.len() as f32 * CURVE_H;
-            let audio_h = if ed.audio.is_empty() { 0.0 } else { 30.0 };
-            let total_h = rows.len() as f32 * row_h + VEL_H + audio_h + curves_h + 8.0;
-            let (outer, _) = ui.allocate_exact_size(vec2(KEYS_W + grid_w + 4.0, total_h), Sense::hover());
-            let grid = Rect::from_min_size(outer.min + vec2(KEYS_W, 0.0), vec2(grid_w, rows.len() as f32 * row_h));
-            let vel = Rect::from_min_size(grid.left_bottom() + vec2(0.0, 4.0), vec2(grid_w, VEL_H - 4.0));
+        if let Some(c) = ed.centre.take() {
+            let i = rows.iter().position(|k| *k == Key::Pitch(c)).unwrap_or(0) as f32;
+            ed.scroll_y = (i + 0.5) * row_h - nv.height() / 2.0;
+        }
+        let visible_t = lanes_w / px_tick;
+        // While it plays, the grid turns the page when the playhead reaches its edge.
+        if let Some(pt) = play_tick
+            && self.playing
+            && ed.drag.is_none()
+            && (pt as f32 >= ed.left_t + visible_t * 0.97 || (pt as f32) < ed.left_t)
+        {
+            ed.left_t = pt as f32 - visible_t * 0.1;
+        }
+        ed.left_t = ed.left_t.clamp(0.0, (ticks as f32 - visible_t).max(0.0));
+        ed.scroll_y = ed.scroll_y.clamp(0.0, (rows.len() as f32 * row_h - nv.height()).max(0.0));
+        let grid_w = ticks as f32 * px_tick;
+        {
+            let grid = Rect::from_min_size(pos2(lanes_l - ed.left_t * px_tick, nv.top() - ed.scroll_y), vec2(grid_w, rows.len() as f32 * row_h));
+            let vel = Rect::from_min_size(pos2(grid.left(), nv.bottom() + 4.0), vec2(grid_w, VEL_H - 4.0));
             let audio_r = Rect::from_min_size(vel.left_bottom() + vec2(0.0, 4.0), vec2(grid_w, audio_h - 4.0));
             let x_of = |tick: i64| grid.left() + tick as f32 * px_tick;
             let tick_of = |x: f32| ((x - grid.left()) / px_tick).round() as i64;
-            let p = ui.painter().clone();
+            let lanes = Rect::from_min_max(pos2(lanes_l, outer.top()), outer.max);
+            // Everything that moves with time is cut at the names; the notes also at the "how hard" strip.
+            let p = ui.painter().with_clip_rect(lanes.intersect(ui.clip_rect()));
+            let pg = ui.painter().with_clip_rect(nv.intersect(ui.clip_rect()));
+            let gutter = Rect::from_min_max(outer.min, pos2(lanes_l, outer.bottom()));
+            let pk = ui.painter().with_clip_rect(gutter.intersect(ui.clip_rect()));
+            let pkeys = ui.painter().with_clip_rect(Rect::from_x_y_ranges(gutter.x_range(), nv.y_range()).intersect(ui.clip_rect()));
             let v = ui.visuals().clone();
-            // The names stay at the left edge while the grid scrolls under them (painted after the notes).
-            let kx = ui.clip_rect().left().max(outer.left());
-            let mut key_shapes: Vec<egui::Shape> = Vec::new();
+            let kx = outer.left();
+            let visible_rows = |i: usize| {
+                let top = grid.top() + i as f32 * row_h;
+                top + row_h > nv.top() && top < nv.bottom()
+            };
+            // Keys lit: under the selected or held note, and under notes sounding at the playhead.
+            let mut lit: Vec<Key> = ed.selected.and_then(|i| ed.notes.get(i)).map(|n| n.key.clone()).into_iter().collect();
+            if let Some(pt) = play_tick.filter(|_| self.playing) {
+                lit.extend(ed.notes.iter().filter(|n| n.at <= pt && pt < n.at + n.len).map(|n| n.key.clone()));
+            }
+            let hover = ui.input(|i| i.pointer.hover_pos());
             // Rows and their names.
             for (i, k) in rows.iter().enumerate() {
+                if !visible_rows(i) {
+                    continue;
+                }
                 let r = Rect::from_min_size(pos2(grid.left(), grid.top() + i as f32 * row_h), vec2(grid_w, row_h));
-                let black = matches!(k, Key::Pitch(p) if matches!(p % 12, 1 | 3 | 6 | 8 | 10));
-                p.rect_filled(r, 0.0, if black { v.extreme_bg_color.gamma_multiply(0.75) } else { v.extreme_bg_color });
-                p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(0.5, v.faint_bg_color));
+                let black = matches!(k, Key::Pitch(p) if is_black(*p));
+                pg.rect_filled(r, 0.0, if black { v.extreme_bg_color.gamma_multiply(0.75) } else { v.extreme_bg_color });
+                let c_line = matches!(k, Key::Pitch(p) if p % 12 == 0);
+                pg.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(if c_line { 1.0 } else { 0.5 }, if c_line { Color32::from_gray(70) } else { v.faint_bg_color }));
                 let kr = Rect::from_min_size(pos2(kx, r.top()), vec2(KEYS_W - 2.0, row_h));
-                key_shapes.push(egui::Shape::rect_filled(kr, 0.0, if black { Color32::from_gray(30) } else { Color32::from_gray(52) }));
-                let show = is_kit || matches!(k, Key::Pitch(p) if p % 12 == 0) || row_h > 16.0;
-                if show {
-                    key_shapes.push(ui.fonts_mut(|f| egui::Shape::text(f, kr.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, k.label(), egui::FontId::proportional(10.0), v.text_color())));
+                let on = lit.contains(k);
+                let hovered = hover.is_some_and(|h| kr.contains(h) && nv.y_range().contains(h.y));
+                match k {
+                    Key::Pitch(n) => piano_key(&pkeys, kr, *n, on, hovered, colour),
+                    Key::Row(_) => {
+                        let bg = if on { crate::widgets::dim(colour, 0.6) } else if hovered { Color32::from_gray(64) } else { Color32::from_gray(48) };
+                        pkeys.rect_filled(kr.shrink2(vec2(0.0, 0.5)), 2.0, bg);
+                        pkeys.text(kr.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, k.label(), egui::FontId::proportional(11.0), v.text_color());
+                    }
                 }
                 // The row's name: right-click for a sound file of its own; a file dropped on it goes there.
                 let to = match k {
                     Key::Row(r) => super::tracks::FileTo::Row(r.clone()),
                     Key::Pitch(n) => super::tracks::FileTo::Zone(Some(*n)),
                 };
-                let kresp = ui.interact(kr, ui.id().with(("editor-key", i)), Sense::click());
+                let kresp = ui.interact(kr.intersect(Rect::from_x_y_ranges(gutter.x_range(), nv.y_range())), ui.id().with(("editor-key", i)), Sense::click());
                 if kresp.clicked() {
                     hear = Some((k.clone(), 100, TPQ));
                 }
-                if ui.rect_contains_pointer(kr) {
+                if kresp.hovered() {
                     drop_to = Some(to.clone());
                 }
                 egui::Popup::context_menu(&kresp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
@@ -492,15 +597,17 @@ impl St {
                     });
                 });
             }
+            // Where the rows run out (a short kit), the gutter stays plain.
+            pk.line_segment([pos2(lanes_l - 1.0, nv.top()), pos2(lanes_l - 1.0, nv.bottom())], Stroke::new(1.0, Color32::from_gray(20)));
             // Beats and bars.
             let bar = sec.bar_ticks().max(1);
             let mut tk = 0;
             while tk <= ticks {
                 let strong = tk % bar == 0;
                 let x = x_of(tk);
-                p.line_segment([pos2(x, grid.top()), pos2(x, vel.bottom())], Stroke::new(if strong { 1.2 } else { 0.5 }, if strong { Color32::from_gray(110) } else { Color32::from_gray(60) }));
+                p.line_segment([pos2(x, nv.top()), pos2(x, vel.bottom())], Stroke::new(if strong { 1.2 } else { 0.5 }, if strong { Color32::from_gray(110) } else { Color32::from_gray(60) }));
                 if strong {
-                    p.text(pos2(x + 2.0, grid.top()), egui::Align2::LEFT_TOP, format!("{}", tk / bar + 1), egui::FontId::proportional(9.0), v.weak_text_color());
+                    p.text(pos2(x + 2.0, nv.top()), egui::Align2::LEFT_TOP, format!("{}", tk / bar + 1), egui::FontId::proportional(9.0), v.weak_text_color());
                 }
                 tk += TPQ;
             }
@@ -509,9 +616,9 @@ impl St {
             for (i, n) in ed.notes.iter().enumerate() {
                 if let Some(r) = note_rect(n) {
                     let a = 0.45 + 0.55 * n.vel as f32 / 127.0;
-                    p.rect_filled(r, 2.0, crate::widgets::dim(colour, a));
+                    pg.rect_filled(r, 2.0, crate::widgets::dim(colour, a));
                     if ed.selected == Some(i) {
-                        p.rect_stroke(r, 2.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+                        pg.rect_stroke(r, 2.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
                     }
                 }
                 let x = x_of(n.at);
@@ -520,20 +627,14 @@ impl St {
             }
             if let Some(pt) = play_tick {
                 let x = x_of(pt);
-                p.line_segment([pos2(x, grid.top()), pos2(x, vel.bottom())], Stroke::new(1.5, Color32::WHITE));
-                // While it plays, the grid turns the page when the playhead reaches its edge.
-                let clip = ui.clip_rect();
-                if follow && ed.drag.is_none() && (x > clip.right() - 8.0 || x < clip.left() + 60.0) {
-                    ui.scroll_to_rect(Rect::from_x_y_ranges(x - 60.0..=x - 59.0, grid.top()..=grid.top() + 1.0), Some(egui::Align::Min));
-                }
+                p.line_segment([pos2(x, nv.top()), pos2(x, vel.bottom())], Stroke::new(1.5, Color32::WHITE));
             }
-            p.extend(key_shapes);
             p.rect_stroke(vel, 0.0, Stroke::new(0.5, Color32::from_gray(70)), egui::StrokeKind::Inside);
-            p.text(pos2(kx + 4.0, vel.center().y), egui::Align2::LEFT_CENTER, "How hard", egui::FontId::proportional(10.0), v.weak_text_color());
+            pk.text(pos2(kx + 4.0, vel.center().y), egui::Align2::LEFT_CENTER, "How hard", egui::FontId::proportional(10.0), v.weak_text_color());
 
             // The grid: add, move, lengthen, remove.
             // Not under the names: a right-click there is the row's menu, not "remove this note".
-            let hit = Rect::from_min_max(pos2(grid.left().max(kx + KEYS_W), grid.top()), grid.max);
+            let hit = grid.intersect(nv);
             let resp = ui.interact(hit, ui.id().with("editor-notes"), Sense::click_and_drag());
             let hit = |pos: Pos2, notes: &[Note]| notes.iter().enumerate().rev().find(|(_, n)| note_rect(n).is_some_and(|r| r.expand(1.0).contains(pos))).map(|(i, _)| i);
             // Where the press began: by the time a drag starts the pointer has already left a short note.
@@ -624,7 +725,7 @@ impl St {
             }
 
             // The velocity strip: drag a note's line up or down.
-            let vresp = ui.interact(vel, ui.id().with("editor-vel"), Sense::click_and_drag());
+            let vresp = ui.interact(vel.intersect(lanes), ui.id().with("editor-vel"), Sense::click_and_drag());
             let near = |x: f32, notes: &[Note], sel: Option<usize>| {
                 if let Some(s) = sel.filter(|s| notes.get(*s).is_some_and(|n| (x_of(n.at) - x).abs() < 8.0)) {
                     return Some(s);
@@ -656,12 +757,12 @@ impl St {
 
             // Recordings: blocks to slide along.
             if !ed.audio.is_empty() {
-                p.text(pos2(outer.left() + 4.0, audio_r.center().y), egui::Align2::LEFT_CENTER, "Recordings", egui::FontId::proportional(10.0), v.weak_text_color());
-                let lanes = ed.audio.len().max(1) as f32;
+                pk.text(pos2(outer.left() + 4.0, audio_r.center().y), egui::Align2::LEFT_CENTER, "Recordings", egui::FontId::proportional(10.0), v.weak_text_color());
+                let n_audio = ed.audio.len().max(1) as f32;
                 let mut rects = vec![];
                 for (i, a) in ed.audio.iter().enumerate() {
                     let len = super::tracks::audio_ticks(a, sec, None).max(TPQ / 4);
-                    let h = audio_r.height() / lanes;
+                    let h = audio_r.height() / n_audio;
                     let r = Rect::from_min_max(pos2(x_of(a.at), audio_r.top() + i as f32 * h), pos2(x_of(a.at + len), audio_r.top() + (i + 1) as f32 * h - 1.0));
                     p.rect_filled(r, 2.0, crate::widgets::dim(colour, 0.4));
                     p.rect_stroke(r, 2.0, Stroke::new(1.0, colour), egui::StrokeKind::Inside);
@@ -669,7 +770,7 @@ impl St {
                     p.with_clip_rect(r).text(r.left_center() + vec2(3.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(9.5), v.text_color());
                     rects.push(r);
                 }
-                let aresp = ui.interact(audio_r, ui.id().with("editor-audio"), Sense::click_and_drag());
+                let aresp = ui.interact(audio_r.intersect(lanes), ui.id().with("editor-audio"), Sense::click_and_drag());
                 if aresp.drag_started() {
                     if let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(aresp.interact_pointer_pos()) {
                         if let Some(i) = rects.iter().position(|r| r.contains(pos)) {
@@ -692,7 +793,7 @@ impl St {
             for (ci, cv) in ed.curves.iter_mut().enumerate() {
                 let lane = Rect::from_min_size(pos2(grid.left(), audio_r.bottom() + 4.0 + ci as f32 * CURVE_H), vec2(grid_w, CURVE_H - 6.0));
                 p.rect_filled(lane, 0.0, v.extreme_bg_color);
-                p.text(pos2(outer.left() + 4.0, lane.top() + 2.0), egui::Align2::LEFT_TOP, param_words(&cv.param), egui::FontId::proportional(9.5), v.text_color());
+                pk.text(pos2(outer.left() + 4.0, lane.top() + 2.0), egui::Align2::LEFT_TOP, param_words(&cv.param), egui::FontId::proportional(9.5), v.text_color());
                 let (mut lo, mut hi) = param_range(&cv.param);
                 for v in cv.points.iter().map(|pt| pt.value).chain(cv.lfos.iter().flat_map(|l| [l.lo, l.hi])) {
                     lo = lo.min(v);
@@ -713,9 +814,10 @@ impl St {
                 }
                 if !cv.lfos.is_empty() {
                     // A wobble: read the curve every two pixels.
-                    line = (0..=(lane.width() / 2.0) as usize)
+                    let seen = lane.intersect(lanes);
+                    line = (0..=(seen.width() / 2.0) as usize)
                         .filter_map(|k| {
-                            let x = lane.left() + k as f32 * 2.0;
+                            let x = seen.left() + k as f32 * 2.0;
                             cv.value_at((x - grid.left()) as f64 / px_tick as f64).map(|val| pos2(x, y_of(val)))
                         })
                         .collect();
@@ -724,7 +826,7 @@ impl St {
                 for pt in &cv.points {
                     p.circle_filled(pos2(x_of(pt.at), y_of(pt.value)), 4.0, Color32::WHITE);
                 }
-                let cresp = ui.interact(lane, ui.id().with(("editor-curve", ci)), Sense::click_and_drag()).on_hover_text("Drag a dot to move it, double-click to add one, right-click a dot to remove it, right-click elsewhere to make it wobble in time.");
+                let cresp = ui.interact(lane.intersect(lanes), ui.id().with(("editor-curve", ci)), Sense::click_and_drag()).on_hover_text("Drag a dot to move it, double-click to add one, right-click a dot to remove it, right-click elsewhere to make it wobble in time.");
                 let hit_pt = |pos: Pos2, pts: &[Point]| pts.iter().position(|pt| pos2(x_of(pt.at), y_of(pt.value)).distance(pos) < 7.0);
                 if cresp.drag_started() {
                     if let Some(i) = ui.input(|i| i.pointer.press_origin()).or(cresp.interact_pointer_pos()).and_then(|pos| hit_pt(pos, &cv.points)) {
@@ -779,7 +881,8 @@ impl St {
                     }
                 }
             }
-        });
+        }
+        ed.left_t = ed.left_t.max(0.0);
         // Below the grid: the recordings' settings and adding a moving setting.
         for i in 0..ed.audio.len() {
             if audio_strip(ui, &mut ed.audio[i]) {

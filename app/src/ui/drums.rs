@@ -361,11 +361,6 @@ impl St {
         self.drums.tapped = 0;
     }
 
-    fn section_name(&self, view: &View, id: &str) -> String {
-        let _ = view;
-        crate::builder::part_title(id)
-    }
-
     /// Sends the clicks once they have settled; forgets what was sent once the song has it.
     fn drums_settle(&mut self, dv: &Arc<DrumsView>) {
         // Our change is in once the song has moved on and nothing of ours is under way
