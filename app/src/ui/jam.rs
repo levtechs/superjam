@@ -604,7 +604,10 @@ impl St {
         // Delete (or Backspace) takes out the idea shown in full: the one picked in the list, else the one looping.
         if !view.ideas.is_empty() && !super::typing_now(ui.ctx()) && ui.ui_contains_pointer() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
             let is_idea = |id: &String| view.ideas.iter().any(|i| &i.idea.section == id);
-            let pick = if view.ideas.len() >= 3 { self.jam.focus.clone().filter(is_idea) } else { None }.or_else(|| view.section.clone().filter(is_idea));
+            let list = view.ideas.len() >= 3;
+            let pick = if list { self.jam.focus.clone().filter(is_idea) } else { None }
+                .or_else(|| view.section.clone().filter(is_idea))
+                .or_else(|| if list { view.ideas.last().map(|i| i.idea.section.clone()) } else { None });
             if let Some(id) = pick {
                 self.discard_idea(&id);
             }
@@ -1313,12 +1316,6 @@ impl St {
                 self.idea_details(ui, view, iv);
             });
         });
-        // Right-click anywhere on the card: Loop, Open, Take out.
-        let back = ui.interact(card.response.rect, egui::Id::new(("idea-card", id.as_str())), egui::Sense::click());
-        if back.double_clicked() {
-            self.open_section(&id);
-        }
-        self.idea_menu(&back, &id, looped);
         // A freshly kept idea is brought into view.
         if self.jam.reveal.as_deref() == Some(id.as_str()) {
             self.jam.reveal = None;
