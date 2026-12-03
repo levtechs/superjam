@@ -910,7 +910,7 @@ impl TabViewer for Viewer<'_> {
 
     // The timelines scroll and zoom themselves, with the trackpad.
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
-        if matches!(tab, Tab::Song | Tab::Section(_)) { [false, false] } else { [true, true] }
+        if matches!(tab, Tab::Song | Tab::Section(_) | Tab::Editor) { [false, false] } else { [true, true] }
     }
 
     // Panels stay in the window: a dragged tab moves, it does not tear off.

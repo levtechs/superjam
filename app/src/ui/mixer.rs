@@ -16,6 +16,10 @@ const PAN: f32 = 46.0;
 const GAP: f32 = 4.0;
 /// The three menus (Sends, Duck, Effects) when there is no room to show them in a row.
 const MENUS: f32 = 150.0;
+/// One "More" menu holding sends, ducking and effects, when even three menus leave the fader too short.
+const MORE: f32 = 52.0;
+/// The least a fader keeps before its sends, ducking and effects fold into one menu.
+const FADER_LEAST: f32 = 130.0;
 /// The level fader never gets narrower than this to make room for sends in a row.
 const FADER_ROOM: f32 = 220.0;
 /// A fader longer than this is no easier to set; the rest of a wide panel stays empty on the right.
@@ -30,6 +34,8 @@ struct Cols {
     fader: f32,
     extra: f32,
     inline: bool,
+    /// Sends, ducking and effects are one "More" menu (a narrow panel).
+    one: bool,
     /// The ducking button's width in a row, the same on every track so the effects after it line up.
     duck: f32,
 }
@@ -40,14 +46,17 @@ impl Cols {
         let name = (width * 0.2).clamp(64.0, 140.0);
         let fixed = name + 2.0 * BTN + PAN + 5.0 * GAP;
         let inline = inline_need > 0.0 && width - fixed - inline_need >= FADER_ROOM;
+        let one = inline_need > 0.0 && !inline && width - fixed - MENUS < FADER_LEAST;
         let extra = if inline_need <= 0.0 {
             0.0
         } else if inline {
             inline_need
+        } else if one {
+            MORE
         } else {
             MENUS
         };
-        Cols { name, fader: (width - fixed - extra).clamp(60.0, FADER_MAX), extra, inline, duck }
+        Cols { name, fader: (width - fixed - extra).clamp(60.0, FADER_MAX), extra, inline, one, duck }
     }
 }
 
@@ -73,8 +82,9 @@ fn row(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
 }
 
 /// A fader that fills its cell, the value after it in dB.
+/// Too narrow for both: the fader fills the cell and its value is left out (the cell cuts it off).
 fn fader_width(ui: &mut Ui, w: f32) {
-    ui.spacing_mut().slider_width = (w - 64.0).max(30.0);
+    ui.spacing_mut().slider_width = if w < 120.0 { (w - 4.0).max(30.0) } else { w - 64.0 };
 }
 
 /// A track's or bus's level: answers once, when the person lets go.
@@ -476,8 +486,10 @@ fn bus_row(ui: &mut Ui, c: Cols, b: &Bus, act: &mut Act) {
                         flip(ui, fi, false);
                     }
                 } else {
-                    blank(ui, button_w(ui, "Sends") + button_w(ui, "Duck") + GAP);
-                    ui.menu_button("Effects", |ui| {
+                    if !c.one {
+                        blank(ui, button_w(ui, "Sends") + button_w(ui, "Duck") + GAP);
+                    }
+                    ui.menu_button(if c.one { "More" } else { "Effects" }, |ui| {
                         for fi in 0..b.fx.len() {
                             flip(ui, fi, true);
                         }
@@ -573,8 +585,52 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
         }
         return;
     }
-    // Three menus, each lit when it holds something.
+    // Three menus, each lit when it holds something (or, narrow, one "More" menu holding the three).
     let sends_on = tv.buses.iter().filter(|b| t.sends.contains_key(&b.name)).count();
+    let fx_on = t.fx.iter().filter(|f| !f.bypass).count();
+    if c.one {
+        let lit = sends_on > 0 || t.duck.is_some() || fx_on > 0;
+        menu_lit(ui, "More", lit, |ui| {
+            if !tv.buses.is_empty() {
+                ui.label(RichText::new("Sends").small().weak());
+                for b in &tv.buses {
+                    let now = t.sends.get(&b.name).copied();
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut now.is_some(), &b.name).clicked() {
+                            *act = toggle_send(&b.name, now.is_none());
+                        }
+                        if let Some(db) = now {
+                            if let Some(a) = send_amount(ui, &b.name, db) {
+                                *act = Some(a);
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+            }
+            if tv.tracks.len() > 1 || t.duck.is_some() {
+                ui.menu_button(duck_text(tv, t), |ui| {
+                    if let Some(a) = duck_menu(ui) {
+                        *act = Some(a);
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text(duck_tip);
+            }
+            if !t.fx.is_empty() {
+                ui.separator();
+                for (fi, f) in t.fx.iter().enumerate() {
+                    let name = fx_name(f);
+                    if ui.checkbox(&mut !f.bypass, &name).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {
+                        *act = flip_fx(fi);
+                    }
+                }
+            }
+        })
+        .on_hover_text("Sends, ducking and effects.");
+        return;
+    }
     if tv.buses.is_empty() {
         blank(ui, button_w(ui, "Sends"));
     } else {
@@ -608,8 +664,7 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
         blank(ui, button_w(ui, "Duck"));
     }
     if !t.fx.is_empty() {
-        let on = t.fx.iter().filter(|f| !f.bypass).count();
-        menu_lit(ui, "Effects", on > 0, |ui| {
+        menu_lit(ui, "Effects", fx_on > 0, |ui| {
             for (fi, f) in t.fx.iter().enumerate() {
                 let name = fx_name(f);
                 if ui.checkbox(&mut !f.bypass, &name).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {
@@ -657,6 +712,8 @@ mod tests {
             }
         }
         assert!(!Cols::new(500.0, 300.0, 80.0).inline);
+        assert!(!Cols::new(500.0, 300.0, 80.0).one);
+        assert!(Cols::new(300.0, 300.0, 80.0).one);
         assert!(Cols::new(1400.0, 300.0, 80.0).inline);
     }
 }

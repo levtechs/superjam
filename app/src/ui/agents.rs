@@ -137,7 +137,7 @@ impl St {
                 }
             }
             // One line each, newest first: who, what (cut to fit; all of it on hover), when.
-            let who_w = (ui.available_width() * 0.18).clamp(40.0, 110.0);
+            let who_w = (ui.available_width() * 0.14).clamp(36.0, 80.0);
             for l in self.activity.iter().filter(|l| show || !l.bad) {
                 let who = if l.by == "human" { "you" } else { l.by.as_str() };
                 let ago = widgets::ago(l.t_ms);

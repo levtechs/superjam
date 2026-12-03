@@ -11,7 +11,7 @@ impl St {
             });
             return;
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             self.add_menu(ui, &view);
             if view.chains.iter().any(|c| !c.blocks.is_empty()) || self.dry {
                 ui.separator();
@@ -137,7 +137,7 @@ impl St {
         let frame = egui::Frame::new().fill(ui.visuals().faint_bg_color).stroke(stroke).corner_radius(8).inner_margin(egui::Margin::same(10));
         let mut remove = false;
         let shown = frame.show(ui, |ui| { ui.vertical(|ui| {
-            ui.set_width(232.0);
+            ui.set_width((ui.available_width() - 26.0).clamp(150.0, 232.0));
             ui.horizontal(|ui| {
                 // The name is the handle: drag it onto another card to move the block there; right-click for Remove.
                 let name = ui.add(egui::Label::new(RichText::new(&block.name).strong().size(14.5).color(if live { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() })).truncate().sense(egui::Sense::click_and_drag()));
@@ -218,7 +218,8 @@ impl St {
                     ui.label(RichText::new(&opt.spec.label).small()).on_hover_text(hint);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if opt.spec.choices.is_empty() {
-                            ui.spacing_mut().slider_width = 96.0;
+                            // Shorter on a narrow card, so the label before it is never covered.
+                            ui.spacing_mut().slider_width = (ui.available_width() - 48.0).clamp(40.0, 96.0);
                             ui.add_sized([36.0, ui.spacing().interact_size.y], egui::Label::new(RichText::new(format!("{along}%")).small().weak())).on_hover_text(format!("Exactly {exact}{unit}"));
                             let s = egui::Slider::new(&mut val, opt.min..=opt.max).show_value(false);
                             let r = ui.add(s).on_hover_text(format!("Exactly {exact}{unit}"));
