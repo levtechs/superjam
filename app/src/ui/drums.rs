@@ -151,8 +151,6 @@ fn about_found(f: &Found) -> String {
 /// What the panel remembers between frames.
 #[derive(Default)]
 pub struct DrumsSt {
-    /// "Drums only" is on: the loop and solo that were in place before, to put back.
-    pub solo_prev: Option<(Option<String>, Option<String>)>,
     /// Clicked or tapped, not sent yet.
     pub pending: Vec<Change>,
     last_click: Option<Instant>,
@@ -268,14 +266,12 @@ impl St {
             self.drums_tap_end(&dv);
         }
         self.drums_tap(ui, &view, &dv);
-        let name = self.section_name(&view, &dv.section);
         // Remember which recorded groove a written beat grew from, to say so.
         if dv.part.groove.is_some() {
             self.drums.origin.insert(dv.section.clone(), dv.about.clone());
         }
         let about = header(&dv, self.drums.origin.get(&dv.section).map(|s| s.as_str()));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Drums of {name}")).strong());
             ui.label(RichText::new(about).weak()).on_hover_text("Hits the drummer recorded keep their exact timing and loudness. Hits you add are played the way that drummer would.");
         });
         if let Some(p) = &dv.problem {
@@ -301,33 +297,6 @@ impl St {
                 }
             } else if !tap && self.drums.tap {
                 self.drums_tap_end(&dv);
-            }
-            let only = self.drums.solo_prev.is_some() && view.solo.as_deref() == Some("drums");
-            if !only && self.drums.solo_prev.is_some() {
-                // Solo was changed elsewhere: "Drums only" is over.
-                self.drums.solo_prev = None;
-            }
-            let b = egui::Button::new(if only { "Hear the band again" } else { "Play drums only" }).selected(only);
-            if ui.add(b).on_hover_text("Loops this part and plays only its drums, so you can hear the beat on its own. Click again to hear the whole band.").clicked() {
-                if only {
-                    let (lp, solo) = self.drums.solo_prev.take().unwrap_or((None, None));
-                    self.set_solo(solo.as_deref().unwrap_or(""));
-                    if lp != view.section {
-                        self.select(lp);
-                    }
-                    self.say("The whole band plays again.", false);
-                } else {
-                    self.drums.solo_prev = Some((view.section.clone(), view.solo.clone()));
-                    if view.section.as_deref() != Some(dv.section.as_str()) {
-                        self.select(Some(dv.section.clone()));
-                    }
-                    self.set_solo("drums");
-                    if !self.playing {
-                        self.toggle_play();
-                    }
-                    let name = self.section_name(&view, &dv.section);
-                    self.say(&format!("Only the drums of {name} play, looping. Click \"Hear the band again\" for everyone."), false);
-                }
             }
             for (k, what) in [("F", "kick"), ("J", "snare"), ("H", "hi-hat")] {
                 let key = RichText::new(format!(" {k} ")).monospace().strong();
@@ -566,7 +535,6 @@ impl St {
                         self.drums.page_set = Some(Instant::now());
                     }
                 }
-                ui.label(RichText::new("(a wider panel shows every bar at once; while playing, this follows the playhead)").weak().small());
             });
         } else {
             self.drums.page = 0;

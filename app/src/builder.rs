@@ -1604,11 +1604,19 @@ impl Builder {
     /// Writes the song through its blocks to a sound file, at a steady loudness.
     fn export(&mut self, path: &std::path::Path, everything: bool) -> anyhow::Result<String> {
         let dir = self.ctx.session.dir.clone();
-        let song = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song yet: keep an idea first"))?;
+        let mut song = song::store::load(&dir)?.ok_or_else(|| anyhow::anyhow!("there is no song yet: keep an idea first"))?;
         let mut st = self.ctx.session.load()?;
         if everything {
             st.mute.clear();
             st.solo = None;
+            // The song's own tracks and groups too: "everything" means every one of them.
+            for t in &mut song.tracks {
+                t.mute = false;
+                t.solo = false;
+            }
+            for b in &mut song.buses {
+                b.mute = false;
+            }
         }
         let loops = self.whole_song(&song)?;
         let setup = self.ctx.setup(&st)?;

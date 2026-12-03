@@ -328,15 +328,15 @@ fn the_drums_panel_changes_the_drummer() {
     assert!(head.contains("a real drummer's"), "{head}");
     h.get_by_label_contains("Drummer: a real drummer's");
 
-    // Leaving the tab ends tapping.
+    // Closing the drums in the Editor ends tapping.
     h.get_by_label("Tap a beat").click();
     h.step();
     assert!(app(&h).st.drums.tap);
-    h.state_mut().as_mut().unwrap().show(Tab::Jam);
+    h.state_mut().as_mut().unwrap().st.tracks_ui.editor = None;
     for _ in 0..3 {
         h.step();
     }
-    assert!(!app(&h).st.drums.tap, "tapping ends when the tab is left");
+    assert!(!app(&h).st.drums.tap, "tapping ends when the drums are no longer shown");
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn nothing_looping_says_what_to_do() {
     let dir = tmp("empty");
     let wav = guitarist(&dir);
     let mut h = open(&dir.join("session"), &wav);
-    h.state_mut().as_mut().unwrap().show(Tab::Editor);
+    h.state_mut().as_mut().unwrap().open_panel(Tab::Editor);
     h.step();
     h.step();
     h.get_by_label_contains("Double-click a track");

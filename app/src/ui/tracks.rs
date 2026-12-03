@@ -271,6 +271,8 @@ pub struct TracksUi {
     pub band_shown: std::collections::BTreeSet<String>,
     /// What a sound file dropped now would go to: the track (and row or key) under the pointer this frame.
     pub under_ptr: Option<(String, FileTo)>,
+    /// A track the person just added, by name: the editor opens on it once it is there.
+    pub open_new: Option<String>,
     /// The song's earlier versions (number, what changed, when), read for this version of the song.
     versions: Option<(u64, Vec<(u64, String, Option<std::time::SystemTime>)>)>,
 }
@@ -358,7 +360,9 @@ impl St {
                 if !self.tracks_ui.add_sound.is_empty() {
                     args["sound"] = json!(self.tracks_ui.add_sound);
                 }
-                self.track_call("add_track", args, format!("Added the track {name}. Double-click it in a part to write its notes."), format!("adding the track {name}"));
+                let next = if self.tracks_ui.add_sound.is_empty() { "Pick its sound in the Editor, then click to write a note." } else { "Click in the Editor to write its first note." };
+                self.track_call("add_track", args, format!("Added the track {name}. {next}"), format!("adding the track {name}"));
+                self.tracks_ui.open_new = Some(name.clone());
                 self.tracks_ui.add_name.clear();
                 ui.close();
             }
@@ -633,137 +637,10 @@ impl St {
     pub(crate) fn open_editor(&mut self, track: &str, section: &str) {
         self.tracks_ui.editor = Some(super::editor::Editor::new(track, section));
     }
-
-    /// The free tracks' and buses' strips at the end of the Mixer.
-    pub(super) fn track_strips(&mut self, ui: &mut Ui, view: &View) {
-        let Some(tv) = view.tracks.clone() else { return };
-        ui.add_space(6.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Tracks").strong());
-            if tv.tracks.is_empty() {
-                ui.label(RichText::new("Add one on the Song tab with + Track.").weak().small());
-            }
-        });
-        let mut act: Option<(String, Value, String, String)> = None;
-        let bus_names: Vec<String> = tv.buses.iter().map(|b| b.name.clone()).collect();
-        for t in &tv.tracks {
-            let colour = track_colour(t);
-            let key = format!("track-strip-{}", t.id);
-            ui.horizontal(|ui| {
-                ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(&t.name).color(colour)).truncate()).on_hover_text(tv.sound_label(&t.sound));
-                if ui.selectable_label(t.mute, "M").on_hover_text("Mute this track.").clicked() {
-                    act = Some(("set_track".into(), json!({ "track": t.id, "mute": !t.mute }), if t.mute { format!("Back: {}.", t.name) } else { format!("Muted: {}.", t.name) }, format!("muting {}", t.name)));
-                }
-                if ui.selectable_label(t.solo, "S").on_hover_text("Hear only this track (and other soloed tracks).").clicked() {
-                    act = Some(("set_track".into(), json!({ "track": t.id, "solo": !t.solo }), if t.solo { format!("{} is not soloed any more.", t.name) } else { format!("Only {} (and other soloed tracks) can be heard.", t.name) }, format!("soloing {}", t.name)));
-                }
-                if let Some(x) = level_slider(ui, &format!("{key}-level"), t.level_db, -40.0..=12.0, "How loud this track is. 0 is as it came in.") {
-                    act = Some(("set_track".into(), json!({ "track": t.id, "level_db": x }), format!("{} is {} now.", t.name, louder_words(t.level_db, x)), format!("the level of {}", t.name)));
-                }
-                if let Some(x) = pan_slider(ui, &format!("{key}-pan"), t.pan) {
-                    act = Some(("set_track".into(), json!({ "track": t.id, "pan": x }), format!("{} sits {} now.", t.name, pan_words(x)), format!("where {} sits", t.name)));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(94.0);
-                for b in &bus_names {
-                    let now = t.sends.get(b).copied();
-                    let mut on = now.is_some();
-                    if ui.checkbox(&mut on, b.as_str()).on_hover_text(format!("Sends some of this track to {b}.")).changed() {
-                        let mut sends = t.sends.clone();
-                        if on {
-                            sends.insert(b.clone(), -12.0);
-                        } else {
-                            sends.remove(b);
-                        }
-                        act = Some(("set_track".into(), json!({ "track": t.id, "sends": sends }), if on { format!("{} goes to {b} now.", t.name) } else { format!("{} no longer goes to {b}.", t.name) }, format!("{}'s send to {b}", t.name)));
-                    }
-                    if let Some(db) = now {
-                        if let Some(x) = level_slider(ui, &format!("{key}-send-{b}"), db, -40.0..=6.0, &format!("How much of {} goes to {b}.", t.name)) {
-                            let mut sends = t.sends.clone();
-                            sends.insert(b.clone(), x);
-                            act = Some(("set_track".into(), json!({ "track": t.id, "sends": sends }), format!("Changed how much of {} goes to {b}.", t.name), format!("{}'s send to {b}", t.name)));
-                        }
-                    }
-                }
-                let duck = t.duck.as_ref().map(|d| d.by.clone());
-                let shown = match &duck {
-                    Some(by) => format!("Ducks under {}", tv.track(by).map(|x| x.name.clone()).unwrap_or_else(|| by.clone())),
-                    None => "Ducks under: nothing".to_string(),
-                };
-                egui::ComboBox::from_id_salt(format!("{key}-duck")).selected_text(shown).width(150.0).show_ui(ui, |ui| {
-                    if ui.selectable_label(duck.is_none(), "nothing").clicked() && duck.is_some() {
-                        act = Some(("set_track".into(), json!({ "track": t.id, "duck": null }), format!("{} no longer dips.", t.name), format!("{}'s dipping", t.name)));
-                    }
-                    for o in tv.tracks.iter().filter(|o| o.id != t.id) {
-                        let picked = duck.as_deref().is_some_and(|d| d == o.id || d == o.name);
-                        if ui.selectable_label(picked, &o.name).clicked() && !picked {
-                            act = Some(("set_track".into(), json!({ "track": t.id, "duck": { "by": o.name } }), format!("{} now dips each time {} plays.", t.name, o.name), format!("{}'s dipping", t.name)));
-                        }
-                    }
-                })
-                .response
-                .on_hover_text("The track gets quieter for a moment each time the other one hits (like a pad pumping with the kick).");
-                // Its effects: lit is on; clicking one switches it off or on again (its settings stay).
-                for (fi, f) in t.fx.iter().enumerate() {
-                    let name = f.label().replace(['-', '_'], " ");
-                    if ui.add(egui::Button::new(&name).selected(!f.bypass)).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {
-                        let mut fx = t.fx.clone();
-                        fx[fi].bypass = !f.bypass;
-                        let said = if f.bypass { format!("{} is on again for {}.", super::song::cap_first(&name), t.name) } else { format!("{} is off for {}; click it again to bring it back.", super::song::cap_first(&name), t.name) };
-                        act = Some(("set_track".into(), json!({ "track": t.id, "fx": fx }), said, format!("{name} on {}", t.name)));
-                    }
-                }
-            });
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Groups and echoes").strong());
-            let key = egui::Id::new("new-bus-name");
-            let mut name: String = ui.data(|d| d.get_temp(key)).unwrap_or_default();
-            ui.add(egui::TextEdit::singleline(&mut name).hint_text("a name, like Reverb").desired_width(110.0));
-            let n = name.trim().to_string();
-            if ui.add_enabled(!n.is_empty() && !bus_names.iter().any(|b| b.eq_ignore_ascii_case(&n)), egui::Button::new("+ Add").small()).on_hover_text("A place tracks can send to (for a shared reverb) or play into (to turn several down at once).").clicked() {
-                act = Some(("add_bus".into(), json!({ "name": n }), format!("Added {n}. Tick it under a track to send that track to it."), format!("adding {n}")));
-                name.clear();
-            }
-            ui.data_mut(|d| d.insert_temp(key, name));
-        });
-        for b in &tv.buses {
-            let key = format!("bus-strip-{}", b.name);
-            ui.horizontal(|ui| {
-                ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(&b.name).color(BRAND)).truncate());
-                if ui.selectable_label(b.mute, "M").clicked() {
-                    act = Some(("set_bus".into(), json!({ "name": b.name, "mute": !b.mute }), if b.mute { format!("Back: {}.", b.name) } else { format!("Muted: {}.", b.name) }, format!("muting {}", b.name)));
-                }
-                if let Some(x) = level_slider(ui, &format!("{key}-level"), b.level_db, -40.0..=12.0, "How loud everything in it is.") {
-                    act = Some(("set_bus".into(), json!({ "name": b.name, "level_db": x }), format!("{} is {} now.", b.name, louder_words(b.level_db, x)), format!("the level of {}", b.name)));
-                }
-                if let Some(x) = pan_slider(ui, &format!("{key}-pan"), b.pan) {
-                    act = Some(("set_bus".into(), json!({ "name": b.name, "pan": x }), format!("{} sits {} now.", b.name, pan_words(x)), format!("where {} sits", b.name)));
-                }
-                if ui.small_button("Remove").on_hover_text("Tracks that went to it go straight out again. Undo brings it back.").clicked() {
-                    act = Some(("remove_bus".into(), json!({ "name": b.name }), format!("Removed {}.", b.name), format!("removing {}", b.name)));
-                }
-            });
-        }
-        if let Some((tool, args, say, label)) = act {
-            self.track_call(&tool, args, say, label);
-        }
-    }
 }
 
-/// A level slider that answers once, when the person lets go (one version per move, not per frame).
-fn level_slider(ui: &mut Ui, key: &str, now: f32, range: std::ops::RangeInclusive<f32>, tip: &str) -> Option<f32> {
-    held_slider(ui, key, now, range, tip, |v| format!("{v:+.0}"))
-}
-
-fn pan_slider(ui: &mut Ui, key: &str, now: f32) -> Option<f32> {
-    held_slider(ui, key, now, -1.0..=1.0, "Where it sits, left to right.", |v| pan_short(v as f32))
-}
-
-fn held_slider(ui: &mut Ui, key: &str, now: f32, range: std::ops::RangeInclusive<f32>, tip: &str, fmt: impl Fn(f64) -> String + 'static) -> Option<f32> {
+/// A slider that answers once, when the person lets go (one version per move, not per frame).
+pub(super) fn held_slider(ui: &mut Ui, key: &str, now: f32, range: std::ops::RangeInclusive<f32>, tip: &str, fmt: impl Fn(f64) -> String + 'static) -> Option<f32> {
     let id = egui::Id::new(key);
     let mut v: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(now);
     let r = ui.add(egui::Slider::new(&mut v, range).show_value(true).custom_formatter(move |x, _| fmt(x))).on_hover_text(tip);
@@ -786,7 +663,7 @@ pub fn pan_short(v: f32) -> String {
     }
 }
 
-fn pan_words(v: f32) -> &'static str {
+pub(super) fn pan_words(v: f32) -> &'static str {
     match v {
         x if x < -0.6 => "far left",
         x if x < -0.15 => "to the left",
@@ -796,7 +673,7 @@ fn pan_words(v: f32) -> &'static str {
     }
 }
 
-fn louder_words(before: f32, after: f32) -> &'static str {
+pub(super) fn louder_words(before: f32, after: f32) -> &'static str {
     if after > before { "louder" } else { "quieter" }
 }
 
@@ -1005,39 +882,41 @@ fn ago(t: Option<std::time::SystemTime>) -> String {
 }
 
 impl St {
-    /// The Song tab's "Versions" menu: every kept version of the song, newest first; picking one makes it the
-    /// song again. The others stay in the list (newer ones too), which is the way back.
-    pub(super) fn versions_menu(&mut self, ui: &mut Ui, view: &View, rev: u64) {
+    /// The song's earlier versions, one button each, inside a menu that is open (the File
+    /// menu's Versions). Says so when there are none yet.
+    pub(crate) fn versions_items(&mut self, ui: &mut Ui) {
+        let Some(view) = self.view.clone() else { return };
         let Some(dir) = view.tracks.as_ref().map(|t| t.dir.clone()) else { return };
-        if rev < 2 && song::store::version_file(&dir, 2).is_none() {
+        let rev = view.song.as_ref().map(|s| s.rev).unwrap_or(0);
+        let mut go: Option<(u64, String)> = None;
+        if self.tracks_ui.versions.as_ref().is_none_or(|v| v.0 != rev) {
+            let mut list = vec![];
+            // Every kept version but the one playing: older ones, and newer ones after going back.
+            let mut revs: Vec<u64> = song::store::versions(&dir).into_iter().filter(|r| *r != rev).collect();
+            revs.sort_unstable_by(|a, b| b.cmp(a));
+            for r in revs.into_iter().take(40) {
+                let Some(f) = song::store::version_file(&dir, r) else { continue };
+                let Ok(b) = song::store::read_version_text(&dir, r) else { continue };
+                let note = serde_json::from_str::<Value>(&b).ok().and_then(|v| v.get("note").and_then(|n| n.as_str()).map(String::from)).unwrap_or_default();
+                list.push((r, version_words(&note), std::fs::metadata(&f).and_then(|m| m.modified()).ok()));
+            }
+            self.tracks_ui.versions = Some((rev, list));
+        }
+        let list = self.tracks_ui.versions.as_ref().map(|v| v.1.clone()).unwrap_or_default();
+        if list.is_empty() {
+            ui.label(RichText::new("No earlier versions yet.").weak());
             return;
         }
-        let mut go: Option<(u64, String)> = None;
-        ui.menu_button("Versions  \u{23f7}", |ui| {
-            if self.tracks_ui.versions.as_ref().is_none_or(|v| v.0 != rev) {
-                let mut list = vec![];
-                // Every kept version but the one playing: older ones, and newer ones after going back.
-                let mut revs: Vec<u64> = song::store::versions(&dir).into_iter().filter(|r| *r != rev).collect();
-                revs.sort_unstable_by(|a, b| b.cmp(a));
-                for r in revs.into_iter().take(40) {
-                    let Some(f) = song::store::version_file(&dir, r) else { continue };
-                    let Ok(b) = song::store::read_version_text(&dir, r) else { continue };
-                    let note = serde_json::from_str::<Value>(&b).ok().and_then(|v| v.get("note").and_then(|n| n.as_str()).map(String::from)).unwrap_or_default();
-                    list.push((r, version_words(&note), std::fs::metadata(&f).and_then(|m| m.modified()).ok()));
+        ui.label(RichText::new("Make the song as it was after:").weak());
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for (r, what, when) in list {
+                let when = ago(when);
+                let text = if when.is_empty() { what.clone() } else { format!("{what}   {when}") };
+                if ui.button(text).on_hover_text(format!("Version {r}{}. Every version stays in this list, so you can come back.", if r > rev { ", newer than the one playing" } else { "" })).clicked() {
+                    go = Some((r, what));
+                    ui.close();
                 }
-                self.tracks_ui.versions = Some((rev, list));
             }
-            ui.label(RichText::new("Make the song as it was after:").weak());
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for (r, what, when) in self.tracks_ui.versions.as_ref().map(|v| v.1.clone()).unwrap_or_default() {
-                    let when = ago(when);
-                    let text = if when.is_empty() { what.clone() } else { format!("{what}   {when}") };
-                    if ui.button(text).on_hover_text(format!("Version {r}{}. Every version stays in this list, so you can come back.", if r > rev { ", newer than the one playing" } else { "" })).clicked() {
-                        go = Some((r, what));
-                        ui.close();
-                    }
-                }
-            });
         });
         if let Some((r, what)) = go {
             self.track_call("undo_song", json!({ "rev": r }), format!("The song is back to how it was after: {what}. The other versions are still under Versions."), "going to another version");

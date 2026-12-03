@@ -189,6 +189,19 @@ impl St {
         while let Some(v) = audition::ready() {
             let _ = self.remote.send(crate::engine::Msg::Preview(v));
         }
+        // A track the person just added opens in the editor, on the part that loops (or the first), so the
+        // first note is one click away.
+        if let Some(name) = self.tracks_ui.open_new.clone()
+            && let Some(v) = self.view.as_ref()
+            && let Some(t) = v.tracks.as_ref().and_then(|tv| tv.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(&name)))
+        {
+            let first = v.song.as_ref().and_then(|s| s.sections.first()).map(|s| s.id.clone());
+            if let Some(sec) = v.section.clone().or(first) {
+                let id = t.id.clone();
+                self.tracks_ui.open_new = None;
+                self.open_editor(&id, &sec);
+            }
+        }
         let Some(ed) = self.tracks_ui.editor.as_mut() else { return };
         if !std::mem::take(&mut ed.drawn) {
             ed.hovered = false;

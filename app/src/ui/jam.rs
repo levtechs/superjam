@@ -555,10 +555,9 @@ impl St {
                 let say = if practice { say } else { format!("The next idea you keep gets a {} band.", if self.jam.genre == 0 { "matching" } else { g }) };
                 self.call_say("set_loop", json!({ "style": style }), say);
             }
-            ui.checkbox(&mut self.jam.tighten, "Tighten timing").on_hover_text("Moves each note toward the beat when a phrase is kept. Your playing as it was is kept too.");
             // Before the first idea the start area below has the one Keep button.
             let first_screen = view.ideas.is_empty() && self.jam.replace_take.is_none();
-            if !first_screen { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let lane = LANES[self.jam.lane].0;
                 let usual = self.keep_target();
                 let selected = view.section.clone();
@@ -568,6 +567,12 @@ impl St {
                 // Guitar over a looping part that already has guitar: decided once it is read.
                 let smart = !flip && lane == "guitar" && target.is_none() && selected.as_ref().is_some_and(|id| self.playing || self.view.as_ref().is_some_and(|v| section_has_take(v, id, "guitar")));
                 let again = self.jam.replace_take.is_some();
+                let can = !self.jam.keeping && self.has_new_playing();
+                // The small menu beside Keep: how a phrase is kept, and the other place it can go.
+                self.keep_menu(ui, &target, &selected, smart, flip, can && !again);
+                if first_screen {
+                    return;
+                }
                 let label = match (self.jam.keeping, lane, &target) {
                     (true, _, _) => "Keeping…".to_string(),
                     (false, _, _) if again => "Keep as the new take  (K)".to_string(),
@@ -580,94 +585,31 @@ impl St {
                 let b = egui::Button::new(RichText::new(label).strong().color(Color32::from_gray(20))).fill(BRAND).min_size(vec2(96.0, 24.0));
                 let smart_what = selected.as_ref().map(|id| format!("Chords become a new idea. A single-note melody goes on top of {} as a lead.\nDrag on the tape to mark another stretch.", self.keep_name(id))).unwrap_or_default();
                 let what = if smart { smart_what.as_str() } else { match (self.jam.select.is_some(), target.is_some()) {
-                    (true, true) => "Keeps the stretch you marked, on top of the idea that is looping.",
-                    (true, false) => "Keeps the stretch you marked as an idea of its own.",
+                    (true, true) => "Keeps the stretch you marked, on top of the idea that is looping. Esc clears the mark.",
+                    (true, false) => "Keeps the stretch you marked as an idea of its own. Esc clears the mark.",
                     (false, true) => "Keeps the last phrase you played, on top of the idea that is looping.\nDrag on the tape to mark another stretch.",
                     (false, false) => "Keeps the last phrase you played as an idea of its own.\nDrag on the tape to mark another stretch. Play along with a looping idea to add to it.",
                 } };
-                let can = !self.jam.keeping && self.has_new_playing();
                 let r = ui.add_enabled(can, b);
                 let r = if can || self.jam.keeping { r.on_hover_text(what) } else { r.on_disabled_hover_text("Nothing new on the tape to keep: switch on Listen and play something (or drag over the tape to pick older playing).") };
                 if r.clicked() {
                     self.keep_now();
                 }
-            }); }
-        });
-        // The other places a phrase can go, on their own row under Keep (they used to crowd the pickers).
-        let lane = LANES[self.jam.lane].0;
-        let usual = self.keep_target();
-        let selected = view.section.clone();
-        let flip = self.jam.again_other;
-        let target = if flip { if usual.is_some() { None } else { selected.clone() } } else { usual };
-        let smart = !flip && lane == "guitar" && target.is_none() && selected.as_ref().is_some_and(|id| self.playing || self.view.as_ref().is_some_and(|v| section_has_take(v, id, "guitar")));
-        let has_options = (target.is_some() || selected.is_some() || self.jam.select.is_some()) && self.jam.replace_take.is_none();
-        let options_top = ui.cursor().min.y;
-        // The other places only mean something when there is new playing to keep.
-        let can_keep = !self.jam.keeping && self.has_new_playing();
-        if has_options {
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Keep puts the phrase where it most likely goes; the other place is one small menu away.
-                let menu_label = RichText::new("Keep somewhere else ⏷").small();
-                let has_menu = match (&target, &selected) {
-                    (Some(_), _) => true,
-                    (None, Some(_)) => true,
-                    (None, None) => false,
-                };
-                if has_menu {
-                    ui.add_enabled_ui(can_keep, |ui| {
-                        ui.menu_button(menu_label, |ui| {
-                            match (&target, &selected) {
-                                (Some(_), _) => {
-                                    if ui.button("As a new idea  (Shift+K)").on_hover_text("Keeps the phrase as an idea of its own.").clicked() {
-                                        ui.close();
-                                        if flip {
-                                            self.jam.again_other = false;
-                                            self.keep_as(false);
-                                        } else {
-                                            self.keep_as(true);
-                                        }
-                                    }
-                                }
-                                (None, Some(id)) => {
-                                    if smart && ui.button("As a new idea, even a melody").on_hover_text("Keeps the phrase as a new idea at the loop's tempo.").clicked() {
-                                        ui.close();
-                                        self.jam.again_new = true;
-                                        self.jam.again_for = None;
-                                        self.jam.again_other = false;
-                                        self.keep_as(false);
-                                    }
-                                    let other = if smart { format!("On top of {}, chords too", self.keep_name(id)) } else { format!("On top of {}  (Shift+K)", self.keep_name(id)) };
-                                    if ui.button(other).on_hover_text("Adds the phrase to this idea, at the idea's tempo, whatever it is.").clicked() {
-                                        ui.close();
-                                        if flip {
-                                            self.jam.again_other = false;
-                                            self.keep_as(false);
-                                        } else {
-                                            self.keep_as(true);
-                                        }
-                                    }
-                                }
-                                (None, None) => {}
-                            }
-                        })
-                        .response
-                        .on_hover_text(if smart {
-                            "K keeps chords as a new idea and a melody on top of the looping idea. This menu keeps it the other way."
-                        } else {
-                            "K keeps it where shown on the Keep button. This menu keeps it the other way."
-                        });
-                    });
-                }
-                if self.jam.select.is_some() && ui.small_button("Clear mark").clicked() {
-                    self.jam.select = None;
-                }
             });
+        });
+        // Esc lets go of a stretch marked on the tape.
+        if self.jam.select.is_some() && !super::typing_now(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.jam.select = None;
         }
-        // Always the same height, with or without options, so the tape and the ideas do not jump.
-        let used = ui.cursor().min.y - options_top;
-        if used < 26.0 {
-            ui.add_space(26.0 - used);
+        // Delete (or Backspace) takes out the idea shown in full: the one picked in the list, else the one looping.
+        if !view.ideas.is_empty() && !super::typing_now(ui.ctx()) && ui.ui_contains_pointer() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+            let is_idea = |id: &String| view.ideas.iter().any(|i| &i.idea.section == id);
+            let pick = if view.ideas.len() >= 3 { self.jam.focus.clone().filter(is_idea) } else { None }.or_else(|| view.section.clone().filter(is_idea));
+            if let Some(id) = pick {
+                self.discard_idea(&id);
+            }
         }
+        ui.add_space(4.0);
         let ideas = view.ideas.len();
         // The same height with and without ideas, so the tape does not jump.
         let strip = (ui.available_height() * 0.3).clamp(40.0, 84.0);
@@ -706,6 +648,59 @@ impl St {
                 ui.add_space(4.0);
             }
         });
+    }
+
+    /// The small menu beside Keep: whether timing is tidied when a phrase is kept, and the other place a
+    /// phrase can go (Shift+K keeps it there too).
+    fn keep_menu(&mut self, ui: &mut Ui, target: &Option<String>, selected: &Option<String>, smart: bool, flip: bool, can_keep: bool) {
+        let tip = if smart {
+            "How a phrase is kept. K keeps chords as a new idea and a melody on top of the looping idea; this menu can keep it the other way."
+        } else {
+            "How a phrase is kept, and the other place it can go."
+        };
+        ui.menu_button(RichText::new("\u{23f7}"), |ui| {
+            ui.checkbox(&mut self.jam.tighten, "Tighten timing").on_hover_text("Moves each note toward the beat when a phrase is kept. Your playing as it was is kept too.");
+            let mut other: Vec<(String, &str, u8)> = Vec::new();
+            match (target, selected) {
+                (Some(_), _) => other.push(("Keep as a new idea  (Shift+K)".into(), "Keeps the phrase as an idea of its own.", 0)),
+                (None, Some(id)) => {
+                    if smart {
+                        other.push(("Keep as a new idea, even a melody".into(), "Keeps the phrase as a new idea at the loop's tempo.", 1));
+                    }
+                    let t = if smart { format!("Keep on top of {}, chords too", self.keep_name(id)) } else { format!("Keep on top of {}  (Shift+K)", self.keep_name(id)) };
+                    other.push((t, "Adds the phrase to this idea, at the idea's tempo, whatever it is.", 0));
+                }
+                (None, None) => {}
+            }
+            if !other.is_empty() {
+                ui.separator();
+            }
+            for (label, hint, kind) in other {
+                if ui.add_enabled(can_keep, egui::Button::new(label)).on_hover_text(hint).on_disabled_hover_text("Play something first.").clicked() {
+                    ui.close();
+                    if kind == 1 {
+                        self.jam.again_new = true;
+                        self.jam.again_for = None;
+                        self.jam.again_other = false;
+                        self.keep_as(false);
+                    } else if flip {
+                        self.jam.again_other = false;
+                        self.keep_as(false);
+                    } else {
+                        self.keep_as(true);
+                    }
+                }
+            }
+            if self.jam.select.is_some() {
+                ui.separator();
+                if ui.button("Let go of the marked stretch  (Esc)").clicked() {
+                    self.jam.select = None;
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text(tip);
     }
 
     fn tape_strip(&mut self, ui: &mut Ui, view: &View, height: f32) {
@@ -841,8 +836,6 @@ impl St {
             if ui.put(r, egui::Button::new(RichText::new("Back to now").small())).on_hover_text("Shows what you play now again.").clicked() {
                 self.jam.strip_right = None;
             }
-        } else if (now.saturating_sub(oldest) as f64) > span + rate {
-            p.text(rect.right_top() + vec2(-6.0, 4.0), egui::Align2::RIGHT_TOP, "scroll sideways for earlier playing", egui::FontId::proportional(9.0), v.weak_text_color());
         }
         // Mark a stretch by dragging; click a phrase to mark it.
         if let Some(at) = resp.interact_pointer_pos() {
@@ -1212,9 +1205,43 @@ impl St {
             });
         });
         // Anywhere else on the row shows it too.
-        let rr = ui.interact(row.response.rect, egui::Id::new(("idea-row", id.as_str())), egui::Sense::click());
-        if rr.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        let rr = ui.interact(row.response.rect, egui::Id::new(("idea-row", id.as_str())), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if rr.double_clicked() {
+            self.open_section(&id);
+        } else if rr.clicked() {
             self.jam.focus = Some(id.clone());
+        }
+        self.idea_menu(&rr, &id, looped);
+    }
+
+    /// Right-click on an idea: loop it, open it, take it out (Delete does that too).
+    fn idea_menu(&mut self, r: &egui::Response, id: &str, looped: bool) {
+        r.context_menu(|ui| {
+            if ui.button(if looped { "Stop looping it" } else { "Loop it" }).clicked() {
+                ui.close();
+                self.toggle_loop(id);
+            }
+            if ui.button("Open it").on_hover_text("In its own tab, for finer work.").clicked() {
+                ui.close();
+                self.open_section(id);
+            }
+            if ui.button("Take it out  (Delete)").on_hover_text("Undo brings it back.").clicked() {
+                ui.close();
+                self.discard_idea(id);
+            }
+        });
+    }
+
+    /// Takes an idea out of the song, undoably.
+    fn discard_idea(&mut self, id: &str) {
+        let looped = self.view.as_ref().and_then(|v| v.section.clone()).as_deref() == Some(id);
+        if looped {
+            self.select(None);
+        }
+        let name = super::song::idea_title(id);
+        self.call_undo("remove_from_song", json!({"section": id}), format!("Took {name} out. Undo brings it back."), looped.then(|| id.to_string()));
+        if self.jam.focus.as_deref() == Some(id) {
+            self.jam.focus = None;
         }
     }
 
@@ -1224,15 +1251,18 @@ impl St {
         let looped = view.section.as_deref() == Some(id.as_str());
         let edge = if looped { BRAND } else { ui.visuals().widgets.noninteractive.bg_stroke.color };
         let _name = super::song::idea_title(&id);
-        let then_loop = looped.then(|| id.clone());
         let card = egui::Frame::group(ui.style()).stroke(Stroke::new(if looped { 1.5 } else { 1.0 }, edge)).show(ui, |ui| {
             ui.set_width(CARD_W);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     let title = ui.add(egui::Label::new(RichText::new(super::song::idea_title(&id)).strong().color(BRAND)).sense(egui::Sense::click()));
-                    if title.on_hover_text("Click to loop this idea; double-click to open it in its own tab.").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let title = title.on_hover_text("Click to loop this idea; double-click to open it in its own tab. Right-click for more.").on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if title.double_clicked() {
+                        self.open_section(&id);
+                    } else if title.clicked() {
                         self.toggle_loop(&id);
                     }
+                    self.idea_menu(&title, &id, looped);
                     // A key that differs from the other ideas' is shown in another colour, with a word on hover.
                     // Keys are read from the chords (an E-minor riff that ends on E major is still in E minor).
                     let my_key = crate::builder::idea_key(&iv.chords, &take.key);
@@ -1261,15 +1291,6 @@ impl St {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Discard").on_hover_text("Takes this idea out of the song. Undo (top left, or Cmd+Z) brings it back.").clicked() {
-                            if looped {
-                                self.select(None);
-                            }
-                            self.call_undo("remove_from_song", json!({"section": id}), format!("Discarded idea {}. Undo brings it back.", id.to_uppercase()), then_loop.clone());
-                        }
-                        if ui.small_button("Open").on_hover_text("Opens this idea in its own tab, for finer work.").clicked() {
-                            self.open_section(&id);
-                        }
                         if ui.add(egui::Button::new(if looped { "Looping" } else { "Loop" }).selected(looped)).on_hover_text(if looped { "Play goes round this idea. Click to play the song on through." } else { "Play goes round this idea, so you can play over it and keep a part on top." }).clicked() {
                             self.toggle_loop(&id);
                             if !looped {
@@ -1292,6 +1313,12 @@ impl St {
                 self.idea_details(ui, view, iv);
             });
         });
+        // Right-click anywhere on the card: Loop, Open, Take out.
+        let back = ui.interact(card.response.rect, egui::Id::new(("idea-card", id.as_str())), egui::Sense::click());
+        if back.double_clicked() {
+            self.open_section(&id);
+        }
+        self.idea_menu(&back, &id, looped);
         // A freshly kept idea is brought into view.
         if self.jam.reveal.as_deref() == Some(id.as_str()) {
             self.jam.reveal = None;
@@ -1530,14 +1557,17 @@ impl St {
     fn start_area(&mut self, ui: &mut egui::Ui, view: &View) {
         let live = self.listening();
         let has_tape = self.remote.tape.available().1 > self.remote.tape.available().0;
-        ui.add_space(10.0);
+        // A short window gets smaller buttons, so all three steps stay in sight.
+        let tight = ui.available_height() < 330.0;
+        let (bh, gap, size) = if tight { (34.0, 4.0, 17.0) } else { (44.0, 6.0, 20.0) };
+        ui.add_space(if tight { 4.0 } else { 10.0 });
         ui.vertical_centered(|ui| {
             let big = |text: &str, on: bool| {
-                let t = RichText::new(text).size(20.0);
+                let t = RichText::new(text).size(size);
                 if on {
-                    egui::Button::new(t.color(egui::Color32::from_gray(20))).fill(crate::widgets::BRAND).min_size(egui::vec2(240.0, 44.0))
+                    egui::Button::new(t.color(egui::Color32::from_gray(20))).fill(crate::widgets::BRAND).min_size(egui::vec2(240.0, bh))
                 } else {
-                    egui::Button::new(t).min_size(egui::vec2(240.0, 44.0))
+                    egui::Button::new(t).min_size(egui::vec2(240.0, bh))
                 }
             };
             let title = if !live {
@@ -1547,8 +1577,8 @@ impl St {
             } else {
                 "Listening. Play something."
             };
-            ui.label(RichText::new(title).size(22.0));
-            ui.add_space(10.0);
+            ui.label(RichText::new(title).size(if tight { 18.0 } else { 22.0 }));
+            ui.add_space(gap + 4.0);
             // 1. Listen.
             if !live {
                 if ui.add(big("1.  Listen", true)).on_hover_text("SuperJam hears your guitar or microphone and remembers the last ten minutes. macOS asks for microphone permission the first time.").clicked() {
@@ -1557,7 +1587,7 @@ impl St {
             } else if ui.add(big("1.  Listening", false).selected(true)).on_hover_text("Click to stop listening.").clicked() {
                 self.listen_switch(false);
             }
-            ui.add_space(6.0);
+            ui.add_space(gap);
             // 2. Play, with or without the drummer.
             let drummer = if self.playing { "2.  Stop the drummer" } else { "2.  Play with a drummer" };
             let style = view.practice_style.as_deref().map(crate::ui::style_word).unwrap_or_else(|| "rock".to_string());
@@ -1567,8 +1597,7 @@ impl St {
                     self.say(if self.playing { format!("The drummer plays {style} at {:.0} bpm. Play along, then press K.", view.bpm) } else { "The drummer stopped.".to_string() }, false);
                 }
             }
-            ui.label(RichText::new(format!("{style} at {:.0} bpm, or play on your own", view.bpm)).weak().small());
-            ui.add_space(6.0);
+            ui.add_space(gap);
             // 3. Keep.
             let can = has_tape && self.has_new_playing();
             let r = ui.add_enabled(can, big("3.  Keep it  (K)", can));
@@ -1576,8 +1605,8 @@ impl St {
             if r.clicked() {
                 self.keep_as(false);
             }
-            ui.add_space(8.0);
-            ui.label(RichText::new("Everything you play is remembered for ten minutes, so there is no record button: play, and keep what was good.").weak());
+            ui.add_space(gap + 2.0);
+            ui.label(RichText::new("No record button: the last ten minutes you play are kept.").weak());
         });
     }
 

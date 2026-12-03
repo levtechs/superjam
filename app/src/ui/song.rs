@@ -391,7 +391,8 @@ impl St {
         ui.horizontal(|ui| {
             let total = song.total_s.round() as u32;
             let title = if song.title == "Jam" || song.title.trim().is_empty() { sj::session::project_name(&self.project) } else { song.title.clone() };
-            ui.label(RichText::new(&title).strong());
+            let how = "Swipe sideways to scroll, pinch to zoom, Option+swipe up or down for taller rows. Click to move the playhead; double-click a part's tab to open it, drag it to move it, right-click it for more.";
+            ui.label(RichText::new(&title).strong()).on_hover_text(how);
             let (_, main_key, judge) = song_key_parts(&view, &song);
             let _ = judge;
             let (keyed, _, _) = song_key_parts(&view, &song);
@@ -405,9 +406,9 @@ impl St {
                 }
                 n.into_iter().max_by_key(|x| x.1).map(|x| x.0)
             };
+            // The key is on the Key button; only a key heard apart from the one picked is said here.
             let key_text = match (main_key, heard) {
-                (Some((_, k)), Some(h)) if song.key_set && crate::builder::key_sig(&k) != crate::builder::key_sig(&h) => format!("in {h} (you picked {k}) · "),
-                (Some((_, k)), _) => format!("in {k} · "),
+                (Some((_, k)), Some(h)) if song.key_set && crate::builder::key_sig(&k) != crate::builder::key_sig(&h) => format!("sounds in {h} · "),
                 _ => String::new(),
             };
             ui.label(RichText::new(format!("{key_text}{}:{:02} · {}", total / 60, total % 60, parts_text(&song))).weak());
@@ -461,7 +462,6 @@ impl St {
                         }
                     }
                 });
-                self.versions_menu(ui, &view, song.rev);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy = self.busy();
@@ -470,12 +470,6 @@ impl St {
                         let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
                     }
                 }
-                ui.separator();
-                if self.tl.px_per_s > 0.0 && ui.small_button("Fit").on_hover_text("Shows the whole song.").clicked() {
-                    self.tl = Timeline::default();
-                }
-                let hint = "Swipe sideways to scroll, pinch to zoom, Option+swipe up or down for taller rows. Click to move the playhead; double-click a part's tab to open it, drag it to move it, right-click it for more.";
-                ui.add(egui::Label::new(RichText::new(hint).weak().small()).truncate()).on_hover_text(hint);
             });
         });
         // A song saved with parts silenced: asked here, in a line, not in a window.
@@ -607,6 +601,14 @@ impl St {
                 }
             }
         }
+        // The song's own tracks: muted, not the soloed ones, or in a muted group.
+        if let Some(tv) = v.tracks.as_ref() {
+            for name in silenced_tracks(&tv.tracks, &tv.buses) {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
         out
     }
 
@@ -620,11 +622,11 @@ impl St {
         let mut choice: Option<Option<bool>> = None;
         egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(egui::Margin::symmetric(8, 4)).corner_radius(4.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Saving the song: {}. Should the file have them anyway?", export_question(&out))).strong());
-                if ui.button(RichText::new("Save everything").strong()).clicked() {
+                ui.label(RichText::new(format!("Saving the song: {}", export_question(&out))).strong());
+                if ui.button(RichText::new("Yes, everything").strong()).clicked() {
                     choice = Some(Some(true));
                 }
-                if ui.button("Save it as I hear it").clicked() {
+                if ui.button("No, as I hear it").clicked() {
                     choice = Some(Some(false));
                 }
                 if ui.button("Cancel").clicked() {
@@ -1895,15 +1897,21 @@ pub(crate) fn song_key_parts(view: &View, song: &SongView) -> (Vec<(String, Stri
     (keyed, chosen.or(guessed), judge)
 }
 
+/// The song's own tracks that are silent now: muted, not soloed while others are, or sent to a muted group.
+fn silenced_tracks(tracks: &[song::tracks::Track], buses: &[song::tracks::Bus]) -> Vec<String> {
+    let any_solo = tracks.iter().any(|t| t.solo);
+    let muted_bus = |b: &str| buses.iter().any(|x| x.name == b && x.mute);
+    tracks.iter().filter(|t| t.mute || (any_solo && !t.solo) || muted_bus(&t.out)).map(|t| t.name.clone()).collect()
+}
 
-/// "your bass is silenced (muted, or something else is soloed)", for one or more parts.
+/// "bass is silent now. Put it in the file anyway?", for one or more parts.
 fn export_question(out: &[String]) -> String {
     let list = match out.len() {
         0 => return "nothing is silenced".into(),
-        1 => format!("your {} is silenced", out[0]),
-        _ => format!("your {} and {} are silenced", out[..out.len() - 1].join(", "), out[out.len() - 1]),
+        1 => format!("{} is silent now", out[0]),
+        _ => format!("{} and {} are silent now", out[..out.len() - 1].join(", "), out[out.len() - 1]),
     };
-    format!("{list} (muted, or something else is soloed)")
+    format!("{list}. Put {} in the file anyway?", if out.len() == 1 { "it" } else { "them" })
 }
 
 /// A name for a new empty part that no part has yet: verse, chorus, bridge, solo, then part-2, part-3...
@@ -1914,6 +1922,22 @@ fn fresh_part_name(all: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muted_and_unsoloed_tracks_are_left_out() {
+        let t = |n: &str| -> song::tracks::Track { serde_json::from_value(serde_json::json!({"id": n, "name": n})).unwrap() };
+        let mut tracks = vec![t("a"), t("b"), t("c")];
+        assert!(silenced_tracks(&tracks, &[]).is_empty());
+        tracks[0].mute = true;
+        assert_eq!(silenced_tracks(&tracks, &[]), v(&["a"]));
+        tracks[0].mute = false;
+        tracks[1].solo = true;
+        assert_eq!(silenced_tracks(&tracks, &[]), v(&["a", "c"]));
+        tracks[1].solo = false;
+        tracks[2].out = "fx".into();
+        let bus: song::tracks::Bus = serde_json::from_value(serde_json::json!({"name": "fx", "mute": true})).unwrap();
+        assert_eq!(silenced_tracks(&tracks, &[bus]), v(&["c"]));
+    }
 
     fn v(x: &[&str]) -> Vec<String> {
         x.iter().map(|s| s.to_string()).collect()
@@ -1928,8 +1952,8 @@ mod tests {
 
     #[test]
     fn export_question_names_the_silenced_parts() {
-        assert_eq!(export_question(&v(&["bass"])), "your bass is silenced (muted, or something else is soloed)");
-        assert_eq!(export_question(&v(&["bass", "drums", "keys"])), "your bass, drums and keys are silenced (muted, or something else is soloed)");
+        assert_eq!(export_question(&v(&["bass"])), "bass is silent now. Put it in the file anyway?");
+        assert_eq!(export_question(&v(&["bass", "drums", "keys"])), "bass, drums and keys are silent now. Put them in the file anyway?");
     }
 
     #[test]
