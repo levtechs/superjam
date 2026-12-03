@@ -620,6 +620,7 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
             }
             if !t.fx.is_empty() {
                 ui.separator();
+                ui.label(RichText::new("Effects").small().weak());
                 for (fi, f) in t.fx.iter().enumerate() {
                     let name = fx_name(f);
                     if ui.checkbox(&mut !f.bypass, &name).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {

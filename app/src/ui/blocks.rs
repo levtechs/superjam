@@ -295,7 +295,7 @@ impl St {
             remove = true;
         }
         if remove {
-            self.call_undo("remove_block", json!({ "block": block.id }), format!("Removed {}. Undo brings it back.", block.name), None);
+            self.call_undo("remove_block", json!({ "block": block.id }), format!("Removed {}.", block.name), None);
         }
     }
 }
