@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod session;
 pub mod jam_tools;
 pub mod lineup_tool;
+pub mod listing;
 pub mod song_tools;
 pub mod tone_tools;
 pub mod tools;

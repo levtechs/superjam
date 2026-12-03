@@ -4,6 +4,7 @@
 pub mod groove;
 pub mod player;
 pub mod sfz;
+pub mod sound_file;
 
 pub use groove::{Groove, load_gmd};
 pub use player::{Hit, Kit, Stem, TimedHit, hermite, resample_loop};

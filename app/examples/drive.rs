@@ -22,7 +22,7 @@
 //!   agent TOOL {json}         an agent calls a tool on the same session
 //!   drop PATH                 drops a WAV sound file on the window (it is kept as an idea)
 //!   drop-at X Y PATH          drops a sound file at that place (on a track row or the editor it goes into the track)
-//!   tab NAME                  clicks a tab: jam, song, drums, loop, blocks, mixer, agents
+//!   tab NAME                  clicks a tab: jam, song, editor, loop, blocks, mixer, agents
 //!   status                    print the status line and what is playing
 
 use analyze::key::{Key, Mode};
@@ -135,12 +135,14 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (mut script, mut session, mut out, mut projects) = (None, None, None, None);
     let mut home = false;
+    let mut size = egui::vec2(1280.0, 800.0);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--session" => session = args.next().map(PathBuf::from),
             "--projects" => projects = args.next().map(PathBuf::from),
             "--out" => out = args.next().map(PathBuf::from),
             "--home" => home = true,
+            "--size" => size = args.next().and_then(|s| s.split_once('x').and_then(|(w, h)| Some(egui::vec2(w.parse().ok()?, h.parse().ok()?)))).unwrap_or(size),
             _ => script = Some(PathBuf::from(a)),
         }
     }
@@ -169,7 +171,7 @@ fn main() {
     };
 
     let dir = session.clone();
-    let mut h: H = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_pixels_per_point(1.5).with_theme(egui::Theme::Dark).wgpu().build_ui_state(
+    let mut h: H = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_theme(egui::Theme::Dark).wgpu().build_ui_state(
         move |ui, slot: &mut Option<App>| {
             if slot.is_none() {
                 *slot = Some(App::new(ui.ctx(), Options { session: dir.clone(), audio: false, input_wav: None, home }).unwrap());
@@ -263,17 +265,26 @@ fn main() {
                 "zoom" | "swipe" => {
                     // zoom X Y FACTOR (a pinch), swipe X Y DX DY (two fingers on a trackpad).
                     let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                    // A last word "shift", "alt" or "cmd" holds that key down meanwhile.
+                    let mods = match rest.split_whitespace().last() {
+                        Some("shift") => egui::Modifiers::SHIFT,
+                        Some("alt") => egui::Modifiers::ALT,
+                        Some("cmd") => egui::Modifiers::COMMAND,
+                        _ => egui::Modifiers::NONE,
+                    };
                     let at = egui::pos2(v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0));
                     h.hover_at(at);
+                    h.event(egui::Event::ModifiersChanged(mods));
                     h.step();
                     for _ in 0..4 {
                         if cmd == "zoom" {
                             h.event(egui::Event::Zoom(v.get(2).copied().unwrap_or(1.2).powf(0.25)));
                         } else {
-                            h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(v.get(2).copied().unwrap_or(0.0) / 4.0, v.get(3).copied().unwrap_or(0.0) / 4.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move });
+                            h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(v.get(2).copied().unwrap_or(0.0) / 4.0, v.get(3).copied().unwrap_or(0.0) / 4.0), modifiers: mods, phase: egui::TouchPhase::Move });
                         }
                         h.step();
                     }
+                    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
                     settle(&mut h, 0.3);
                 }
                 "hover" => {
@@ -379,13 +390,13 @@ fn main() {
                     let tab = match rest.to_lowercase().as_str() {
                         "jam" => superjam_app::Tab::Jam,
                         "song" => superjam_app::Tab::Song,
-                        "drums" => superjam_app::Tab::Drums,
+                        "editor" => superjam_app::Tab::Editor,
                         "loop" => superjam_app::Tab::Loop,
                         "blocks" => superjam_app::Tab::Blocks,
                         "mixer" => superjam_app::Tab::Mixer,
                         "agents" => superjam_app::Tab::Agents,
                         other if other.starts_with("part ") => superjam_app::Tab::Section(rest[5..].trim().to_string()),
-                        other => return Err(format!("no tab called '{other}' (jam, song, drums, loop, blocks, mixer, agents, part ID)")),
+                        other => return Err(format!("no tab called '{other}' (jam, song, editor, loop, blocks, mixer, agents, part ID)")),
                     };
                     h.state_mut().as_mut().unwrap().open_panel(tab);
                     settle(&mut h, 0.4);

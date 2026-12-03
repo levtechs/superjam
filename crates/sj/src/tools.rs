@@ -148,7 +148,7 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef {
             name: "export_wav",
             description: "Writes one pass of a target (default: the whole mix) to a WAV file in the session's renders folder (or to `path`) and returns the path. `bypass` renders with some blocks off (a list of block ids, or true for all) without changing the session.",
-            schema: schema(json!({"target": target, "name": {"type": "string"}, "path": {"type": "string", "description": "Where to write the WAV: absolute, ~/..., or relative to the session folder. Default: renders/<name>.wav"}, "bypass": bypass_schema()}), &[]),
+            schema: schema(json!({"target": target, "name": {"type": "string"}, "path": {"type": "string", "description": "Where to write the WAV: absolute, ~/..., or relative to the session folder. Default: <name>.wav in the project's cache folder outside the project (the answer gives the path)"}, "bypass": bypass_schema()}), &[]),
         },
         ToolDef {
             name: "transport",
@@ -271,11 +271,48 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value, default_as: Option<String>)
     let args = &tidied;
     let who = s(args, "as").or(default_as).unwrap_or_else(|| "agent".to_string());
     let news = human_news(ctx, &who);
+    // The song's own news (what others changed since this caller last saw it) and the guard that keeps the
+    // person's edits through this call's saves (song::edits).
+    let dir = ctx.session.dir.clone();
+    let before = song::store::load(&dir).ok().flatten();
+    let song_news = before.as_ref().and_then(|b| song::edits::news(&dir, &who, b));
+    let over: Vec<String> = match args.get("over") {
+        Some(Value::String(x)) => vec![x.clone()],
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => vec![],
+    };
+    song::edits::begin(&who, over);
     let t0 = Instant::now();
     let mut out = match dispatch(ctx, name, args, &who) {
         Ok(o) => o,
         Err(e) => Out::err(format!("{e:#}")),
     };
+    let (kept, keep_failed) = song::edits::end();
+    let after = song::store::load(&dir).ok().flatten();
+    if let Some(a) = &after {
+        if before.as_ref().map(|b| b.rev) != Some(a.rev) {
+            match song::edits::record(&dir, before.as_ref(), a, &who, song::edits::is_decision(name)) {
+                // Paths the agent replaced on the person's word: the review leaves them unticked.
+                Ok(over) if !over.is_empty() => {
+                    let mut paths: Vec<String> = over.iter().map(|k| k.review_path()).collect();
+                    paths.dedup();
+                    crate::track_tools::undoes_set(&dir, a.rev, &paths);
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("superjam: could not record who changed what: {e:#}"),
+            }
+        }
+        song::edits::mark_seen(&dir, &who, a.rev);
+    }
+    if !kept.is_empty() {
+        out.text.push_str(&format!("\nThe person edited these themselves, so their version stays:\n{}\nPass `over` with a path (or [\"all\"]) only when they ask you to redo it.", kept.join("\n")));
+        if let Some(d) = out.data.as_mut().and_then(|d| d.as_object_mut()) {
+            d.insert("kept_theirs".into(), json!(kept));
+        }
+    }
+    if let Some(f) = keep_failed {
+        out.text.push_str(&format!("\n{f}"));
+    }
     // One line per call, so a session can be replayed and timed afterwards.
     ctx.session.log(&json!({"t": now_ms() as u64, "call": name, "by": who, "error": out.is_error, "ms": t0.elapsed().as_millis() as u64,
         "query": args.get("query").or(args.get("name")).or(args.get("topic")).or(args.get("block")).or(args.get("id")).cloned().unwrap_or(Value::Null),
@@ -284,7 +321,12 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value, default_as: Option<String>)
     if let Ok(st) = ctx.session.load() {
         let _ = std::fs::write(seen_path(ctx, &who), serde_json::to_string(&st).unwrap_or_default());
     }
-    if let Some(n) = news {
+    let news: Vec<String> = [song_news, news].into_iter().flatten().collect();
+    if !news.is_empty() {
+        let n = news.join("\n\n");
+        if let Some(d) = out.data.as_mut().and_then(|d| d.as_object_mut()) {
+            d.insert("news".into(), json!(n));
+        }
         out.text = format!("{n}\n\n{}", out.text);
     }
     out

@@ -141,6 +141,66 @@ pub fn meter(ui: &mut Ui, level: [f32; 2], width: f32) -> Response {
     resp
 }
 
+/// A level meter shrunk to a dot: grey when quiet, then green, yellow, red as it gets louder.
+pub fn level_dot(ui: &mut Ui, level: [f32; 2]) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let db = 20.0 * level[0].max(level[1]).max(1e-6).log10();
+        let c = if db > -1.0 {
+            BAD
+        } else if db > -9.0 {
+            DRAFT
+        } else if db > -48.0 {
+            GOOD
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.painter().circle_filled(rect.center(), 4.5, c);
+    }
+    resp
+}
+
+/// A red dot standing in for a warning there is no room to write out (its words are on hover).
+pub fn warn_dot(ui: &mut Ui, text: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.5, BAD);
+    resp.on_hover_text(text)
+}
+
+/// Picks how much a row of controls has to shrink to fit its width, from what it needed before.
+/// Level 0 shows everything; each level up the row gives up something. Call `begin` before
+/// drawing and `end` with the width the row needed; a row that did not fit is drawn tighter next frame.
+#[derive(Default)]
+pub struct Fit {
+    level: u8,
+    /// The width the row needed at each level, as last measured (0: not measured yet).
+    need: [f32; 10],
+}
+
+impl Fit {
+    pub const MAX: u8 = 9;
+
+    pub fn begin(&mut self, width: f32) -> u8 {
+        while self.level > 0 {
+            let n = self.need[self.level as usize - 1];
+            if n == 0.0 || n <= width {
+                self.level -= 1;
+            } else {
+                break;
+            }
+        }
+        self.level
+    }
+
+    pub fn end(&mut self, ctx: &egui::Context, need: f32, width: f32) {
+        self.need[self.level as usize] = need;
+        if need > width + 0.5 && self.level < Self::MAX {
+            self.level += 1;
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// A small coloured tag.
 pub fn tag(ui: &mut Ui, text: &str, colour: Color32) -> Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(10.5), Color32::from_gray(20));

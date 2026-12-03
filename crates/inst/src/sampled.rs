@@ -48,32 +48,9 @@ pub fn measure_cents(x: &[f32], rate: u32, want: f64) -> Option<f64> {
 /// Reads a WAV or FLAC file to mono, keeping at most `max_s` seconds; the last
 /// 0.25 s of a cut sample fades out so it never ends in a click.
 pub fn load_audio(path: &Path, max_s: f32) -> Result<Sample> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let (rate, ch, raw) = if ext == "flac" {
-        let mut r = claxon::FlacReader::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        let info = r.streaminfo();
-        let ch = info.channels.max(1) as usize;
-        let keep = (max_s as f64 * info.sample_rate as f64) as usize * ch;
-        let scale = 1.0 / (1u64 << (info.bits_per_sample - 1)) as f32;
-        let mut raw = Vec::with_capacity(keep.min(info.samples.unwrap_or(0) as usize * ch).max(1024));
-        for s in r.samples().take(keep) {
-            raw.push(s? as f32 * scale);
-        }
-        (info.sample_rate, ch, raw)
-    } else {
-        let mut r = hound::WavReader::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        let spec = r.spec();
-        let ch = spec.channels.max(1) as usize;
-        let keep = (max_s as f64 * spec.sample_rate as f64) as usize * ch;
-        let raw: Vec<f32> = match spec.sample_format {
-            hound::SampleFormat::Float => r.samples::<f32>().take(keep).collect::<std::result::Result<_, _>>()?,
-            hound::SampleFormat::Int => {
-                let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
-                r.samples::<i32>().take(keep).map(|s| s.map(|v| v as f32 * scale)).collect::<std::result::Result<_, _>>()?
-            }
-        };
-        (spec.sample_rate, ch, raw)
-    };
+    let info = kit::sound_file::info(path)?;
+    let snd = kit::sound_file::read_start(path, (max_s as f64 * info.rate as f64) as usize)?;
+    let (rate, ch, raw) = (snd.rate, snd.channels.max(1), snd.samples);
     let mut x: Vec<f32> = raw.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
     let cut = (max_s as f64 * rate as f64) as usize;
     if x.len() >= cut {

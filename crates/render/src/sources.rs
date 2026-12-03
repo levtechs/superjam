@@ -295,17 +295,9 @@ pub fn keys_progression(frames: usize, rate: f32, bpm: f32, beats: f32) -> Vec<f
 
 /// Reads a WAV file as mono at `rate`, without a length change.
 pub fn load_wav_mono(path: &Path, rate: u32) -> Result<Vec<f32>> {
-    let mut r = hound::WavReader::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let spec = r.spec();
-    let ch = spec.channels.max(1) as usize;
-    let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => r.samples::<f32>().filter_map(|s| s.ok()).collect(),
-        hound::SampleFormat::Int => {
-            let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
-            r.samples::<i32>().filter_map(|s| s.ok()).map(|v| v as f32 * scale).collect()
-        }
-    };
-    let mono: Vec<f32> = raw.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
+    let snd = kit::sound_file::read(path)?;
+    let spec = hound::WavSpec { channels: snd.channels as u16, sample_rate: snd.rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    let mono: Vec<f32> = snd.mono();
     if spec.sample_rate == rate || mono.is_empty() {
         return Ok(mono);
     }

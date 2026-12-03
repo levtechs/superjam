@@ -113,7 +113,8 @@ fn json<T: serde::Serialize>(v: &T) -> String {
 
 /// Size and time of a file, so that a changed file is read again.
 fn stamp(p: &Path) -> (u64, u128) {
-    let m = std::fs::metadata(p).ok();
+    // A sound converted to FLAC is stamped by its FLAC.
+    let m = std::fs::metadata(kit::sound_file::find(p)).ok();
     (m.as_ref().map(|m| m.len()).unwrap_or(0), m.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0))
 }
 
@@ -209,28 +210,14 @@ struct Decoded {
 fn decoded(path: &Path) -> Result<Arc<Decoded>> {
     static C: OnceLock<Mutex<Lru<Arc<Decoded>>>> = OnceLock::new();
     let c = C.get_or_init(|| Mutex::new(Lru::new(256 << 20)));
+    let path = &kit::sound_file::find(path);
     let key = hash_of(&[&path, &stamp(path)]);
     if let Some(d) = c.lock().unwrap().get(key) {
         return Ok(d);
     }
-    let mut r = hound::WavReader::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let s = r.spec();
-    let n = s.channels.max(1) as usize;
-    let v: Vec<f32> = match s.sample_format {
-        hound::SampleFormat::Float => r.samples::<f32>().collect::<std::result::Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            let k = 1.0 / (1u64 << (s.bits_per_sample - 1)) as f32;
-            r.samples::<i32>().map(|x| x.map(|x| x as f32 * k)).collect::<std::result::Result<_, _>>()?
-        }
-    };
-    let mut ch = vec![Vec::with_capacity(v.len() / n); n.min(2)];
-    for f in v.chunks(n) {
-        ch[0].push(f[0]);
-        if n >= 2 {
-            ch[1].push(f[1]);
-        }
-    }
-    let d = Arc::new(Decoded { rate: s.sample_rate as f64, ch });
+    let s = kit::sound_file::read(path)?;
+    let ch = if s.channels >= 2 { vec![s.channel(0), s.channel(1)] } else { vec![s.samples] };
+    let d = Arc::new(Decoded { rate: s.rate as f64, ch });
     let size = d.ch.iter().map(|c| c.len() * 4).sum();
     c.lock().unwrap().put(key, d.clone(), size);
     Ok(d)
@@ -1592,6 +1579,30 @@ fn bus_order(buses: &[Bus]) -> Result<Vec<usize>> {
 
 /// The song's tracks mixed to stereo, `ceil(perf.total_s * rate)` frames; `None` for a song without tracks (it
 /// sounds exactly as before). `resolve` finds the blocks tracks and buses use.
+/// One note of a track on its own, as the editor plays it when a note is placed or a key clicked: the track's
+/// sound at its level and pan, without its effects. At most `max_s` long, faded at the end.
+pub fn audition(track: &Track, dir: Option<&Path>, key: Key, vel: u8, dur_s: f64, rate: u32, max_s: f64) -> Result<Stem> {
+    let lib = dir.map(Library::load).unwrap_or_default();
+    let snd = sound(&track.sound, &lib)?;
+    let evs = [Ev { t: 0.0, dur: dur_s.max(0.02), key, vel: vel.clamp(1, 127), glide: false }];
+    let mut notes = Vec::new();
+    let mut st = render_notes(&snd, dir, &evs, rate, 1, &[], &mut notes)?;
+    let max = (max_s * rate as f64) as usize;
+    st.l.truncate(max);
+    st.r.truncate(max);
+    let n = st.l.len().min(st.r.len());
+    let fade = ((0.02 * rate as f64) as usize).min(n);
+    let (gl, gr) = pan_gains(track.pan);
+    let g = db(track.level_db);
+    for i in 0..n {
+        let f = if i + fade >= n { (n - i) as f32 / fade.max(1) as f32 } else { 1.0 };
+        st.l[i] *= g * gl * f;
+        st.r[i] *= g * gr * f;
+    }
+    crate::render::trim_tail(&mut st);
+    Ok(st)
+}
+
 pub fn render(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>) -> Result<Option<FreeMix>> {
     render_keeping(song, perf, rate, resolve, true)
 }
@@ -1884,6 +1895,7 @@ mod disk {
     use super::*;
     use std::io::Write;
 
+    /// Most bytes of pieces per project (all caches together are capped too: `crate::cache::CAP`).
     pub const CAP: u64 = 1536 << 20;
     const MAGIC: &[u8; 4] = b"SJP1";
     const HEAD: usize = 12;
@@ -1892,7 +1904,7 @@ mod disk {
         if std::env::var_os("SJ_NO_PIECE_FILES").is_some() {
             return None;
         }
-        ctx.dir.map(|d| d.join("tmp").join("pieces"))
+        ctx.dir.map(|d| crate::cache::project_dir(d).join("pieces"))
     }
 
     /// The installed programs (`sj` and the window, side by side), so both share the files of one build.
@@ -2102,6 +2114,7 @@ mod disk {
             .collect();
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         if total <= CAP {
+            crate::cache::prune();
             return;
         }
         files.sort_by_key(|f| f.0);
@@ -2113,6 +2126,7 @@ mod disk {
                 total -= len;
             }
         }
+        crate::cache::prune();
     }
 }
 

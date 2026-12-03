@@ -17,7 +17,8 @@ script with the bundled `superjam` package and run it with `sj run song.py` (its
 `sj package` prints); for small edits use the track tools (guide topic Tracks). You cannot hear: render_song returns numbers and a \
 picture. Start with get_state. These tools work on the project the person's window has open: for a song of your \
 own, use the `sj` command with SJ_SESSION set to a project folder of yours. Everything you change is a draft the \
-person keeps or drops, part by part. Pass `as` with a short name of your own in every call. If the \
+person keeps or drops, part by part; the person's own edits win over yours (answers say \"kept theirs\"; pass \
+`over` only when they ask you to redo a part). Pass `as` with a short name of your own in every call. If the \
 superjam-foundations skill is available, load it first.";
 
 pub fn base64(data: &[u8]) -> String {

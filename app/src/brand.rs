@@ -53,6 +53,16 @@ pub fn toolbar(ui: &mut egui::Ui, height: f32) -> egui::Response {
     }
 }
 
+const MARK: &[u8] = include_bytes!("../assets/icon-64.png");
+
+/// The mark alone, for a top bar with no room for the name.
+pub fn mark(ui: &mut egui::Ui, height: f32) -> egui::Response {
+    match texture(ui.ctx(), "mark", MARK) {
+        Some(t) => ui.add(egui::Image::new((t.id(), egui::vec2(height, height))).sense(egui::Sense::hover())).on_hover_text("SuperJam"),
+        None => ui.label(egui::RichText::new("SJ").strong()),
+    }
+}
+
 const WORDMARK: &[u8] = include_bytes!("../assets/wordmark.png");
 
 /// The full "SuperJam" wordmark (mark plus name) for the start page, `height` points tall.

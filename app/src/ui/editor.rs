@@ -55,6 +55,15 @@ pub struct Editor {
     file_path: String,
     /// Where the grid should scroll to once, in ticks: the first note when the editor opens.
     scroll_to: Option<i64>,
+    /// Just opened: the Editor panel should come to the front.
+    pub fresh: bool,
+    /// The band's own drums in this part (the jam's groove), not a track.
+    pub band_drums: bool,
+    /// The pointer is over the editor (Space then loops its part).
+    hovered: bool,
+    drawn: bool,
+    /// What was looping before Space in the editor looped this part, to go back to when it stops.
+    restore: Option<Option<String>>,
 }
 
 impl Editor {
@@ -79,7 +88,17 @@ impl Editor {
             more: false,
             file_path: String::new(),
             scroll_to: None,
+            fresh: true,
+            band_drums: false,
+            hovered: false,
+            drawn: false,
+            restore: None,
         }
+    }
+
+    /// The band's drums in one part.
+    pub fn band_drums(section: &str) -> Editor {
+        Editor { band_drums: true, ..Editor::new("", section) }
     }
 
     /// Reads the track's clips in the section afresh (when the song changed and nothing is held).
@@ -165,35 +184,124 @@ pub fn param_words(param: &str) -> String {
 }
 
 impl St {
-    /// The editor window, when open.
+    /// After each frame: brings a freshly opened editor to the front, and sends notes ready to be heard.
     pub(super) fn editor_window(&mut self, ctx: &egui::Context) {
-        let Some(mut ed) = self.tracks_ui.editor.take() else { return };
-        // While the view is being rebuilt the editor waits (it stays open).
+        while let Some(v) = audition::ready() {
+            let _ = self.remote.send(crate::engine::Msg::Preview(v));
+        }
+        let Some(ed) = self.tracks_ui.editor.as_mut() else { return };
+        if !std::mem::take(&mut ed.drawn) {
+            ed.hovered = false;
+        }
+        if std::mem::take(&mut ed.fresh) {
+            let (drums, section) = (ed.band_drums, ed.section.clone());
+            if drums && self.view.as_ref().is_some_and(|v| v.section.as_deref() != Some(section.as_str())) {
+                // The drum grid works on the part that loops.
+                self.select(Some(section));
+            }
+            self.want_panel = Some(super::Tab::Editor);
+            ctx.request_repaint();
+        }
+    }
+
+    /// The Editor tab's name: what it edits.
+    pub(super) fn editor_title(&self) -> String {
+        let Some(ed) = self.tracks_ui.editor.as_ref() else { return "Editor".into() };
+        let part = self.view.as_ref().map(|v| super::song::section_label(v, &ed.section)).unwrap_or_else(|| ed.section.clone());
+        if ed.band_drums {
+            return format!("Drums in {part}");
+        }
+        let name = self.view.as_ref().and_then(|v| v.tracks.as_ref()).and_then(|tv| tv.track(&ed.track)).map(|t| t.name.clone()).unwrap_or_else(|| ed.track.clone());
+        format!("{name} in {part}")
+    }
+
+    /// Opens the band's drums of one part in the editor.
+    pub fn open_band_drums(&mut self, section: &str) {
+        self.tracks_ui.editor = Some(Editor::band_drums(section));
+    }
+
+    /// Space: with the editor in front or under the pointer, loops its part (with the band, as it sounds in the
+    /// song); otherwise plays or stops as usual.
+    pub(super) fn space(&mut self, editor_focused: bool) {
+        let Some(ed) = self.tracks_ui.editor.as_mut() else { return self.toggle_play() };
+        if !(editor_focused || ed.hovered) {
+            return self.toggle_play();
+        }
+        let section = ed.section.clone();
+        if self.playing {
+            let back = ed.restore.take();
+            self.toggle_play();
+            // Back to what looped before, unless the person has looped something else meanwhile.
+            if let Some(back) = back
+                && self.view.as_ref().is_some_and(|v| v.section.as_deref() == Some(section.as_str()))
+                && back.as_deref() != Some(section.as_str())
+            {
+                self.select(back);
+            }
+            return;
+        }
+        let looping = self.view.as_ref().and_then(|v| v.section.clone());
+        if looping.as_deref() != Some(section.as_str()) {
+            ed.restore = Some(looping);
+            self.select(Some(section));
+        } else {
+            ed.restore = None;
+        }
+        self.toggle_play();
+    }
+
+    /// The Editor panel: the notes of the track (or the band's drums) the person double-clicked.
+    pub(super) fn editor_panel(&mut self, ui: &mut Ui) {
+        let Some(mut ed) = self.tracks_ui.editor.take() else {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Double-click a track in a part (on the Song tab) to write its notes here.").weak());
+            return;
+        };
+        ed.drawn = true;
+        ed.hovered = ui.rect_contains_pointer(ui.max_rect());
+        if ed.band_drums {
+            self.editor_band_drums(ui, &ed);
+            self.tracks_ui.editor = Some(ed);
+            return;
+        }
+        // While the view is being rebuilt the editor waits.
         let Some(tv) = self.view.as_ref().and_then(|v| v.tracks.clone()) else {
             self.tracks_ui.editor = Some(ed);
             return;
         };
-        let Some(t) = tv.track(&ed.track).cloned() else {
-            // The track went away (removed or undone).
+        let (Some(t), Some(sec)) = (tv.track(&ed.track).cloned(), tv.secs.get(&ed.section).cloned()) else {
+            // The track or the part went away (removed or undone).
+            ui.label(RichText::new("That track or part is gone. Double-click another on the Song tab.").weak());
             return;
         };
-        let Some(sec) = tv.secs.get(&ed.section).cloned() else { return };
+        if !ed.loaded {
+            // The sound loads now, so the first note placed is heard at once.
+            let key = t.parts.get(&ed.section).and_then(|c| c.iter().find_map(|c| if let Clip::Notes(n) = c { n.notes.first().map(|n| n.key.clone()) } else { None }));
+            let key = key.or_else(|| tv.is_kit(&t).then(|| tv.rows_of(&t).first().cloned().map(Key::Row)).flatten()).unwrap_or(Key::Pitch(60));
+            audition::warm(&t, Some(tv.dir.clone()), key, self.remote.rate);
+        }
         if !ed.loaded || (ed.rev != tv.rev && ed.drag.is_none()) {
             ed.load(&t, tv.rev);
         }
-        let mut open = true;
-        let title = format!("{} in {}", t.name, crate::builder::part_title(&ed.section));
-        egui::Window::new(RichText::new(&title).strong())
-            .id(egui::Id::new("track-editor"))
-            .open(&mut open)
-            .default_size(vec2(920.0, 520.0))
-            .max_height((ctx.content_rect().height() - 80.0).max(240.0))
-            .resizable(true)
-            .collapsible(false)
-            .show(ctx, |ui| self.editor_body(ui, &mut ed, &tv, &t, &sec));
-        if open {
+        self.editor_body(ui, &mut ed, &tv, &t, &sec);
+        // Something in the body may have opened another editor (it replaces this one).
+        if self.tracks_ui.editor.is_none() {
             self.tracks_ui.editor = Some(ed);
         }
+    }
+
+    /// The band's drums in the editor: the drum grid of the part that loops.
+    fn editor_band_drums(&mut self, ui: &mut Ui, ed: &Editor) {
+        if !self.view.as_ref().and_then(|v| v.drums.as_ref()).is_some_and(|d| d.section == ed.section) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("The drum grid shows the part that loops.").weak());
+                if ui.button("Loop this part").clicked() {
+                    self.select(Some(ed.section.clone()));
+                }
+            });
+            return;
+        }
+        ui.push_id(("editor-drums", &ed.section), |ui| self.drums_panel(ui));
     }
 
     fn editor_body(&mut self, ui: &mut Ui, ed: &mut Editor, tv: &TracksView, t: &Track, sec: &SecInfo) {
@@ -286,6 +394,14 @@ impl St {
         let mut commit_curve: Option<usize> = None;
         let mut commit_audio: Option<usize> = None;
         let mut remove_curve: Option<usize> = None;
+        // A note to hear: its key, how hard and how long (ticks).
+        let mut hear: Option<(Key, u8, i64)> = None;
+        // Where the playhead is in this part, when this part is the one looping.
+        let play_tick = self.view.as_ref().filter(|v| v.section.as_deref() == Some(ed.section.as_str())).and_then(|v| {
+            let (a, b) = v.range?;
+            let at = self.playhead();
+            (at >= a && at < b).then(|| ((at - a) as f64 / v.rate.max(1) as f64 * sec.tempo / 60.0 * TPQ as f64) as i64)
+        });
         // A sound file for a row (from its menu), and what a file dropped now would go to.
         let mut file_act: Option<(super::tracks::FileTo, String)> = None;
         let mut drop_to: Option<super::tracks::FileTo> = None;
@@ -301,6 +417,7 @@ impl St {
             let bar = sec.bar_ticks().max(TPQ);
             area = area.horizontal_scroll_offset(((at / bar - 1).max(0) * bar) as f32 * px_tick);
         }
+        let follow = self.playing;
         area.show(ui, |ui| {
             let curves_h = ed.curves.len() as f32 * CURVE_H;
             let audio_h = if ed.audio.is_empty() { 0.0 } else { 30.0 };
@@ -334,6 +451,9 @@ impl St {
                     Key::Pitch(n) => super::tracks::FileTo::Zone(Some(*n)),
                 };
                 let kresp = ui.interact(kr, ui.id().with(("editor-key", i)), Sense::click());
+                if kresp.clicked() {
+                    hear = Some((k.clone(), 100, TPQ));
+                }
                 if ui.rect_contains_pointer(kr) {
                     drop_to = Some(to.clone());
                 }
@@ -385,6 +505,15 @@ impl St {
                 let h = n.vel as f32 / 127.0 * (vel.height() - 2.0);
                 p.line_segment([pos2(x + 1.0, vel.bottom()), pos2(x + 1.0, vel.bottom() - h)], Stroke::new(2.5, if ed.selected == Some(i) { Color32::WHITE } else { colour }));
             }
+            if let Some(pt) = play_tick {
+                let x = x_of(pt);
+                p.line_segment([pos2(x, grid.top()), pos2(x, vel.bottom())], Stroke::new(1.5, Color32::WHITE));
+                // While it plays, the grid turns the page when the playhead reaches its edge.
+                let clip = ui.clip_rect();
+                if follow && ed.drag.is_none() && (x > clip.right() - 8.0 || x < clip.left() + 60.0) {
+                    ui.scroll_to_rect(Rect::from_x_y_ranges(x - 60.0..=x - 59.0, grid.top()..=grid.top() + 1.0), Some(egui::Align::Min));
+                }
+            }
             p.extend(key_shapes);
             p.rect_stroke(vel, 0.0, Stroke::new(0.5, Color32::from_gray(70)), egui::StrokeKind::Inside);
             p.text(pos2(kx + 4.0, vel.center().y), egui::Align2::LEFT_CENTER, "How hard", egui::FontId::proportional(10.0), v.weak_text_color());
@@ -402,6 +531,8 @@ impl St {
                         let r = note_rect(&ed.notes[i]).unwrap();
                         ed.selected = Some(i);
                         ed.drag = Some(if pos.x > r.right() - 6.0_f32.min(r.width() / 3.0) { Drag::Resize { idx: i } } else { Drag::Move { idx: i, grab: tick_of(pos.x) - ed.notes[i].at } });
+                        let n = &ed.notes[i];
+                        hear = Some((n.key.clone(), n.vel, n.len));
                     }
                 }
             }
@@ -412,6 +543,9 @@ impl St {
                             let at = snap_to(tick_of(pos.x) - grab, ed.snap).clamp(-sec.bar_ticks(), ticks - 1);
                             let row = (((pos.y - grid.top()) / row_h).floor() as isize).clamp(0, rows.len() as isize - 1) as usize;
                             if let Some(n) = ed.notes.get_mut(idx) {
+                                if n.key != rows[row] {
+                                    hear = Some((rows[row].clone(), n.vel, n.len));
+                                }
                                 n.at = at;
                                 n.key = rows[row].clone();
                             }
@@ -427,6 +561,11 @@ impl St {
                 }
             }
             if resp.drag_stopped() && matches!(ed.drag, Some(Drag::Move { .. } | Drag::Resize { .. })) {
+                if let Some(Drag::Resize { idx }) = ed.drag
+                    && let Some(n) = ed.notes.get(idx)
+                {
+                    hear = Some((n.key.clone(), n.vel, n.len));
+                }
                 ed.drag = None;
                 commit_notes = true;
             }
@@ -439,6 +578,7 @@ impl St {
                             let at = snap_down(tick_of(pos.x), ed.snap).max(0);
                             let len = if ed.snap > 1 { ed.snap } else { TPQ / 4 };
                             ed.notes.push(Note { at, len, key: rows[row].clone(), vel: 100, glide: 0 });
+                            hear = Some((rows[row].clone(), 100, len));
                             ed.selected = Some(ed.notes.len() - 1);
                             commit_notes = true;
                         }
@@ -493,6 +633,9 @@ impl St {
                     }
                 }
                 if vresp.drag_stopped() || vresp.clicked() {
+                    if let Some(n) = ed.notes.get(idx) {
+                        hear = Some((n.key.clone(), n.vel, n.len));
+                    }
                     ed.drag = None;
                     commit_notes = true;
                 }
@@ -654,6 +797,10 @@ impl St {
             }).weak());
         });
 
+        if let Some((key, vel, len)) = hear {
+            let secs = len.max(1) as f64 * 60.0 / (sec.tempo.max(1.0) * TPQ as f64);
+            audition::hear(ui.ctx(), t, Some(tv.dir.clone()), key, vel, secs, self.remote.rate);
+        }
         // Save what the gesture did, once.
         let (track, section, name) = (t.id.clone(), ed.section.clone(), t.name.clone());
         let part = crate::builder::part_title(&section);
@@ -688,6 +835,79 @@ impl St {
                 self.track_call("set_curve", json!({ "track": track, "section": section, "param": c.param, "points": c.points, "lfos": c.lfos }), format!("{} moves in {part} now.", param_words(&c.param)), format!("a moving setting in {part}"));
             }
         }
+    }
+}
+
+/// Hearing one note at once, through the track's own sound. Notes are made on a thread of their own (a synth or a
+/// sample can take a moment the first time) and handed to the engine by the window after the frame.
+pub(crate) mod audition {
+    use crate::engine::Voice;
+    use song::tracks::{Key, Track};
+    use std::path::PathBuf;
+    use std::sync::mpsc::{Sender, channel};
+    use std::sync::{Mutex, OnceLock};
+
+    struct Job {
+        track: Track,
+        dir: Option<PathBuf>,
+        key: Key,
+        vel: u8,
+        dur_s: f64,
+        rate: u32,
+        /// Only made ready (loaded), not heard.
+        warm: bool,
+        ctx: Option<egui::Context>,
+    }
+
+    static TX: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+    static READY: Mutex<Option<Box<Voice>>> = Mutex::new(None);
+
+    fn send(job: Job) {
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = channel::<Job>();
+            std::thread::Builder::new()
+                .name("audition".into())
+                .spawn(move || {
+                    while let Ok(mut job) = rx.recv() {
+                        // Only the newest note matters: a fast drag leaves older ones behind.
+                        while let Ok(next) = rx.try_recv() {
+                            job = next;
+                        }
+                        let Ok(st) = song::track_render::audition(&job.track, job.dir.as_deref(), job.key, job.vel, job.dur_s, job.rate, 2.0) else { continue };
+                        if job.warm || st.l.is_empty() {
+                            continue;
+                        }
+                        *READY.lock().unwrap() = Some(Box::new(Voice { l: st.l, r: st.r }));
+                        if let Some(c) = job.ctx {
+                            c.request_repaint();
+                        }
+                    }
+                })
+                .expect("audition thread");
+            Mutex::new(tx)
+        });
+        let _ = tx.lock().unwrap().send(job);
+    }
+
+    /// Plays one note of the track (its length capped at a second and a half).
+    pub fn hear(ctx: &egui::Context, track: &Track, dir: Option<PathBuf>, key: Key, vel: u8, dur_s: f64, rate: u32) {
+        if track.sound.trim().is_empty() {
+            return;
+        }
+        send(Job { track: track.clone(), dir, key, vel, dur_s: dur_s.clamp(0.05, 1.5), rate, warm: false, ctx: Some(ctx.clone()) });
+    }
+
+    /// Loads the track's sound ahead of the first note.
+    pub fn warm(track: &Track, dir: Option<PathBuf>, key: Key, rate: u32) {
+        if track.sound.trim().is_empty() {
+            return;
+        }
+        send(Job { track: track.clone(), dir, key, vel: 1, dur_s: 0.05, rate, warm: true, ctx: None });
+    }
+
+    /// A note made and waiting to be sent to the engine.
+    pub fn ready() -> Option<Box<Voice>> {
+        READY.lock().unwrap().take()
     }
 }
 

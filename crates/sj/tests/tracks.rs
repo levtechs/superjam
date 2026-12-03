@@ -1,5 +1,5 @@
 //! Free tracks through the tools: a whole change, checks that refuse before writing, the draft tree, a partial keep,
-//! the warning when an agent would undo the person's edit, and the speed of a big change.
+//! the person's own edits staying when an agent changes the same thing, and the speed of a big change.
 
 use serde_json::{Value, json};
 use sj::ctx::Ctx;
@@ -27,7 +27,9 @@ fn scratch(tag: &str) -> (std::path::PathBuf, Ctx) {
 
 fn tracks(ctx: &mut Ctx) -> Value {
     let o = call(ctx, "get_tracks", json!({}));
-    serde_json::from_str(&o.text).unwrap()
+    // News of the person's edits comes first, then the JSON.
+    let at = if o.text.starts_with('{') { 0 } else { o.text.find("\n{").map(|i| i + 1).unwrap() };
+    serde_json::from_str(&o.text[at..]).unwrap()
 }
 
 fn change() -> Value {
@@ -101,12 +103,63 @@ fn small_tools_and_undo_warning() {
     let s = call(&mut ctx, "list_sounds", json!({}));
     assert!(s.text.contains("kit:naked-drums"), "{}", s.text);
 
-    // The person edits Kick after the agent read; the agent's change over it says so.
-    call(&mut ctx, "get_tracks", json!({"as": "tester"}));
-    call(&mut ctx, "set_clip", json!({"as": "human", "track": "Kick", "section": "drop", "clip": "k1", "text": "1.1 kick, 3.1 snare"}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn hits(ctx: &mut Ctx, track: &str, sec: &str) -> usize {
+    let t = tracks(ctx);
+    let tr = t["tracks"].as_array().unwrap().iter().find(|x| x["name"] == track).cloned();
+    tr.map(|tr| tr["parts"][sec].as_array().map(|cl| cl.iter().map(|c| c["notes"].as_array().map_or(0, |n| n.len())).sum()).unwrap_or(0)).unwrap_or(usize::MAX)
+}
+
+#[test]
+fn the_persons_own_edits_stay_when_an_agent_writes_over_them() {
+    let (dir, mut ctx) = scratch("theirs");
+    let kick4 = json!({"tracks": [{"name": "Kick", "parts": {"drop": [{"kind": "notes", "id": "k1", "text": "1.1 kick, 1.2 kick, 1.3 kick, 1.4 kick"}]}}]});
+    call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": change()}));
+    call(&mut ctx, "accept_song", json!({"as": "human"}));
+    // The person thins the kick and turns it down.
+    call(&mut ctx, "set_clip", json!({"as": "human", "track": "Kick", "section": "drop", "clip": "k1", "text": "1.1 kick, 1.3 kick"}));
+    call(&mut ctx, "set_track", json!({"as": "human", "track": "Kick", "level_db": -4}));
+
+    // The agent's next call hears about it first.
+    let o = call(&mut ctx, "get_tracks", json!({"as": "tester", "json": true}));
+    let news = o.data.as_ref().and_then(|d| d["news"].as_str()).map(String::from).unwrap_or_else(|| o.text.clone());
+    assert!(news.contains("track:Kick/drop") && news.contains("track:Kick.level_db"), "{news}");
+
+    // Re-running its script keeps theirs, writes the rest, and says what it kept.
+    let mut again = change();
+    again["tracks"][1]["level_db"] = json!(-2);
+    let o = call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": again}));
+    assert!(o.text.contains("track:Kick/drop: kept theirs"), "{}", o.text);
+    assert_eq!(hits(&mut ctx, "Kick", "drop"), 2);
+    let t = tracks(&mut ctx);
+    let level = |t: &Value, n: &str| t["tracks"].as_array().unwrap().iter().find(|x| x["name"] == n).unwrap()["level_db"].as_f64().unwrap_or(0.0);
+    assert_eq!(level(&t, "Kick"), -4.0);
+    assert_eq!(level(&t, "Bass"), -2.0, "the agent's own change went through");
+
+    // Asked to redo it, the agent passes `over`; the person rejects that, and their edit is theirs again.
+    let o = call(&mut ctx, "apply_song_change", json!({"as": "tester", "over": ["track:Kick/drop"], "change": kick4}));
+    assert!(!o.text.contains("kept theirs"), "{}", o.text);
+    assert_eq!(hits(&mut ctx, "Kick", "drop"), 4);
+    call(&mut ctx, "reject_song", json!({"as": "human"}));
+    assert_eq!(hits(&mut ctx, "Kick", "drop"), 2);
+    let o = call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": kick4}));
+    assert!(o.text.contains("kept theirs"), "{}", o.text);
+    assert_eq!(hits(&mut ctx, "Kick", "drop"), 2);
+    // Knowing their edit, a new idea of the agent's for that part goes in (the person was told what it did).
     let o = call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": {"tracks": [
-        {"name": "Kick", "parts": {"drop": [{"kind": "notes", "id": "k1", "text": "1.1 kick"}]}}]}}));
-    assert!(o.text.contains("would undo") && o.text.contains("track:Kick/drop"), "{}", o.text);
+        {"name": "Kick", "parts": {"drop": [{"kind": "notes", "id": "k1", "text": "1.1 kick, 1.3 kick, 1.4 kick"}]}}]}}));
+    assert!(!o.text.contains("kept theirs"), "{}", o.text);
+    assert_eq!(hits(&mut ctx, "Kick", "drop"), 3);
+    call(&mut ctx, "reject_song", json!({"as": "human"}));
+
+    // A track the person removed stays removed.
+    call(&mut ctx, "accept_song", json!({"as": "human"}));
+    call(&mut ctx, "remove_track", json!({"as": "human", "track": "Bass"}));
+    let o = call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": change()}));
+    assert!(o.text.contains("track:Bass: kept theirs (they removed it)"), "{}", o.text);
+    assert_eq!(hits(&mut ctx, "Bass", "drop"), usize::MAX);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -171,4 +224,26 @@ fn audio_clip_at_a_place_and_remove_by_name() {
     call(&mut ctx, "remove_track", json!({"name": "Kick"}));
     assert!(!tracks(&mut ctx)["tracks"].as_array().unwrap().iter().any(|t| t["name"] == "Kick"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_edit_during_a_draft_keeps_only_what_the_person_touched() {
+    let (dir, mut ctx) = scratch("rebase");
+    call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": change()}));
+    call(&mut ctx, "accept_song", json!({"as": "human"}));
+    // The agent's draft changes the kick and the bass; the person turns the bass down meanwhile.
+    call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": {"tracks": [
+        {"name": "Kick", "parts": {"drop": [{"kind": "notes", "id": "k1", "text": "1.1 kick"}]}},
+        {"name": "Bass", "parts": {"drop": [{"kind": "notes", "id": "b1", "text": "1.1 A1 1/4"}]}}]}}));
+    call(&mut ctx, "set_track", json!({"as": "human", "track": "Bass", "level_db": -6}));
+    let song = sj::tools::call(&mut ctx, "get_state", &json!({}), None);
+    assert!(!song.is_error, "{}", song.text);
+    // Rejecting the draft leaves the person's level and none of the agent's notes.
+    call(&mut ctx, "reject_song", json!({"as": "human"}));
+    assert_eq!(hits(&mut ctx, "Kick", "drop"), 4);
+    assert_eq!(hits(&mut ctx, "Bass", "drop"), 2);
+    let t = tracks(&mut ctx);
+    let bass = t["tracks"].as_array().unwrap().iter().find(|x| x["name"] == "Bass").unwrap().clone();
+    assert_eq!(bass["level_db"].as_f64(), Some(-6.0), "{bass}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

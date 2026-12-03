@@ -176,6 +176,11 @@ For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for 
 - `song.submit(note)` sends everything as **one draft**, one undo. The person keeps it whole or part by part.
   Run the script again after a change: it sends a new draft with only what differs. Nothing is kept until the person
   keeps it, unless they asked you to (`sj call keep_draft {}`).
+- **The person's edits win.** `sj.open()` prints what they changed in the window since your last run (to stderr).
+  When your script sends a part they edited as it was before their edit (the script was written before it), their
+  version stays and the answer says "kept theirs"; everything else you wrote goes in. Put their edit into your
+  script so the next run agrees. A new version of that part, written after you saw their edit, goes in. To put
+  your old one back because they asked: `song.submit(note, over=["track:Kick/drop-1"])` (or `over=["all"]`).
 - `song.render()` returns SuperJam's numbers: loudness per section and per track, bands, clipping, a picture path.
   Fix the music by changing the script (a note, a level, a curve), not by processing the WAV.
 - `song.export("/abs/path/song.wav", loudness=-9)` writes the finished WAV.

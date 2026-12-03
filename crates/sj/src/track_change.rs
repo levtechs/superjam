@@ -1,12 +1,12 @@
 //! `apply_song_change`: a whole change from a script (`docs/song-v2.md` sections 2 and 3), checked in full before
-//! anything is written, saved as one version, answered per track and section with warnings and what it would undo of
-//! edits made since the agent last read the song.
+//! anything is written, saved as one version, answered per track and section with warnings. Keeping the person's own
+//! edits through it is `song::edits`' job (the guard in `store::save`).
 
 use crate::ctx::Ctx;
 use crate::tools::Out;
 use crate::track_check::Checker;
 use crate::track_review;
-use crate::track_tools::{blank_song, reads_get, track_idx, undoes_set, unhook_bus, rename_bus, touched, val};
+use crate::track_tools::{blank_song, track_idx, unhook_bus, rename_bus, touched, val};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use song::model::Section;
@@ -424,22 +424,6 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
         }
     }
 
-    // What it would undo: edits since the version this agent last read.
-    let base = a.get("base").or_else(|| change.get("base")).and_then(|v| v.as_u64()).or_else(|| reads_get(&dir, who));
-    let mut undo: Vec<String> = vec![];
-    if let Some(b) = base.filter(|b| *b != old.rev && *b != 0) {
-        if let Some(bs) = song::draft::version(&dir, b) {
-            let theirs = track_review::tree(&bs, &old);
-            let mine: Vec<String> = track_review::tree(&old, &song).into_iter().map(|n| n.path).collect();
-            for n in theirs {
-                let hit = mine.iter().any(|q| *q == n.path || q.starts_with(&format!("{}/", n.path)) || n.path.starts_with(&format!("{q}/")));
-                if hit {
-                    undo.push(format!("{} ({})", n.path, n.line));
-                }
-            }
-        }
-    }
-
     let master = change.get("master").filter(|m| !m.is_null()).cloned();
     if let Some(m) = &master {
         crate::master::check(ctx, m)?;
@@ -456,9 +440,10 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
         note.push_str(&format!(" ({s})"));
     }
     let same = val(&old) == val(&song);
-    let rev = if same && old.rev != 0 { old.rev } else { store::save(&dir, song.clone(), &note)?.rev };
-    let undo_paths: Vec<String> = undo.iter().map(|u| u.split(" (").next().unwrap_or(u).to_string()).collect();
-    undoes_set(&dir, rev, &undo_paths);
+    // What was written (the person's own edits may have stayed in place of parts of it: song::edits).
+    let song = if same && old.rev != 0 { song } else { store::save(&dir, song, &note)? };
+    let rev = if same && old.rev != 0 { old.rev } else { song.rev };
+    let same = same || rev == old.rev;
     let per = track_review::summary(&old, &song);
     let mut text = if same && master.is_some() {
         format!("The song itself is as it was (version {rev}); the master changed.")
@@ -474,8 +459,5 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
     if !chk.warnings.is_empty() {
         text.push_str(&format!("\nWarnings:\n{}", chk.warnings.join("\n")));
     }
-    if !undo.is_empty() {
-        text.push_str(&format!("\nThis would undo edits made since you read version {}:\n{}", base.unwrap_or(0), undo.join("\n")));
-    }
-    Ok(Out { text, data: Some(json!({"rev": rev, "changes": per, "library": lines, "sections": sec_lines, "warnings": chk.warnings, "would_undo": undo_paths})), ..Default::default() })
+    Ok(Out { text, data: Some(json!({"rev": rev, "changes": per, "library": lines, "sections": sec_lines, "warnings": chk.warnings})), ..Default::default() })
 }

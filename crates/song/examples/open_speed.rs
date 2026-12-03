@@ -46,7 +46,7 @@ fn main() -> anyhow::Result<()> {
             diff
         );
         // Kept on disk: opened the first time (renders and writes), then again (reads).
-        let _ = std::fs::remove_dir_all(dir.join("cache"));
+        let _ = std::fs::remove_dir_all(song::cache::project_dir(&dir).join("stems"));
         let mut c3 = StemCache::default();
         let t = Instant::now();
         let p = perform(&song)?;
@@ -72,7 +72,7 @@ fn main() -> anyhow::Result<()> {
             c4.from_disk,
             c4.renders
         );
-        let _ = std::fs::remove_dir_all(dir.join("cache"));
+        let _ = std::fs::remove_dir_all(song::cache::project_dir(&dir).join("stems"));
         // One part's tempo changed (as from the part tab), with the cache warm.
         let mut changed = song.clone();
         let id = changed.order[changed.order.len() / 2].clone();

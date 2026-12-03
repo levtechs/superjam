@@ -64,7 +64,7 @@ fn read_version(dir: &Path, rev: u64) -> Option<Song> {
     if rev == 0 {
         return None;
     }
-    std::fs::read_to_string(store::version_path(dir, rev)).ok().and_then(|t| serde_json::from_str(&t).ok())
+    store::read_version(dir, rev)
 }
 
 /// One stored version of the song (None for 0 or a missing one).
@@ -91,84 +91,25 @@ fn bare(s: &Song) -> Value {
     v
 }
 
-/// A human change on top of a pending draft is kept at once: what the person
-/// changed (in sections the accepted song has, and the song's title, key,
-/// style, seed, ending and order when its sections are all there) is copied
-/// into the accepted song, saved as a version of its own. Returns the rev the
-/// accepted record should point at, or None when nothing carries over.
+/// A human change on top of a pending draft is kept at once: exactly what the person changed (path by path, see
+/// `edits`: a setting, one track's clips in one section, a curve, a section's chords, ...) is copied into the
+/// accepted song, saved as a version of its own. The rest of the draft stays a draft. Returns the rev the accepted
+/// record should point at, or None when nothing carries over.
 fn rebase(dir: &Path, accepted: u64, before: u64, after: u64) -> Result<Option<u64>> {
-    let (Some(mut acc), Some(b), Some(a)) = (read_version(dir, accepted), read_version(dir, before), read_version(dir, after)) else { return Ok(None) };
-    let mut moved = false;
-    for sec in &a.sections {
-        let human = b.section(&sec.id).map(|o| val(o) != val(sec)).unwrap_or(false);
-        if human {
-            if let Some(slot) = acc.sections.iter_mut().find(|x| x.id == sec.id) {
-                *slot = sec.clone();
-                moved = true;
-            }
-        }
+    let (Some(acc), Some(b), Some(a)) = (read_version(dir, accepted), read_version(dir, before), read_version(dir, after)) else { return Ok(None) };
+    let keys = crate::edits::changed(&crate::edits::flat(&b), &crate::edits::flat(&a));
+    if keys.is_empty() {
+        return Ok(None);
     }
-    if b.title != a.title {
-        acc.title = a.title.clone();
-        moved = true;
+    let mut acc = crate::edits::take(&acc, &a, &keys)?;
+    // What points at sections the kept song doesn't have stays in the draft.
+    let ids: std::collections::BTreeSet<String> = acc.sections.iter().map(|s| s.id.clone()).collect();
+    acc.order.retain(|o| ids.contains(o));
+    for t in acc.tracks.iter_mut() {
+        t.parts.retain(|k, _| ids.contains(k));
+        t.curves.retain(|k, _| ids.contains(k));
     }
-    if b.key != a.key {
-        acc.key = a.key.clone();
-        moved = true;
-    }
-    if b.style != a.style {
-        acc.style = a.style.clone();
-        moved = true;
-    }
-    if b.seed != a.seed {
-        acc.seed = a.seed;
-        moved = true;
-    }
-    if b.ending != a.ending {
-        acc.ending = a.ending.clone();
-        moved = true;
-    }
-    if b.order != a.order && a.order.iter().all(|id| acc.section(id).is_some()) {
-        acc.order = a.order.clone();
-        moved = true;
-    }
-    // Free tracks (by id) and buses (by name) the person changed, added or removed.
-    for t in &a.tracks {
-        if b.tracks.iter().find(|x| x.id == t.id) == Some(t) {
-            continue;
-        }
-        let mut t = t.clone();
-        t.parts.retain(|k, _| acc.section(k).is_some());
-        t.curves.retain(|k, _| acc.section(k).is_some());
-        match acc.tracks.iter_mut().find(|x| x.id == t.id) {
-            Some(slot) => *slot = t,
-            None => acc.tracks.push(t),
-        }
-        moved = true;
-    }
-    for t in &b.tracks {
-        if !a.tracks.iter().any(|x| x.id == t.id) && acc.tracks.iter().any(|x| x.id == t.id) {
-            acc.tracks.retain(|x| x.id != t.id);
-            moved = true;
-        }
-    }
-    for x in &a.buses {
-        if b.buses.iter().find(|y| y.name == x.name) == Some(x) {
-            continue;
-        }
-        match acc.buses.iter_mut().find(|y| y.name == x.name) {
-            Some(slot) => *slot = x.clone(),
-            None => acc.buses.push(x.clone()),
-        }
-        moved = true;
-    }
-    for x in &b.buses {
-        if !a.buses.iter().any(|y| y.name == x.name) && acc.buses.iter().any(|y| y.name == x.name) {
-            acc.buses.retain(|y| y.name != x.name);
-            moved = true;
-        }
-    }
-    if !moved {
+    if acc.check().is_err() {
         return Ok(None);
     }
     if bare(&acc) == bare(&a) {
@@ -195,8 +136,7 @@ pub fn reject(dir: &Path) -> Result<(u64, Song)> {
     if acc.rev == 0 {
         bail!("nothing was accepted yet, so there is no version to go back to; undo_song steps back, accept_song keeps this one");
     }
-    let text = std::fs::read_to_string(store::version_path(dir, acc.rev)).with_context(|| format!("the accepted version {} is missing", acc.rev))?;
-    let old: Song = serde_json::from_str(&text)?;
+    let old = store::read_version(dir, acc.rev).with_context(|| format!("the accepted version {} is missing", acc.rev))?;
     let back = store::save(dir, old, &format!("rejected the draft (version {}), back to the accepted version {}", cur.rev, acc.rev))?;
     save(dir, &Accepted { rev: back.rev, by: None })?;
     Ok((cur.rev, back))
@@ -314,7 +254,7 @@ pub fn pending(dir: &Path) -> Result<Option<(Value, Option<Song>)>> {
     if acc.rev == cur.rev {
         return Ok(None);
     }
-    let old: Option<Song> = if acc.rev == 0 { None } else { std::fs::read_to_string(store::version_path(dir, acc.rev)).ok().and_then(|t| serde_json::from_str(&t).ok()) };
+    let old: Option<Song> = if acc.rev == 0 { None } else { store::read_version(dir, acc.rev) };
     let changes = match &old {
         Some(o) => changes(o, &cur),
         None => vec!["the whole song is new (nothing accepted yet)".to_string()],

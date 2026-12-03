@@ -1054,17 +1054,22 @@ class Song:
             lines.append(f"{t['name']}: " + "; ".join(bits) + (f"; {nc} curves" if nc else ""))
         return "\n".join(lines)
 
-    def submit(self, note: str = "", out: str | None = None) -> str:
+    def submit(self, note: str = "", out: str | None = None, over: list[str] | None = None) -> str:
         """Send everything this script placed to SuperJam as one change (one draft version, one undo). Returns
-        (does not print) SuperJam's answer: what changed per track and section, warnings, and what it would undo of the
-        person's own edits. Without a project (SJ_DRY=1) it writes the change to a file and prints a summary."""
+        (does not print) SuperJam's answer: what changed per track and section, warnings, and which of the person's
+        own edits it kept (what they changed themselves stays theirs; your version of it is not written). `over`:
+        paths of theirs to replace anyway (e.g. ["track:Kick/drop-1"] or ["all"]), only when the person asks you
+        to redo them. Without a project (SJ_DRY=1) it writes the change to a file and prints a summary."""
         ch = self.change(note)
         path = Path(out or os.environ.get("SJ_CHANGE_OUT") or Path(tempfile.gettempdir()) /
                     f"superjam-change-{os.getpid()}.json")
         path.write_text(json.dumps(ch, indent=None, separators=(",", ":")))
         if _dry():
             return f"(dry run: no project; the change is in {path})\n" + self.summary(ch)
-        return _call("apply_song_change", {"file": str(path), "as": self.as_})
+        a = {"file": str(path), "as": self.as_}
+        if over:
+            a["over"] = list(over)
+        return _call("apply_song_change", a)
 
     def render(self, sections: list[str] | None = None, name: str | None = None, **extra) -> str:
         """render_song: SuperJam renders the song (draft included) and answers with measurements per section and per
@@ -1122,9 +1127,16 @@ def open(whole_song: bool = False, as_: str | None = None) -> Song:
     _LIB["samplers"].clear()
     if _dry():
         return Song({}, whole_song, who)
-    raw = _call("get_tracks", {"as": who})
+    b = _sj_bin()
+    r = subprocess.run([b, "call", "get_tracks", json.dumps({"as": who}), "--json"], capture_output=True, text=True)
     try:
-        state = json.loads(raw[raw.index("{"):])
-    except ValueError:
-        raise SuperJamError(f"get_tracks did not answer with JSON: {raw[:200]}")
+        ans = json.loads(r.stdout)
+        state = ans["data"]
+    except (ValueError, KeyError, TypeError):
+        raise SuperJamError(f"get_tracks did not answer with JSON: {(r.stdout + r.stderr)[:300]}")
+    if not ans.get("ok", True):
+        raise SuperJamError(f"get_tracks: {ans.get('text', '')}")
+    # What the person (or another agent) changed since this agent last saw the song: say it where the agent reads.
+    if state.get("news"):
+        print(state["news"], file=sys.stderr)
     return Song(state, whole_song, who)

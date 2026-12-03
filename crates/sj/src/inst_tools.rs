@@ -541,7 +541,8 @@ fn audition(project: &Path, a: &Value) -> Result<Out> {
     let total = end + 2.5;
     let (stem, st) = c.render_with(&notes, RATE, total, 1, true);
     let frames = stem.l.len();
-    let path = project.join("renders").join(format!("instrument-{}.wav", m.id));
+    let path = song::cache::renders_dir(project).join(format!("instrument-{}.wav", m.id));
+    std::fs::create_dir_all(path.parent().unwrap_or(project))?;
     render::sources::write_wav(&path, &stem, RATE)?;
     let ms = render::measure::measures(&stem, RATE);
     let mut lines = vec![];

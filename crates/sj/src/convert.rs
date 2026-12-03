@@ -1,5 +1,6 @@
-//! Sounds that are not WAV files: turned into 24-bit WAVs in the project's `sounds` folder (with macOS
-//! `afconvert`) when a change, a clip, a kit or a sampler names them. Also: kits and samplers made from a folder
+//! Sounds that are not WAV or FLAC files: turned into 24-bit sounds in the project's `sounds` folder (with
+//! macOS `afconvert`) when a change, a clip, a kit or a sampler names them. The project keeps its sounds as
+//! FLAC, each checked against the WAV it came from (`sounds_to_flac` converts an older project's). Also: kits and samplers made from a folder
 //! of files or an SFZ file someone downloaded. Every sound file from outside the project is copied into `sounds`
 //! (a clone on APFS), so the project stands on its own when an agent deletes its work folder or the person moves it.
 
@@ -64,6 +65,10 @@ impl Conv {
         meta.len().hash(&mut h);
         meta.modified().ok().hash(&mut h);
         let rel = format!("sounds/{}-{:08x}.{}", safe_stem(src), h.finish() as u32, ext(src));
+        if let Some(flac) = self.as_flac(&rel) {
+            *f = flac;
+            return Ok(());
+        }
         let out = self.dir.join(&rel);
         if !out.is_file() {
             std::fs::create_dir_all(self.dir.join("sounds")).context("cannot make the project's sounds folder")?;
@@ -72,18 +77,39 @@ impl Conv {
             std::fs::rename(&tmp, &out).context("cannot put the copied sound in place")?;
             self.copied += 1;
         }
-        *f = rel;
+        *f = self.store_flac(rel);
         Ok(())
     }
 
-    /// Points `f` at a WAV: unchanged for a WAV or a missing file (the checks say so), else the converted copy
-    /// ("sounds/<name>-<key>.wav", from the project folder).
+    /// The FLAC a WAV named `rel` was stored as, if there is one.
+    fn as_flac(&self, rel: &str) -> Option<String> {
+        let flac = Path::new(rel).with_extension("flac");
+        (ext(Path::new(rel)) == "wav" && self.dir.join(&flac).is_file()).then(|| flac.to_string_lossy().into_owned())
+    }
+
+    /// Stores the project WAV `rel` as FLAC when it converts exactly; returns the name to use.
+    fn store_flac(&self, rel: String) -> String {
+        let wav = self.dir.join(&rel);
+        if ext(&wav) != "wav" || std::env::var_os("SJ_KEEP_WAV").is_some() {
+            return rel;
+        }
+        let flac = wav.with_extension("flac");
+        if wav_to_flac(&wav, &flac).is_ok() {
+            let _ = std::fs::remove_file(&wav);
+            return Path::new(&rel).with_extension("flac").to_string_lossy().into_owned();
+        }
+        rel
+    }
+
+    /// Points `f` at a sound the project keeps: unchanged for a missing file (the checks say so), else a copy
+    /// in "sounds/" ("<name>-<key>.flac", or .wav when it would not convert exactly).
     pub fn file(&mut self, f: &mut String) -> Result<()> {
         let src = resolve_file(Some(&self.dir), f);
         if !src.is_file() {
             return Ok(());
         }
-        if !OTHER.contains(&ext(&src).as_str()) {
+        // WAV and FLAC are read as they are (FLAC is how a project keeps its sounds).
+        if !OTHER.contains(&ext(&src).as_str()) || ext(&src) == "flac" {
             return self.copy_in(&src, f);
         }
         let mtime = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
@@ -91,6 +117,10 @@ impl Conv {
         src.hash(&mut h);
         mtime.hash(&mut h);
         let rel = format!("sounds/{}-{:08x}.wav", safe_stem(&src), h.finish() as u32);
+        if let Some(flac) = self.as_flac(&rel) {
+            *f = flac;
+            return Ok(());
+        }
         let out = self.dir.join(&rel);
         let name = src.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         if !out.is_file() {
@@ -110,9 +140,9 @@ impl Conv {
                 bail!("could not turn {name} into a WAV{}. Convert it yourself (afconvert -f WAVE -d LEI24 IN OUT.wav) or give a WAV", if why.is_empty() { String::new() } else { format!(" ({why})") });
             }
             std::fs::rename(&tmp, &out).context("cannot put the converted WAV in place")?;
-            self.done.push(format!("converted {name} to WAV ({rel})"));
+            self.done.push(format!("converted {name} ({})", rel.replace(".wav", ".flac")));
         }
-        *f = rel;
+        *f = self.store_flac(rel);
         Ok(())
     }
 
@@ -162,6 +192,216 @@ impl Conv {
             if let Err(e) = self.sampler(s) {
                 errs.push(e.to_string());
             }
+        }
+    }
+}
+
+/// Writes `wav` as the FLAC `flac` (afconvert; 24-bit, or the WAV's depth when less) and keeps it only when
+/// it decodes to the same samples (within 24-bit rounding). The WAV stays; the caller removes it.
+pub fn wav_to_flac(wav: &Path, flac: &Path) -> Result<()> {
+    let part = |ext: &str| flac.with_file_name(format!(".{}.part{}.{ext}", flac.file_stem().and_then(|s| s.to_str()).unwrap_or("sound"), std::process::id()));
+    let tmp = part("flac");
+    let checked = (|| -> Result<()> {
+        // A float WAV louder than full scale would clip in FLAC: it is stored scaled down, with the gain
+        // that brings it back in a tag the reader applies.
+        let info = kit::sound_file::info(wav)?;
+        let mut src = wav.to_path_buf();
+        let mut gain = 1.0f32;
+        let scaled = part("wav");
+        if info.float {
+            let snd = kit::sound_file::read(wav)?;
+            let peak = snd.samples.iter().fold(0f32, |m, x| m.max(x.abs()));
+            if !peak.is_finite() {
+                bail!("the sound has broken samples");
+            }
+            if peak > 8_388_607.0 / 8_388_608.0 {
+                gain = peak / (8_388_607.0 / 8_388_608.0);
+                let spec = hound::WavSpec { channels: snd.channels as u16, sample_rate: snd.rate, bits_per_sample: 24, sample_format: hound::SampleFormat::Int };
+                let mut w = hound::WavWriter::create(&scaled, spec)?;
+                for x in &snd.samples {
+                    w.write_sample(((x / gain) as f64 * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32)?;
+                }
+                w.finalize()?;
+                src = scaled.clone();
+            }
+        }
+        let res = std::process::Command::new("/usr/bin/afconvert").arg("-f").arg("flac").arg("-d").arg("flac").arg(&src).arg(&tmp).output();
+        let _ = std::fs::remove_file(&scaled);
+        let o = res.map_err(|e| anyhow!("afconvert did not run ({e})"))?;
+        if !o.status.success() {
+            bail!("afconvert failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+        }
+        if gain != 1.0 {
+            set_flac_tag(&tmp, kit::sound_file::GAIN_TAG, &format!("{gain}"))?;
+        }
+        same_sound(wav, &tmp)
+    })();
+    match checked {
+        Ok(()) => std::fs::rename(&tmp, flac).context("cannot put the FLAC in place"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Puts `key=value` in a FLAC file's comment block (replacing the block afconvert wrote, if any). The
+/// audio is not touched.
+fn set_flac_tag(f: &Path, key: &str, value: &str) -> Result<()> {
+    let b = std::fs::read(f)?;
+    if b.get(..4) != Some(b"fLaC") {
+        bail!("not a FLAC file");
+    }
+    let mut blocks: Vec<(u8, &[u8])> = vec![];
+    let mut at = 4;
+    loop {
+        let h = b.get(at..at + 4).context("the FLAC header is cut short")?;
+        let (last, kind, len) = (h[0] & 0x80 != 0, h[0] & 0x7f, u32::from_be_bytes([0, h[1], h[2], h[3]]) as usize);
+        let body = b.get(at + 4..at + 4 + len).context("the FLAC header is cut short")?;
+        if kind != 4 {
+            blocks.push((kind, body));
+        }
+        at += 4 + len;
+        if last {
+            break;
+        }
+    }
+    let mut c = vec![];
+    let vendor = b"superjam";
+    c.extend((vendor.len() as u32).to_le_bytes());
+    c.extend(vendor);
+    c.extend(1u32.to_le_bytes());
+    let kv = format!("{key}={value}");
+    c.extend((kv.len() as u32).to_le_bytes());
+    c.extend(kv.as_bytes());
+    blocks.insert(1.min(blocks.len()), (4, &c));
+    let mut out = b"fLaC".to_vec();
+    for (i, (kind, body)) in blocks.iter().enumerate() {
+        out.push(kind | if i + 1 == blocks.len() { 0x80 } else { 0 });
+        out.extend(&(body.len() as u32).to_be_bytes()[1..]);
+        out.extend(*body);
+    }
+    out.extend(&b[at..]);
+    std::fs::write(f, out)?;
+    Ok(())
+}
+
+/// Fails unless `b` holds the samples of `a`, to within 24-bit rounding. (afconvert writes an empty FLAC
+/// for very short sounds and clips float sounds louder than full scale; both are caught here.)
+pub fn same_sound(a: &Path, b: &Path) -> Result<()> {
+    let x = kit::sound_file::read(a)?;
+    let y = kit::sound_file::read(b).context("the FLAC cannot be read back")?;
+    if (x.rate, x.channels, x.samples.len()) != (y.rate, y.channels, y.samples.len()) {
+        bail!("the FLAC has {} Hz, {} channels, {} samples; the WAV {} Hz, {} channels, {} samples", y.rate, y.channels, y.samples.len(), x.rate, x.channels, x.samples.len());
+    }
+    let worst = x.samples.iter().zip(&y.samples).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+    if !(worst <= 1.5 / 8_388_608.0) {
+        bail!("the FLAC differs from the WAV by up to {worst}");
+    }
+    Ok(())
+}
+
+/// Where sounds that would not convert are listed, so they are not tried at every opening.
+fn kept_as_wav(project: &Path) -> PathBuf {
+    song::cache::project_dir(project).join("kept-as-wav.txt")
+}
+
+/// Stores the WAVs in the project's `sounds` folder as FLAC (about half the size of 24-bit, a third of
+/// float), each checked against its WAV before the WAV goes. A song naming `sounds/x.wav` finds
+/// `sounds/x.flac` (`song::tracks::resolve_file`), so no song version changes. Returns how many were
+/// converted and the bytes saved.
+pub fn sounds_to_flac(project: &Path) -> (usize, u64) {
+    let sounds = project.join("sounds");
+    let Ok(rd) = std::fs::read_dir(&sounds) else { return (0, 0) };
+    // One process at a time (the window and several `sj` may open the project together). A lock left by a
+    // process that was stopped is taken over after ten minutes.
+    let lock = song::cache::project_dir(project).join("converting.lock");
+    let _ = std::fs::create_dir_all(lock.parent().unwrap_or(project));
+    let old = |p: &Path, secs: u64| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > secs);
+    if old(&lock, 600) {
+        let _ = std::fs::remove_file(&lock);
+    }
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_err() {
+        return (0, 0);
+    }
+    struct Unlock(PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _unlock = Unlock(lock);
+    let list = kept_as_wav(project);
+    let skip = std::fs::read_to_string(&list).unwrap_or_default();
+    let (mut n, mut saved) = (0, 0u64);
+    let all: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let hidden = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or(".").starts_with('.');
+    // A process that ended mid-conversion leaves its part file behind (old ones only: another process may
+    // be converting now).
+    for p in all.iter().filter(|p| hidden(p) && ext(p) == "flac" && p.to_string_lossy().contains(".part") && old(p, 600)) {
+        let _ = std::fs::remove_file(p);
+    }
+    let mut wavs: Vec<PathBuf> = all.into_iter().filter(|p| ext(p) == "wav" && !hidden(p)).collect();
+    wavs.sort();
+    for wav in wavs {
+        let Ok(m) = std::fs::metadata(&wav) else { continue };
+        let key = format!("{}|{}|{:?}", wav.file_name().and_then(|n| n.to_str()).unwrap_or(""), m.len(), m.modified().ok());
+        if skip.lines().any(|l| l == key) {
+            continue;
+        }
+        let flac = wav.with_extension("flac");
+        let ok = if flac.is_file() { same_sound(&wav, &flac).is_ok() } else { wav_to_flac(&wav, &flac).is_ok() };
+        if ok {
+            let new = std::fs::metadata(&flac).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&wav).is_ok() {
+                n += 1;
+                saved += m.len().saturating_sub(new);
+            }
+        } else if wav.is_file() {
+            if flac.is_file() && !wav_to_flac(&wav, &flac).is_ok() {
+                let _ = std::fs::remove_file(&flac);
+            }
+            if !flac.is_file() {
+                let _ = std::fs::create_dir_all(list.parent().unwrap_or(project));
+                let _ = std::fs::OpenOptions::new().create(true).append(true).open(&list).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{key}\n").as_bytes()));
+            }
+        }
+    }
+    (n, saved)
+}
+
+static RUNNING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(vec![]);
+
+/// Waits for the conversions [`sounds_to_flac_in_background`] started (a short `sj call` would otherwise
+/// end in the middle of one, and the next would start it again).
+pub fn wait_for_background() {
+    let all = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
+    for h in all {
+        let _ = h.join();
+    }
+}
+
+/// Converts an opened project's sounds to FLAC on a thread of its own, once per process and project.
+pub fn sounds_to_flac_in_background(project: &Path) {
+    static STARTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+    if std::env::var_os("SJ_KEEP_WAV").is_some() || !Path::new("/usr/bin/afconvert").is_file() {
+        return;
+    }
+    {
+        let mut s = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        if s.iter().any(|p| p == project) {
+            return;
+        }
+        s.push(project.to_path_buf());
+    }
+    // Quick look first: nothing to do in most projects, and no thread then.
+    let any = std::fs::read_dir(project.join("sounds")).map(|rd| rd.flatten().any(|e| ext(&e.path()) == "wav")).unwrap_or(false);
+    if any {
+        let p = project.to_path_buf();
+        if let Ok(h) = std::thread::Builder::new().name("sounds-to-flac".into()).spawn(move || {
+            sounds_to_flac(&p);
+        }) {
+            RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(h);
         }
     }
 }
@@ -383,5 +623,66 @@ mod tests {
         let k = kit_from_folder("k", &d).unwrap();
         assert!(k.rows.contains_key("piano-c4-v60"), "{:?}", k.rows.keys());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn write_wav(p: &Path, frames: usize, float: bool) {
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: if float { 32 } else { 24 }, sample_format: if float { hound::SampleFormat::Float } else { hound::SampleFormat::Int } };
+        let mut w = hound::WavWriter::create(p, spec).unwrap();
+        for i in 0..frames * 2 {
+            let v = (i as f32 * 0.013).sin() * 0.7;
+            if float {
+                // On the 24-bit grid, as a float WAV bounced from a 24-bit source is.
+                w.write_sample((v * 8_388_607.0).round() / 8_388_608.0).unwrap();
+            } else {
+                w.write_sample((v * 8_388_607.0).round() as i32).unwrap();
+            }
+        }
+        w.finalize().unwrap();
+    }
+
+    fn loud_wav(p: &Path, frames: usize) {
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut w = hound::WavWriter::create(p, spec).unwrap();
+        for i in 0..frames * 2 {
+            w.write_sample((i as f32 * 0.011).sin() * 1.03).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn sounds_become_flac_with_the_same_samples() {
+        if !Path::new("/usr/bin/afconvert").is_file() {
+            return;
+        }
+        let p = std::env::temp_dir().join(format!("sj-flac-{}.sj", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        let s = p.join("sounds");
+        std::fs::create_dir_all(&s).unwrap();
+        write_wav(&s.join("long.wav"), 48_000, false);
+        write_wav(&s.join("float.wav"), 20_000, true);
+        loud_wav(&s.join("loud.wav"), 20_000);
+        let loud = kit::sound_file::read(&s.join("loud.wav")).unwrap();
+        write_wav(&s.join("short.wav"), 1_000, false);
+        let before = kit::sound_file::read(&s.join("long.wav")).unwrap();
+        let (n, saved) = sounds_to_flac(&p);
+        assert_eq!(n, 3);
+        // Louder than full scale: stored scaled down with its gain, and read back the same.
+        let back = kit::sound_file::read(&s.join("loud.wav")).unwrap();
+        assert!(s.join("loud.flac").is_file() && !s.join("loud.wav").exists());
+        let worst = loud.samples.iter().zip(&back.samples).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(worst < 1.5 / 8_388_608.0, "{worst}");
+        assert!(back.samples.iter().any(|x| x.abs() > 1.0));
+        assert!(saved > 0);
+        assert!(!s.join("long.wav").exists() && s.join("long.flac").is_file());
+        assert!(s.join("float.flac").is_file());
+        // afconvert cannot write a sound this short; it stays a WAV, and is not tried again.
+        assert!(s.join("short.wav").is_file() && !s.join("short.flac").exists());
+        assert!(std::fs::read_to_string(kept_as_wav(&p)).unwrap().contains("short.wav|"));
+        // A song naming the WAV still reads the same samples.
+        let after = kit::sound_file::read(&s.join("long.wav")).unwrap();
+        assert_eq!(before.samples, after.samples);
+        assert_eq!(sounds_to_flac(&p), (0, 0));
+        let _ = std::fs::remove_dir_all(song::cache::project_dir(&p));
+        let _ = std::fs::remove_dir_all(&p);
     }
 }

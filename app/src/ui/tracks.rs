@@ -250,6 +250,8 @@ pub struct Geom {
     pub pps: f32,
     /// Where the playhead is, in seconds.
     pub play_s: f64,
+    /// One row's height.
+    pub row_h: f32,
 }
 
 pub const GEOM_ID: &str = "song-tl-geom";
@@ -309,33 +311,25 @@ fn own_id(t: &Track, taken: &[String]) -> String {
     row_name(std::path::Path::new(&format!("{}.x", t.name)), taken)
 }
 
-/// One row's height on the Song tab, for the band's parts and the free tracks alike.
-pub(super) const ROW_H: f32 = 26.0;
-
 impl St {
     /// A change to the free tracks, made as the person: said in `say`, taken back by Undo as `label`.
     pub(crate) fn track_call(&mut self, name: &str, args: Value, say: impl Into<String>, label: impl Into<String>) {
         self.call_with(name, args, super::Pending { say: Some(say.into()), undo: Some((label.into(), None)) });
     }
 
-    /// The free tracks' rows on the Song tab, lined up with the timeline above and carrying on its list of
-    /// rows (`above` band rows come first).
-    pub(super) fn tracks_area(&mut self, ui: &mut Ui, view: &View, song: &SongView, above: usize) {
-        let geom: Option<Geom> = ui.data(|d| d.get_temp(egui::Id::new(GEOM_ID)));
+    /// The free tracks' rows on the Song tab, lined up with the section tabs above and carrying on its list
+    /// of rows (`above` band rows come first). The caller holds them in its scrolling list.
+    pub(super) fn track_rows(&mut self, ui: &mut Ui, view: &View, song: &SongView, above: usize, g: &Geom) {
         let Some(tv) = view.tracks.clone().filter(|t| !t.tracks.is_empty()) else {
             if above == 0 {
-                ui.label(RichText::new("Nothing plays yet. Add a track with + Track, or ask your agent.").weak());
+                ui.label(RichText::new("Nothing plays yet. Add a track with + Track below, or ask your agent.").weak());
             }
             return;
         };
-        let n = tv.tracks.len();
-        let height = ui.available_height().max(ROW_H);
-        egui::ScrollArea::vertical().id_salt("free-tracks").max_height(height).auto_shrink([false, true]).show_rows(ui, ROW_H, n, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for i in range {
-                self.track_row(ui, view, song, &tv, i, above, geom);
-            }
-        });
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for i in 0..tv.tracks.len() {
+            self.track_row(ui, view, song, &tv, i, above, Some(*g));
+        }
     }
 
     /// "+ Track": a new empty track, a hidden band part brought back, or a whole lineup.
@@ -404,13 +398,14 @@ impl St {
 
     fn track_row(&mut self, ui: &mut Ui, view: &View, song: &SongView, tv: &Arc<TracksView>, i: usize, above: usize, geom: Option<Geom>) {
         let t = &tv.tracks[i];
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), egui::Sense::hover());
+        let row_h = geom.map(|g| g.row_h).unwrap_or(super::song::ROW_DEFAULT);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), egui::Sense::hover());
         if !ui.is_rect_visible(rect) {
             return;
         }
         let v = ui.visuals().clone();
         let total = song.total_s.max(0.1);
-        let g = geom.unwrap_or(Geom { left: rect.left() + 92.0, right: rect.right(), left_s: 0.0, pps: (rect.width() - 92.0).max(1.0) / total as f32, play_s: 0.0 });
+        let g = geom.unwrap_or(Geom { left: rect.left() + 92.0, right: rect.right(), left_s: 0.0, pps: (rect.width() - 92.0).max(1.0) / total as f32, play_s: 0.0, row_h });
         let lanes = egui::Rect::from_min_max(egui::pos2(g.left, rect.top()), egui::pos2(g.right.min(rect.right()), rect.bottom()));
         let label = egui::Rect::from_min_max(rect.min, egui::pos2(lanes.left(), rect.bottom()));
         let p = ui.painter_at(rect);
@@ -419,7 +414,7 @@ impl St {
         let colour = track_colour(t);
         let soloing = tv.tracks.iter().any(|x| x.solo);
         let quiet = t.mute || (soloing && !t.solo);
-        p.rect_filled(egui::Rect::from_min_size(label.min + vec2(2.0, 4.0), vec2(4.0, ROW_H - 8.0)), 1.0, colour);
+        p.rect_filled(egui::Rect::from_min_size(label.min + vec2(2.0, 4.0), vec2(4.0, row_h - 8.0)), 1.0, colour);
         let name_r = egui::Rect::from_min_max(label.min + vec2(10.0, 0.0), egui::pos2(label.right() - 44.0, label.bottom()));
         p.with_clip_rect(name_r).text(name_r.left_center(), egui::Align2::LEFT_CENTER, &t.name, egui::FontId::proportional(11.5), if quiet { v.weak_text_color() } else { colour });
         let tip = format!("{}: {}{}. Right-click for its sound, name, colour and place; double-click a part to write its notes.", t.name, tv.sound_label(&t.sound), if t.role.is_empty() { String::new() } else { format!(", plays the {}", t.role) });
@@ -539,10 +534,22 @@ impl St {
         if let Some(sec) = &hover_cell {
             let what = summary(t, sec);
             cells_resp.clone().on_hover_text(format!("{} in {}: {what}. Double-click to write its notes.", t.name, super::song::section_label(view, sec)));
+            // An empty part says how to start, right where the pointer is.
+            if t.parts.get(sec).is_none_or(|c| c.is_empty()) && t.curves.get(sec).is_none_or(|c| c.is_empty()) {
+                if let Some((cell, _)) = cells.iter().find(|(_, s)| s == sec) {
+                    empty_hint(&lp, *cell, v.weak_text_color());
+                }
+            }
         }
         if cells_resp.clicked() {
-            if let Some(sec) = hover_cell.clone().filter(|sec| second_click(ui, &cells_resp, &format!("{}/{sec}", t.id))) {
-                self.open_editor(&t.id, &sec);
+            match hover_cell.clone().filter(|sec| second_click(ui, &cells_resp, &format!("{}/{sec}", t.id))) {
+                Some(sec) => self.open_editor(&t.id, &sec),
+                // One click moves the playhead there.
+                None => {
+                    if let Some(p) = cells_resp.interact_pointer_pos() {
+                        self.seek_song(g.left_s + ((p.x - lanes.left()) / g.pps.max(1e-3)) as f64);
+                    }
+                }
             }
         }
         // The track's own menu, from its name or any of its parts.
@@ -852,6 +859,18 @@ mod tests {
 
 /// True on the second of two clicks close together on the same thing. egui's own double click is missed
 /// when a frame is slow, so the Song tab counts its own (as its part names do).
+/// The faint words in an empty part under the pointer: how to start writing in it (shorter when narrow).
+pub(super) fn empty_hint(p: &egui::Painter, cell: egui::Rect, colour: Color32) {
+    let font = egui::FontId::proportional(10.5);
+    for text in ["double-click to write notes", "double-click", "write"] {
+        let g = p.layout_no_wrap(text.to_string(), font.clone(), colour);
+        if g.size().x + 8.0 <= cell.width() && g.size().y <= cell.height() {
+            p.with_clip_rect(cell).galley(cell.center() - g.size() * 0.5, g, colour);
+            return;
+        }
+    }
+}
+
 pub(super) fn second_click(ui: &Ui, resp: &egui::Response, what: &str) -> bool {
     let Some(p) = resp.interact_pointer_pos() else { return false };
     let now = ui.input(|i| i.time);
@@ -990,7 +1009,7 @@ impl St {
     /// song again. The others stay in the list (newer ones too), which is the way back.
     pub(super) fn versions_menu(&mut self, ui: &mut Ui, view: &View, rev: u64) {
         let Some(dir) = view.tracks.as_ref().map(|t| t.dir.clone()) else { return };
-        if rev < 2 && !dir.join("song-2.json").exists() {
+        if rev < 2 && song::store::version_file(&dir, 2).is_none() {
             return;
         }
         let mut go: Option<(u64, String)> = None;
@@ -998,12 +1017,12 @@ impl St {
             if self.tracks_ui.versions.as_ref().is_none_or(|v| v.0 != rev) {
                 let mut list = vec![];
                 // Every kept version but the one playing: older ones, and newer ones after going back.
-                let mut revs: Vec<u64> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("song-")?.strip_suffix(".json")?.parse().ok())).filter(|r| *r != rev).collect();
+                let mut revs: Vec<u64> = song::store::versions(&dir).into_iter().filter(|r| *r != rev).collect();
                 revs.sort_unstable_by(|a, b| b.cmp(a));
                 for r in revs.into_iter().take(40) {
-                    let f = dir.join(format!("song-{r}.json"));
-                    let Ok(b) = std::fs::read(&f) else { continue };
-                    let note = serde_json::from_slice::<Value>(&b).ok().and_then(|v| v.get("note").and_then(|n| n.as_str()).map(String::from)).unwrap_or_default();
+                    let Some(f) = song::store::version_file(&dir, r) else { continue };
+                    let Ok(b) = song::store::read_version_text(&dir, r) else { continue };
+                    let note = serde_json::from_str::<Value>(&b).ok().and_then(|v| v.get("note").and_then(|n| n.as_str()).map(String::from)).unwrap_or_default();
                     list.push((r, version_words(&note), std::fs::metadata(&f).and_then(|m| m.modified()).ok()));
                 }
                 self.tracks_ui.versions = Some((rev, list));

@@ -5,7 +5,7 @@
 
 use super::St;
 use super::jam::LANES;
-use egui::RichText;
+use egui::{RichText, Ui};
 use serde_json::json;
 
 /// What the window shows; kept in egui's memory so `St` needs no new fields.
@@ -42,15 +42,32 @@ fn what(lane: &str) -> &'static str {
     }
 }
 
+/// Whether a take is open in its panel.
+pub(super) fn is_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<TakeEdit>(id())).is_some_and(|e| e.open)
+}
+
+/// The person closed the panel.
+pub(super) fn close(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<TakeEdit>(id()));
+}
+
 impl St {
-    /// Opens the window for one take.
+    /// The panel's name: "Your guitar in Verse".
+    pub(super) fn take_title(&self) -> String {
+        // Read without a context: the panel keeps its own copy of the title each frame.
+        self.take_name.clone().unwrap_or_else(|| "Your take".into())
+    }
+
+    /// Opens the panel for one take.
     pub(super) fn take_open(&mut self, ctx: &egui::Context, section: &str, take: &str) {
         let e = TakeEdit { open: true, section: section.to_string(), take: take.to_string(), ..Default::default() };
         ctx.data_mut(|d| d.insert_temp(id(), e));
     }
 
-    /// The window itself; drawn every frame.
-    pub(super) fn take_window(&mut self, ctx: &egui::Context) {
+    /// The panel itself.
+    pub(super) fn take_panel(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         let Some(mut e) = ctx.data(|d| d.get_temp::<TakeEdit>(id())) else { return };
         if !e.open {
             return;
@@ -79,16 +96,15 @@ impl St {
             // The take is gone (taken off, or the song was undone past it).
             e.open = false;
             ctx.data_mut(|d| d.insert_temp(id(), e));
+            ctx.request_repaint();
             return;
         };
         let title = Self::section_title(&view, &e.section);
         let name = what(&t.lane);
         let (sec, take) = (e.section.clone(), e.take.clone());
-        let mut open = true;
+        self.take_name = Some(format!("Your {name} in {}", title.trim_matches('"')));
         let busy = self.busy();
-        egui::Window::new(format!("Your {name} in {}", title.trim_matches('"'))).id(egui::Id::new("take-edit-window")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
-            ui.label(RichText::new("Each change is heard at once. Undo (top left, or Cmd+Z) takes the last one back.").weak().small());
-            ui.add_space(4.0);
+        egui::ScrollArea::vertical().id_salt("take-edit").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 egui::Grid::new("take-edit-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("Instrument").on_hover_text("Which instrument this recording counts as: it gets that row in the Mixer and that row's blocks.");
@@ -190,7 +206,9 @@ impl St {
                 });
             });
         });
-        e.open &= open;
+        if !e.open {
+            ctx.request_repaint();
+        }
         ctx.data_mut(|d| d.insert_temp(id(), e));
     }
 }

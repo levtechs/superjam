@@ -176,7 +176,7 @@ fn loudness_matches_whole_render_and_joins_do_not_click() {
     }
 }
 
-/// Kept on disk in the project folder: a new cache (the song opened again) reads every piece
+/// Kept on disk in the project's cache folder: a new cache (the song opened again) reads every piece
 /// back and renders none; the sound is within the 16-bit step of the first render; a damaged
 /// piece is rendered again.
 #[test]
@@ -213,5 +213,6 @@ fn opening_again_reads_the_pieces_from_disk() {
     assert_eq!(third.renders, 1);
     assert_eq!(third.from_disk, rendered - 1);
     third.flush();
-    std::fs::remove_dir_all(&project).unwrap();
+    let _ = std::fs::remove_dir_all(song::cache::project_dir(&project));
+    let _ = std::fs::remove_dir_all(&project);
 }

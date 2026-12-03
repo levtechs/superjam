@@ -1,7 +1,7 @@
-//! Rendered pieces of a song kept on disk inside the project folder, so that opening a song a
+//! Rendered pieces of a song kept on disk in the project's cache folder (`crate::cache`), so that opening a song a
 //! second time does not render it again. See `docs/open-speed.md`.
 //!
-//! Each piece is one file `<project>/cache/stems/<build>/<key>.bin`. `<build>` names the program
+//! Each piece is one file `<project cache>/stems/<build>/<key>.bin`. `<build>` names the program
 //! that wrote it (a rebuilt or updated program renders differently, so its pieces are not
 //! reused); `<key>` is the piece key of `stems_cached`, which covers everything in the song that
 //! changes the piece's sound. Samples are kept as 16 bits scaled per block of 256 frames (the
@@ -58,7 +58,7 @@ impl std::hash::Hasher for Fnv {
 
 /// The folder for this program's pieces in a project.
 pub fn dir(project: &Path) -> PathBuf {
-    project.join("cache").join("stems").join(build_id())
+    crate::cache::project_dir(project).join("stems").join(build_id())
 }
 
 fn file(dir: &Path, key: u64) -> PathBuf {
@@ -302,6 +302,6 @@ mod tests {
         store(&d, &[(2, p.clone())], size + size / 2);
         assert!(!file(&d, 1).exists());
         assert!(file(&d, 2).exists());
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(crate::cache::project_dir(&root)).unwrap();
     }
 }

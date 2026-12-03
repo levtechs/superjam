@@ -61,9 +61,10 @@ window has open (`sj path` prints it). When the window switches projects, the ne
 For a song of your own in a work folder, make the project there: `SJ_SESSION="$PWD/My Song.sj"` (the folder name
 ends in `.sj`, so the person can double-click it to open it in SuperJam). Put that on every `sj` command.
 
-A project is a folder `Name.sj`: `state.json` (blocks, mix, loop), `song.json` and `song-<rev>.json` (every
-version), `accepted-song.json` (what the person last kept), `ideas.json`, `takes/` (their recordings),
-`blocks/`, `renders/`, `exports/`, `log.jsonl`. Read these if you need to, but change things only through
+A project is a folder `Name.sj`: `state.json` (blocks, mix, loop), `song.json` and `song-<rev>.json.gz` (every
+version, gzipped), `accepted-song.json` (what the person last kept), `ideas.json`, `takes/` (their recordings),
+`sounds/` (FLAC), `blocks/`, `exports/`, `log.jsonl`. Renders and caches live outside it, in
+`~/Library/Caches/SuperJam/`. Read these if you need to, but change things only through
 tools. The window and other agents watch the folder, and a hand edit skips the checks and the undo history.
 
 ## 3. Where the work goes: the music in SuperJam, sounds anywhere
@@ -122,6 +123,13 @@ package and run it with `sj run`. It is the same timeline you would write in num
 - **Drafts are kept part by part.** `review_draft` shows the draft as a tree (song, sections, each track, each
   track's section and clip); `keep_draft` with `paths` keeps only those parts. The person usually does this in the
   window. Call `keep_draft` yourself only when told to.
+- **The person's own edits win.** When they change something in the window (a hit, a clip, a level, a curve,
+  a removed track), your next call first lists it ("Since you last saw the song ... the person changed:"). A
+  change of yours made before you were told, or one that sends that part as it was before their edit (your
+  script re-run unchanged), keeps theirs and says "kept theirs"; everything else you sent goes in. So re-running
+  your script is safe. Read the list and build on their edit: fold it into your script so your next run agrees.
+  A new idea of yours for that part, sent after you were told, is written. To put back your old version because
+  they asked: `submit(note, over=["track:Kick/drop-1"])` in the package, or `over` on `apply_song_change`.
 - **Going back**: `undo_song` steps the song back one version, `reject_song` returns to the kept version,
   `reject` takes back a block draft. Undo never deletes the WAVs in `takes/`.
 - **Never make sound and never open the microphone.** No `afplay`, no opening audio files. Use `transport` only
@@ -208,8 +216,9 @@ unless you have a reason not to.
   `accept_song`.
 - **Positions in the package count from 1** (`sj.at("drop-1", 1, 1)` is the first beat), like the person counts.
   The single tools' `at_bar` on `set_take` counts from 0. Clips play to their end even past their section.
-- **Renders are big** (about 30 MB for a 2-minute WAV). SuperJam keeps only the last 3 automatic renders, so a
-  path from an older `render_song` may be gone; `song.render(name="check-2")` keeps one as `renders/check-2.wav`.
+- **Renders are big** (about 30 MB for a 2-minute WAV). Renders go to a cache folder outside the project, which keeps the
+  last 3 automatic renders and the last 5 named ones (`song.render(name="check-2")`), so a path from an older
+  `render_song` may be gone. The answer gives the full path. To keep a file for good, export it.
 - **`sj.open(whole_song=True)` makes the script the whole song**: sections, tracks and buses it does not name are
   removed, including the starter jam a new project opens with. With `False` the script only adds and changes.
 - **Measure in SuperJam before writing your own analysis.** `measure_tracks` gives loudness per track and section,

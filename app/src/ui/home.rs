@@ -1,5 +1,6 @@
-//! The start page: the wordmark, "New project" and "Back to ..." buttons, then the person's
-//! projects and the demo songs as cards with a painted picture of each song's shape.
+//! The start page: the wordmark, the big buttons, then the projects as cards with a painted
+//! picture of each song's shape, under two tabs: Recent (listed) and Unlisted (projects an agent
+//! or `sj` made somewhere else, until the person lists or opens one; see `sj::listing`).
 //! It only draws and returns what the person asked for; the app does the work.
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -19,6 +20,10 @@ pub enum HomeAction {
     Back,
     /// Rename this project (never the open one) to this name.
     Rename(PathBuf, String),
+    /// List this project under Recent (true) or unlist it (false).
+    List(PathBuf, bool),
+    /// Take this project made elsewhere off both lists (its folder stays).
+    Forget(PathBuf),
 }
 
 /// The lanes a song picture shows, top to bottom.
@@ -59,6 +64,8 @@ pub struct Home {
     /// The rename box: which project and the name being typed.
     renaming: Option<(PathBuf, String, bool)>,
     focus_name: bool,
+    /// Showing the Unlisted tab.
+    unlisted: bool,
     stamps: HashMap<PathBuf, Stamp>,
     stamped: Option<Instant>,
     /// None inside: no song (or it could not be read).
@@ -68,12 +75,16 @@ pub struct Home {
 }
 
 impl Home {
-    /// Draws the whole page into `ui` (it fills the central area). `projects` is newest first
-    /// (from `sj::session::projects()`); `current` is the open project, if any.
-    pub fn ui(&mut self, ui: &mut egui::Ui, projects: &[sj::session::Project], current: Option<&Path>) -> Option<HomeAction> {
-        self.poll(ui.ctx(), projects);
+    /// Draws the whole page into `ui` (it fills the central area). `listed` and `unlisted` are
+    /// newest first (from `sj::listing::split()`); `current` is the open project, if any.
+    pub fn ui(&mut self, ui: &mut egui::Ui, listed: &[sj::session::Project], unlisted: &[sj::session::Project], current: Option<&Path>) -> Option<HomeAction> {
+        let all: Vec<sj::session::Project> = listed.iter().chain(unlisted).cloned().collect();
+        self.poll(ui.ctx(), &all);
         let mut action = None;
-        let (demos, own): (Vec<&sj::session::Project>, Vec<&sj::session::Project>) = projects.iter().partition(|p| p.name.starts_with(DEMO));
+        if unlisted.is_empty() {
+            self.unlisted = false;
+        }
+        let (demos, own): (Vec<&sj::session::Project>, Vec<&sj::session::Project>) = listed.iter().partition(|p| p.name.starts_with(DEMO));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let width = ui.available_width().min(1180.0);
             let margin = ((ui.available_width() - width) * 0.5).max(16.0);
@@ -83,28 +94,42 @@ impl Home {
                 ui.vertical(|ui| {
                     ui.set_width(width);
                     crate::brand::wordmark(ui, 72.0);
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Jam first. Keep the good bits. Finish the song with your agent.").weak());
                     ui.add_space(22.0);
-                    self.buttons(ui, projects, current, &mut action);
+                    self.buttons(ui, &all, current, &mut action);
                     if !self.notice.is_empty() {
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new(&self.notice).color(ui.visuals().warn_fg_color));
                     }
                     ui.add_space(30.0);
-                    ui.label(egui::RichText::new("Recent").size(18.0).strong());
+                    ui.horizontal(|ui| {
+                        let tab = |ui: &mut egui::Ui, on: bool, text: String| ui.selectable_label(on, egui::RichText::new(text).size(18.0).strong()).clicked();
+                        if tab(ui, !self.unlisted, "Recent".into()) {
+                            self.unlisted = false;
+                        }
+                        if !unlisted.is_empty() && tab(ui, self.unlisted, format!("Unlisted ({})", unlisted.len())) {
+                            self.unlisted = true;
+                        }
+                    });
                     ui.add_space(8.0);
+                    if self.unlisted {
+                        ui.label(egui::RichText::new("Projects your agent made. List one to keep it under Recent.").weak());
+                        ui.add_space(8.0);
+                        let unlisted: Vec<&sj::session::Project> = unlisted.iter().collect();
+                        self.grid(ui, &unlisted, false, &mut action);
+                        ui.add_space(24.0);
+                        return;
+                    }
                     if own.is_empty() {
                         ui.label(egui::RichText::new("Songs you start will show up here. Press Start jamming to begin.").weak());
                     }
-                    self.grid(ui, &own, &mut action);
+                    self.grid(ui, &own, true, &mut action);
                     if !demos.is_empty() {
                         ui.add_space(30.0);
                         ui.label(egui::RichText::new("Songs to look at first").size(18.0).strong());
                         ui.add_space(2.0);
                         ui.label(egui::RichText::new("Finished examples: open one to hear how a whole song is put together.").weak());
                         ui.add_space(8.0);
-                        self.grid(ui, &demos, &mut action);
+                        self.grid(ui, &demos, true, &mut action);
                     }
                     ui.add_space(24.0);
                 });
@@ -213,18 +238,18 @@ impl Home {
         }
     }
 
-    fn grid(&mut self, ui: &mut egui::Ui, projects: &[&sj::session::Project], action: &mut Option<HomeAction>) {
+    fn grid(&mut self, ui: &mut egui::Ui, projects: &[&sj::session::Project], listed: bool, action: &mut Option<HomeAction>) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
             for p in projects {
-                if let Some(a) = self.card(ui, p) {
+                if let Some(a) = self.card(ui, p, listed) {
                     *action = Some(a);
                 }
             }
         });
     }
 
-    fn card(&mut self, ui: &mut egui::Ui, p: &sj::session::Project) -> Option<HomeAction> {
+    fn card(&mut self, ui: &mut egui::Ui, p: &sj::session::Project, listed: bool) -> Option<HomeAction> {
         let (rect, resp) = ui.allocate_exact_size(CARD, Sense::click());
         let name = p.name.strip_prefix(DEMO).unwrap_or(&p.name).to_string();
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
@@ -264,7 +289,13 @@ impl Home {
         painter.galley(Pos2::new(x, tile.max.y + 31.0), meta, visuals.weak_text_color());
 
         let mut action = None;
-        if resp.clicked() {
+        if !listed {
+            let at = Rect::from_min_size(Pos2::new(tile.max.x - 58.0, tile.min.y + 6.0), Vec2::new(52.0, 24.0));
+            if ui.put(at, egui::Button::new("List")).on_hover_text("Show this project under Recent").clicked() {
+                action = Some(HomeAction::List(p.dir.clone(), true));
+            }
+        }
+        if resp.clicked() && action.is_none() {
             action = Some(HomeAction::Open(p.dir.clone()));
         }
         resp.context_menu(|ui| {
@@ -282,6 +313,19 @@ impl Home {
             if ui.button("Show in Finder").clicked() {
                 // -R reveals the folder; plain `open` on a .sj package shows an error.
                 let _ = std::process::Command::new("open").arg("-R").arg(&p.dir).spawn();
+                ui.close();
+            }
+            ui.separator();
+            let (label, on) = if listed { ("Unlist from Recent", false) } else { ("List under Recent", true) };
+            if ui.button(label).clicked() {
+                action = Some(HomeAction::List(p.dir.clone(), on));
+                ui.close();
+            }
+            if sj::listing::outside(&p.dir)
+                && !is_open
+                && ui.button("Remove from list").on_hover_text("The project stays where it is on disk.").clicked()
+            {
+                action = Some(HomeAction::Forget(p.dir.clone()));
                 ui.close();
             }
         });

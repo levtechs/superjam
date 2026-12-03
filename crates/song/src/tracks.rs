@@ -534,16 +534,18 @@ impl Library {
     }
 }
 
-/// A file named in a clip, kit or sampler: absolute, or relative to the project folder.
+/// A file named in a clip, kit or sampler: absolute, or relative to the project folder. A WAV that
+/// was stored as FLAC since ("sounds/x.wav" kept as "sounds/x.flac") resolves to the FLAC.
 pub fn resolve_file(dir: Option<&Path>, file: &str) -> PathBuf {
     let p = Path::new(file);
-    if p.is_absolute() {
+    let p = if p.is_absolute() {
         p.to_path_buf()
     } else if let Some(d) = dir {
         d.join(p)
     } else {
         p.to_path_buf()
-    }
+    };
+    kit::sound_file::find(&p)
 }
 
 /// Next free track id ("t1", "t2", ...).

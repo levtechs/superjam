@@ -11,7 +11,9 @@
 //! - `stretch`: time-stretch with the pitch kept, for takes at a new tempo.
 
 pub mod balance;
+pub mod cache;
 pub mod draft;
+pub mod edits;
 pub mod lineups;
 pub mod model;
 pub mod perform;

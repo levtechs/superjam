@@ -12,6 +12,7 @@ hound.workspace = true
 analyze = { path = "../analyze", default-features = false }
 capture = { path = "../capture" }
 band.workspace = true
+kit.workspace = true
 song.workspace = true
 
 [dev-dependencies]

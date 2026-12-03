@@ -248,3 +248,21 @@ fn jumps_and_back_to_back_swaps_do_not_click() {
     assert!(step <= calm_step * 1.2 + 0.02, "a jump or a swap made a click: {step} against {calm_step}");
     assert!(out.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
 }
+
+/// A note the editor sends is heard at once, also while the song is stopped, and then the engine is quiet again.
+#[test]
+fn a_preview_note_plays_while_stopped() {
+    let (mut core, mut remote) = engine::new(RATE);
+    let n = 2000;
+    remote.send(Msg::Preview(Box::new(engine::Voice { l: vec![0.25; n], r: vec![0.5; n] }))).ok().unwrap();
+    let mut out = vec![0f32; BUF * 2];
+    let mut heard = Vec::new();
+    for _ in 0..(n / BUF + 4) {
+        core.fill(&mut out, 2);
+        heard.extend(out.chunks(2).map(|f| (f[0], f[1])));
+    }
+    assert_eq!(heard[0], (0.25, 0.5), "heard in the first buffer");
+    assert_eq!(heard.iter().filter(|(l, _)| *l != 0.0).count(), n);
+    assert_eq!(*heard.last().unwrap(), (0.0, 0.0));
+    remote.empty_trash();
+}

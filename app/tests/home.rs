@@ -21,7 +21,8 @@ use home::{Home, HomeAction};
 
 struct Page {
     home: Home,
-    projects: Vec<sj::session::Project>,
+    listed: Vec<sj::session::Project>,
+    unlisted: Vec<sj::session::Project>,
     current: Option<PathBuf>,
     last: Option<HomeAction>,
 }
@@ -79,12 +80,12 @@ fn dirs_with_songs() -> Vec<PathBuf> {
 }
 
 fn open(theme: egui::Theme, current: Option<PathBuf>) -> H {
-    let projects = sj::session::projects();
-    let page = Page { home: Home::default(), projects, current, last: None };
+    let (listed, unlisted) = sj::listing::split();
+    let page = Page { home: Home::default(), listed, unlisted, current, last: None };
     let mut h = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_pixels_per_point(2.0).with_theme(theme).wgpu().build_ui_state(
         |ui, p: &mut Page| {
             egui::CentralPanel::default().show(ui, |ui| {
-                if let Some(a) = p.home.ui(ui, &p.projects, p.current.as_deref()) {
+                if let Some(a) = p.home.ui(ui, &p.listed, &p.unlisted, p.current.as_deref()) {
                     p.last = Some(a);
                 }
             });
@@ -154,6 +155,28 @@ fn the_home_page_lists_projects_and_makes_new_ones() {
     let renamed = sj::session::rename_project(&own, "Kitchen riff two").expect("rename");
     assert!(renamed.is_dir() && !own.exists());
     assert!(sj::session::rename_project(&renamed, "").is_err());
+
+    // A project an agent made somewhere else waits under Unlisted until the person lists it.
+    let outside = root.join("elsewhere/Agent song.sj");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("state.json"), "").unwrap();
+    // (noted() leaves scratch folders out, so the test files it the way noted() would.)
+    sj::listing::set_listed(&outside, false);
+    let mut h = open(egui::Theme::Dark, None);
+    assert!(h.query_by_label("Agent song").is_none(), "not under Recent before it is listed");
+    h.get_by_label("Unlisted (1)").click();
+    h.run();
+    h.get_by_label("Agent song");
+    shot(&mut h, "62-home-unlisted");
+    h.get_by_label("List").click();
+    h.run();
+    match h.state_mut().last.take() {
+        Some(HomeAction::List(dir, true)) => assert_eq!(dir.canonicalize().unwrap(), outside.canonicalize().unwrap()),
+        _ => panic!("List should list the project"),
+    }
+    sj::listing::set_listed(&outside, true);
+    let (listed, unlisted) = sj::listing::split();
+    assert!(listed.iter().any(|p| p.name == "Agent song") && unlisted.is_empty());
 
     // With nothing open there is no Back button; the light theme.
     let mut h = open(egui::Theme::Light, None);

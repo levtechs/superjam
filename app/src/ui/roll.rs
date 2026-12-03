@@ -774,6 +774,17 @@ let current = sec.chords.clone();
             eprintln!("roll: rect {:?} started {} dbl {} click {} down {} at {:?}", rect, resp.drag_started(), resp.double_clicked(), resp.clicked(), resp.is_pointer_button_down_on(), resp.interact_pointer_pos());
         }
         let shift = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+        // Every note placed, picked up, moved to another key or lengthened plays, and so does a click on a key.
+        let mut hear: Option<WNote> = None;
+        let hkey = egui::Id::new(("roll-heard", id.as_str(), lane.as_str()));
+        if resp.drag_started() {
+            if let Some(press) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
+                if let Some((i, _)) = hit(press, &buf.notes) {
+                    hear = Some(buf.notes[i]);
+                    ui.data_mut(|d| d.insert_temp(hkey, (i, buf.notes[i].key)));
+                }
+            }
+        }
         if resp.drag_started() {
             // Where the button went down, not where the drag was noticed (a few points later).
             if let Some(press) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
@@ -806,6 +817,12 @@ let current = sec.chords.clone();
                         }
                     }
                     *changed |= buf.notes != *orig;
+                    if let Some((i, k)) = ui.data(|d| d.get_temp::<(usize, u8)>(hkey)) {
+                        if let Some(n) = buf.notes.get(i).filter(|n| n.key != k) {
+                            hear = Some(*n);
+                            ui.data_mut(|d| d.insert_temp(hkey, (i, n.key)));
+                        }
+                    }
                 }
                 Drag::Size { from, orig, changed } => {
                     let dt = snap(((now.x - from.x) / px_t) as f64);
@@ -831,6 +848,9 @@ let current = sec.chords.clone();
         if resp.drag_stopped() {
             if let Some(Drag::Move { changed: true, .. } | Drag::Size { changed: true, .. }) = &drag {
                 commit = true;
+            }
+            if let (Some(Drag::Size { changed: true, .. }), Some((i, _))) = (&drag, ui.data(|d| d.get_temp::<(usize, u8)>(hkey))) {
+                hear = buf.notes.get(i).copied();
             }
             drag = None;
         }
@@ -859,7 +879,14 @@ let current = sec.chords.clone();
                 }
             }
         }
-        if dbl {
+        // A click on the keys on the left plays that key.
+        let on_keys = resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| p.x < area.left());
+        if on_keys {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let key = (lo as f32 + ((area.bottom() - pos.y) / row_h).floor()).clamp(0.0, 127.0) as u8;
+                hear = Some(WNote { at: 0, len: TPQ, key, vel: 90 });
+            }
+        } else if dbl {
             if let Some(pos) = resp.interact_pointer_pos() {
                 match hit(pos, &buf.notes) {
                     Some((i, _)) => {
@@ -873,6 +900,7 @@ let current = sec.chords.clone();
                         buf.sel.iter_mut().for_each(|s| *s = false);
                         buf.notes.push(WNote { at: at.min(total_t - 1), len, key, vel: 90 });
                         buf.sel.push(true);
+                        hear = buf.notes.last().copied();
                     }
                 }
                 commit = true;
@@ -893,6 +921,11 @@ let current = sec.chords.clone();
                     }
                 }
             }
+        }
+        if let Some(n) = hear {
+            let sound = if p.instrument.trim().is_empty() { lane.clone() } else { p.instrument.clone() };
+            let t = song::tracks::Track { sound, ..Default::default() };
+            super::editor::audition::hear(ui.ctx(), &t, None, song::tracks::Key::Pitch(n.key), n.vel, n.len as f64 / rate_t.max(1.0), self.remote.rate);
         }
         resp.context_menu(|ui| {
             let any = buf.sel.iter().any(|s| *s);
@@ -1010,13 +1043,8 @@ let current = sec.chords.clone();
             });
             return;
         }
-        if self.open_tabs.contains(&super::Tab::Drums) {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("This part's drums are open in the Drums panel.").weak());
-                if ui.button("Show it").clicked() {
-                    self.want_panel = Some(super::Tab::Drums);
-                }
-            });
+        if self.tracks_ui.editor.as_ref().is_some_and(|e| e.band_drums && e.section == id) && self.open_tabs.contains(&super::Tab::Editor) {
+            ui.label(RichText::new("This part's drums are open in the Editor.").weak());
             return;
         }
         ui.push_id(("part-drums", id), |ui| self.drums_panel(ui));

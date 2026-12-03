@@ -42,12 +42,22 @@ pub enum Msg {
     /// Which source the live playing goes into (a place in `SOURCES`), and
     /// whether it sounds on top of what the loop has there or in its place.
     LiveLane { lane: u8, adds: bool },
+    /// One note to hear at once, over whatever plays (a note placed or a key clicked in the editor).
+    /// It replaces the one still sounding.
+    Preview(Box<Voice>),
+}
+
+/// A short sound already made, at the engine's rate.
+pub struct Voice {
+    pub l: Vec<f32>,
+    pub r: Vec<f32>,
 }
 
 /// Things the audio thread no longer needs, sent back to be dropped elsewhere.
 pub enum Trash {
     Mix(Box<Mix>),
     Input(Consumer<f32>),
+    Voice(Box<Voice>),
 }
 
 /// What the audio thread tells the window. All plain numbers.
@@ -185,6 +195,8 @@ pub struct Core {
     /// real device without making a sound.
     pub silent: bool,
     last_call: Option<std::time::Instant>,
+    voice: Option<Box<Voice>>,
+    voice_at: usize,
 }
 
 /// Makes the audio side and the window's handle to it.
@@ -225,6 +237,8 @@ pub fn new(rate: u32) -> (Core, Remote) {
         rate,
         silent: false,
         last_call: None,
+        voice: None,
+        voice_at: 0,
     };
     (core, Remote { tx, trash: trash_rx, shared, rate, tape })
 }
@@ -346,6 +360,12 @@ impl Core {
                     self.live_lane = (lane as usize).min(N - 1);
                     self.live_adds = adds;
                 }
+                Msg::Preview(v) => {
+                    if let Some(old) = self.voice.replace(v) {
+                        self.discard(Trash::Voice(old));
+                    }
+                    self.voice_at = 0;
+                }
             }
         }
     }
@@ -366,6 +386,7 @@ impl Core {
         while at < frames {
             let n = (frames - at).min(CHUNK);
             self.chunk(n);
+            self.add_voice(n);
             for k in 0..n {
                 let (a, b) = (self.l[k], self.r[k]);
                 peak[0] = peak[0].max(a.abs());
@@ -410,6 +431,23 @@ impl Core {
         if frames > 0 {
             let share = started.elapsed().as_secs_f32() / (frames as f32 / self.rate as f32);
             sh.callback_load.fetch_max(share.to_bits(), Relaxed);
+        }
+    }
+
+    /// Adds the next `n` frames of the previewed note, if one sounds, and hands it back once it is done.
+    fn add_voice(&mut self, n: usize) {
+        let Some(v) = self.voice.as_ref() else { return };
+        let at = self.voice_at;
+        let m = v.l.len().min(v.r.len()).saturating_sub(at).min(n);
+        for k in 0..m {
+            self.l[k] += v.l[at + k];
+            self.r[k] += v.r[at + k];
+        }
+        self.voice_at += m;
+        if m < n {
+            if let Some(old) = self.voice.take() {
+                self.discard(Trash::Voice(old));
+            }
         }
     }
 

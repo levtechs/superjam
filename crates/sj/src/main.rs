@@ -104,6 +104,7 @@ fn main() -> Result<()> {
                     say!("[picture] {caption}: {}", p.display());
                 }
             }
+            sj::convert::wait_for_background();
             if out.is_error {
                 std::process::exit(1);
             }

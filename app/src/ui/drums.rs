@@ -528,6 +528,12 @@ impl St {
         cell
     }
 
+    /// Plays one hit of the band's kit at once.
+    fn hear_band_drum(&self, ctx: &egui::Context, key: u8, vel: u8) {
+        let kit = song::tracks::Track { sound: "kit:naked-drums".into(), ..Default::default() };
+        super::editor::audition::hear(ctx, &kit, None, song::tracks::Key::Pitch(key), vel, 0.6, self.remote.rate);
+    }
+
     fn drums_grid(&mut self, ui: &mut Ui, view: &View, dv: &DrumsView) {
         let label_w = 92.0;
         let all = dv.steps();
@@ -606,6 +612,10 @@ impl St {
                 painter.rect_filled(Rect::from_min_size(Pos2::new(cells.left(), y0), vec2(cells.width(), row_h)), 0.0, Color32::from_white_alpha(5));
             }
             painter.text(Pos2::new(lr.left() + 4.0, lr.center().y), Align2::LEFT_CENTER, *name, FontId::proportional(13.0), text_col);
+            // A click on the drum's name plays it.
+            if ui.interact(lr, ui.id().with(("hear row", r)), egui::Sense::click()).clicked() {
+                self.hear_band_drum(ui.ctx(), ROWS[r].1, 100);
+            }
             let xr = Rect::from_center_size(Pos2::new(lr.right() - 10.0, lr.center().y), vec2(16.0, 16.0));
             let xresp = ui.interact(xr, ui.id().with(("clear row", r)), egui::Sense::click()).on_hover_text(format!("Clear this drum: takes every {} hit out", name.to_lowercase()));
             let xc = if xresp.hovered() { crate::widgets::BAD } else { weak };
@@ -677,6 +687,14 @@ impl St {
             };
             if next.is_some() || self.drums_cell(dv, r, s).is_some() {
                 self.drums_click(dv, r, s, next, false);
+            }
+            if let Some(level) = next {
+                let key = self.drums_cell(dv, r, s).map(|x| x.1).unwrap_or(ROWS[r].1);
+                self.hear_band_drum(ui.ctx(), key, match level {
+                    Level::Soft => 50,
+                    Level::Normal => 100,
+                    Level::Loud => 127,
+                });
             }
         }
         if let Some((r, s)) = resp.hover_pos().and_then(at) {

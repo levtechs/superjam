@@ -202,7 +202,6 @@ pub fn new_project(name: &str) -> Result<PathBuf> {
         let dir = root.join(format!("{name}.sj"));
         if !dir.exists() {
             std::fs::create_dir_all(dir.join("blocks"))?;
-            std::fs::create_dir_all(dir.join("renders"))?;
             return Ok(dir);
         }
         n += 1;
@@ -228,6 +227,22 @@ pub fn rename_project(dir: &std::path::Path, name: &str) -> Result<PathBuf> {
     Ok(to)
 }
 
+/// Keeps a project folder to what the person made, once per process and project: caches an older
+/// SuperJam kept inside it go, song versions are gzipped, and its WAVs become FLAC in the background.
+fn tidy(dir: &std::path::Path) {
+    static DONE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+    {
+        let mut d = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        if d.iter().any(|p| p == dir) {
+            return;
+        }
+        d.push(dir.to_path_buf());
+    }
+    song::cache::tidy_project(dir);
+    song::store::compress_old_versions(dir);
+    crate::convert::sounds_to_flac_in_background(dir);
+}
+
 impl Session {
     /// Opens the session folder: the one given, `SJ_SESSION`, the project the window has open, or the standard one.
     pub fn open(dir: Option<PathBuf>) -> Result<Self> {
@@ -235,7 +250,10 @@ impl Session {
         let followed = named.is_none();
         let dir = named.unwrap_or_else(standard_dir);
         std::fs::create_dir_all(dir.join("blocks")).with_context(|| format!("cannot create {}", dir.display()))?;
-        std::fs::create_dir_all(dir.join("renders"))?;
+        tidy(&dir);
+        if !followed {
+            crate::listing::noted(&dir);
+        }
         Ok(Self { dir, followed })
     }
 
@@ -247,8 +265,18 @@ impl Session {
         self.dir.join("blocks").join(id).join(format!("v{version}"))
     }
 
+    /// Where renders nobody asked to keep go: the project's cache folder, outside the project (made here).
     pub fn renders_dir(&self) -> PathBuf {
-        self.dir.join("renders")
+        let d = song::cache::renders_dir(&self.dir);
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    /// Where exports go when no file is named.
+    pub fn exports_dir(&self) -> PathBuf {
+        let d = self.dir.join("exports");
+        let _ = std::fs::create_dir_all(&d);
+        d
     }
 
     pub fn load(&self) -> Result<State> {

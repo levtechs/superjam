@@ -72,8 +72,8 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "apply_song_change",
-            description: "Applies a whole change written by a script (the `superjam` Python package writes it; format in the guide topic Tracks): song facts, sections, library kits and samplers, buses and tracks with their clips and curves per section. Only what it names changes; a (track, section) under parts or curves becomes exactly the list given. Everything is checked before anything is written; one change is one draft version. Answers per track and section, with warnings and what it would undo of the person's edits.",
-            schema: schema(json!({"change": {"type": "object", "description": "The change object."}, "file": {"type": "string", "description": "Or a path to a JSON file holding it."}, "base": {"type": "integer", "description": "The song version the script started from (default: the one you last read with get_tracks)."}}), &[]),
+            description: "Applies a whole change written by a script (the `superjam` Python package writes it; format in the guide topic Tracks): song facts, sections, library kits and samplers, buses and tracks with their clips and curves per section. Only what it names changes; a (track, section) under parts or curves becomes exactly the list given. Everything is checked before anything is written; one change is one draft version. Answers per track and section, with warnings. What the person edited themselves stays theirs: the answer lists what it kept instead of your version (`over` replaces it, only when they ask).",
+            schema: schema(json!({"change": {"type": "object", "description": "The change object."}, "file": {"type": "string", "description": "Or a path to a JSON file holding it."}, "over": {"type": "array", "items": {"type": "string"}, "description": "Paths the person edited that you replace anyway, because they asked you to (e.g. \"track:Kick/drop-1\", \"track:Kick.level_db\", \"section:a.chords\", or \"all\"). Every song tool takes it."}}), &[]),
         },
         ToolDef { name: "add_track", description: "Adds an empty free track. Fill it with set_clip, or many at once with apply_song_change.", schema: schema(add_props, &["name"]) },
         ToolDef { name: "set_track", description: "Changes a track's settings; only what you give changes.", schema: schema(set_props, &["track"]) },
@@ -527,7 +527,7 @@ pub fn unhook_bus(song: &mut Song, name: &str) -> Vec<String> {
     moved
 }
 
-/// "Also: converted x.mp3 to WAV." for an answer, or nothing.
+/// "Also: converted x.mp3 (sounds/x-1234abcd.flac)." for an answer, or nothing.
 fn conv_note(done: &[String]) -> String {
     if done.is_empty() { String::new() } else { format!(" Also: {}.", done.join("; ")) }
 }
@@ -597,7 +597,7 @@ fn add_sampler(ctx: &Ctx, a: &Value) -> Result<Out> {
     lib.save(&ctx.session.dir)?;
     let left_txt = if left.is_empty() { String::new() } else { format!(" Not used: {}.", left.join(", ")) };
     let conv_txt = if conv.done.len() > 3 {
-        let mut l = vec![format!("converted {} files to WAV", conv.done.len())];
+        let mut l = vec![format!("converted {} files", conv.done.len())];
         l.extend(conv.lines().into_iter().filter(|x| x.starts_with("copied")));
         conv_note(&l)
     } else {

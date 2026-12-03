@@ -405,7 +405,7 @@ The contract:
 - Same notes, same sound: keep the program deterministic (Faust's `no.noise` is; do not seed from time).
 
 Tools: `create_instrument {name, description, code, range?}`, `revise_instrument {id, code?, name?,
-description?, range?}`, `audition_instrument {id, notes?}` (a WAV in `renders/`, measurements and a picture
+description?, range?}`, `audition_instrument {id, notes?}` (a WAV in the project's cache folder, measurements and a picture
 against plain tones of the same notes), `list_instruments`, `accept_instrument`, `reject_instrument`. A made
 or revised instrument is a draft until the person keeps it; discarding a revision goes back to the last kept
 version. Name and describe it in the person's words, never in Hz or dB.
@@ -582,8 +582,12 @@ A whole change at once: `apply_song_change` with `{"file": "change.json"}` or `{
 slices), `buses`, `tracks` (matched by name; `rename` renames), `remove` (tracks, buses, sections) and
 `replace_all`. Only what you name changes; for a named track and section, the clips (or curves) you give replace
 what was there. Everything is checked before anything is written, every problem is named in one answer, and the
-answer lists per track and section what changed and which of the person's edits it would undo. Read with
-`get_tracks` first, so that list is right.
+answer lists per track and section what changed. The person's own edits win: every call first tells you what
+they changed since your last call, and a change that reaches a part they edited (a clip, a curve, a level, a
+removed track) before you were told of it, or that sends it as it was before their edit (an old script re-run),
+keeps theirs; the answer says "kept theirs" for each. A new version of that part, sent after you were told, is
+written. To put your old one back because they asked, pass `over` with its path (`["track:Kick/drop-1"]`, or
+`["all"]`).
 With `replace_all` the song is the change: tracks and buses it names get exactly what it gives (sections it no
 longer writes are empty, settings it leaves out go back to their defaults), and the rest are removed.
 

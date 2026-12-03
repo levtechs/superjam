@@ -81,8 +81,30 @@ impl St {
         }
     }
 
-    /// The window itself; drawn every frame from the Song tab.
-    pub(super) fn playit_window(&mut self, ctx: &egui::Context) {
+    /// The panel's name: "Play it yourself: Verse".
+    pub(super) fn playit_title(&self) -> String {
+        self.playit_name.clone().unwrap_or_else(|| "Play it yourself".into())
+    }
+
+    /// The person closed the panel. Closing it with the built-in part still silenced would leave a
+    /// silent part and no sign why.
+    pub(super) fn playit_close(&mut self, ctx: &egui::Context) {
+        let Some(mut p) = ctx.data(|d| d.get_temp::<PlayIt>(id())) else { return };
+        if p.replaced.is_none() {
+            if let (Some(l), Some(view)) = (p.lane.as_deref(), self.view.as_ref()) {
+                let muted = SOURCES.iter().position(|s| *s == l).and_then(|i| view.mute.get(i).copied()).unwrap_or(false);
+                if muted {
+                    self.say(format!("The built-in {} is still silent. The M on its row in the Mixer brings it back.", part_name(l)), false);
+                }
+            }
+        }
+        p.open = false;
+        ctx.data_mut(|d| d.insert_temp(id(), p));
+    }
+
+    /// The panel itself.
+    pub(super) fn playit_panel(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         let Some(mut p) = ctx.data(|d| d.get_temp::<PlayIt>(id())) else { return };
         if !p.open {
             return;
@@ -96,9 +118,9 @@ impl St {
             p.made_for = Some(key);
         }
         let title = Self::section_title(&view, &p.section).trim_matches('"').to_string();
-        let mut open = true;
+        self.playit_name = Some(format!("Play it yourself: {title}"));
         let mut pick: Option<String> = None;
-        egui::Window::new(format!("Play it yourself: {title}")).id(egui::Id::new("play-it-window")).open(&mut open).default_size([(ctx.content_rect().width() - 80.0).clamp(400.0, 1240.0), (ctx.content_rect().height() - 190.0).clamp(300.0, 560.0)]).default_pos([40.0, 64.0]).constrain_to(egui::Rect::from_min_max(egui::pos2(0.0, 56.0), ctx.content_rect().max - egui::vec2(0.0, 30.0))).resizable(true).collapsible(false).show(ctx, |ui| {
+        ui.scope(|ui| {
             let replaced = p.replaced.clone();
             if let Some(l) = &replaced {
                 // The person has just put their own take in place of this part: the tab stays, with a way back.
@@ -186,16 +208,6 @@ impl St {
             p.replaced = None;
             p.made_for = None;
         }
-        // Closing the window with the built-in part still silenced would leave a silent part and no sign why.
-        if !open && p.replaced.is_none() {
-            if let Some(l) = p.lane.as_deref() {
-                let muted = SOURCES.iter().position(|s| *s == l).and_then(|i| view.mute.get(i).copied()).unwrap_or(false);
-                if muted {
-                    self.say(format!("The built-in {} is still silent. The M on its row in the Mixer brings it back.", part_name(l)), false);
-                }
-            }
-        }
-        p.open = open;
         ctx.data_mut(|d| d.insert_temp(id(), p));
     }
 

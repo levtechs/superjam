@@ -210,10 +210,9 @@ pub fn rotate(session: &Path, take: &Take, bars: u32) -> Result<()> {
         return Ok(());
     }
     let path = session.join(&take.file);
-    let mut r = hound::WavReader::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
-    let rate = r.spec().sample_rate;
-    let mut x: Vec<f32> = r.samples::<f32>().collect::<std::result::Result<_, _>>()?;
-    drop(r);
+    let snd = kit::sound_file::read(&path)?;
+    let rate = snd.rate;
+    let mut x: Vec<f32> = snd.mono();
     if x.is_empty() {
         return Ok(());
     }

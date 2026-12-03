@@ -55,9 +55,8 @@ pub fn resolve(dir: Option<&Path>, file: &str) -> PathBuf {
 
 /// Length of a WAV in seconds (reads the header only).
 pub fn wav_seconds(path: &Path) -> Result<f64> {
-    let r = hound::WavReader::open(path).with_context(|| format!("the take file {} cannot be opened as a WAV", path.display()))?;
-    let s = r.spec();
-    Ok(r.duration() as f64 / s.sample_rate as f64)
+    let i = kit::sound_file::info(path).with_context(|| format!("the take file {} cannot be opened as a sound", path.display()))?;
+    Ok(i.frames as f64 / i.rate as f64)
 }
 
 /// Checks a take against its section and the session folder.
@@ -119,24 +118,9 @@ struct Audio {
 }
 
 fn read(path: &Path) -> Result<Audio> {
-    let mut r = hound::WavReader::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let s = r.spec();
-    let n = s.channels.max(1) as usize;
-    let v: Vec<f32> = match s.sample_format {
-        hound::SampleFormat::Float => r.samples::<f32>().collect::<std::result::Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            let k = 1.0 / (1u64 << (s.bits_per_sample - 1)) as f32;
-            r.samples::<i32>().map(|x| x.map(|x| x as f32 * k)).collect::<std::result::Result<_, _>>()?
-        }
-    };
-    let mut ch = vec![Vec::with_capacity(v.len() / n); n.min(2)];
-    for f in v.chunks(n) {
-        ch[0].push(f[0]);
-        if n >= 2 {
-            ch[1].push(f[1]);
-        }
-    }
-    Ok(Audio { rate: s.sample_rate as f64, ch: std::sync::Arc::new(ch) })
+    let s = kit::sound_file::read(path)?;
+    let ch = if s.channels >= 2 { vec![s.channel(0), s.channel(1)] } else { vec![s.samples] };
+    Ok(Audio { rate: s.rate as f64, ch: std::sync::Arc::new(ch) })
 }
 
 /// Mixes the takes into their lanes' stems (created when missing).
@@ -163,7 +147,7 @@ pub fn audio_moved(path: &Path, k: f64, semis: f32) -> Result<std::sync::Arc<Vec
 
 /// Sample rate of a WAV (header only).
 pub fn wav_rate(path: &Path) -> Result<f64> {
-    Ok(hound::WavReader::open(path).with_context(|| format!("cannot open {}", path.display()))?.spec().sample_rate as f64)
+    Ok(kit::sound_file::info(path)?.rate as f64)
 }
 
 pub fn render_into(tracks: &mut BTreeMap<String, Stem>, takes: &[PlacedTake], rate: u32, frames: usize) -> Result<()> {

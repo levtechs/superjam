@@ -329,7 +329,7 @@ fn a_new_process_reads_the_piece_files() {
     wav(&d.join("tone.wav"), &sine(440.0, 3 * R as usize));
     s.tracks.push(track("t1", "", vec![Clip::Audio(audio("c", "tone.wav"))]));
     let a = mix(&s);
-    let pieces = d.join("tmp").join("pieces");
+    let pieces = crate::cache::project_dir(&d).join("pieces");
     assert!(std::fs::read_dir(&pieces).unwrap().count() > 0, "no piece files written");
     forget_memory();
     let b = mix(&s);
@@ -709,4 +709,24 @@ fn a_curve_in_one_section_does_not_carry_into_the_next() {
     // And the sweep in a really opened the filter.
     let end_a = 3 * R as usize..4 * R as usize;
     assert!(rms(&with[end_a.clone()]) > 2.0 * rms(&without[end_a]));
+}
+
+#[test]
+fn audition_plays_one_note_at_the_tracks_level() {
+    let d = tmp("audition");
+    wav(&d.join("a.wav"), &sine(441.0, 2 * R as usize));
+    let mut lib = Library::default();
+    lib.samplers.insert("s".into(), SamplerDef { id: "s".into(), zones: vec![Zone { file: "a.wav".into(), root: 69, lo: 0, hi: 127, vel_lo: 1, vel_hi: 127, ..Default::default() }], release_s: 0.05, attack_s: 0.0, oneshot: false });
+    lib.save(&d).unwrap();
+    let mut t = track("t1", "sampler:s", vec![]);
+    let loud = audition(&t, Some(&d), Key::Pitch(69), 127, 0.5, R, 2.0).unwrap();
+    assert!(!loud.l.is_empty() && loud.l.len() <= (0.7 * R as f64) as usize, "{} samples", loud.l.len());
+    let peak = |x: &[f32]| x.iter().fold(0f32, |a, v| a.max(v.abs()));
+    assert!(peak(&loud.l) > 0.1);
+    // The track's level is heard; a long note is cut short and faded.
+    t.level_db = -12.0;
+    let quiet = audition(&t, Some(&d), Key::Pitch(69), 127, 5.0, R, 1.0).unwrap();
+    assert!(quiet.l.len() <= R as usize + 1, "{}", quiet.l.len());
+    assert!(peak(&quiet.l) < peak(&loud.l) * 0.4);
+    assert!(quiet.l.last().unwrap().abs() < 1e-3);
 }

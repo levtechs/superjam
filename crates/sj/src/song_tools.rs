@@ -206,7 +206,7 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef {
             name: "export_song_wav",
             description: "Renders the song through the session's chains and writes it (or the part from `start_s` lasting `len_s` seconds) to a WAV, in the session's renders folder or at `path`. Returns the path. `bypass` leaves some blocks out (a list of block ids, or true for all) without changing the session. Brings the song to -16 LUFS unless `loudness` says otherwise, and reports the balance against pink, bass against kick and loudness per section. Use render_song to also get measurements and the picture.",
-            schema: schema(json!({"start_s": {"type": "number"}, "len_s": {"type": "number"}, "name": {"type": "string"}, "path": {"type": "string", "description": "Where to write the WAV. Use an absolute path: a relative one is inside the project folder, not the folder you run from. Folders are made. Default renders/<name>.wav."}, "bypass": crate::tools::bypass_schema(), "loudness": {"description": "Target loudness in LUFS over the whole song (default -16; the peak stays under -1 dBFS), or \"as is\" to keep the level.", "anyOf": [{"type": "number"}, {"type": "string"}]}, "gain_db": {"type": "number", "description": "Use this gain (dB) instead of a loudness target, e.g. to match an export made before."}, "everything": {"type": "boolean", "description": "Leave nothing out: muted parts, tracks and buses play and solo is ignored, for this file only (like the window's export of everything)."}, "track": {"type": "string", "description": "Write only this free track (name), after its own fx, level and pan, without loudness change: a stem."}}), &[]),
+            schema: schema(json!({"start_s": {"type": "number"}, "len_s": {"type": "number"}, "name": {"type": "string"}, "path": {"type": "string", "description": "Where to write the WAV. Use an absolute path: a relative one is inside the project folder, not the folder you run from. Folders are made. Default exports/<name>.wav in the project."}, "bypass": crate::tools::bypass_schema(), "loudness": {"description": "Target loudness in LUFS over the whole song (default -16; the peak stays under -1 dBFS), or \"as is\" to keep the level.", "anyOf": [{"type": "number"}, {"type": "string"}]}, "gain_db": {"type": "number", "description": "Use this gain (dB) instead of a loudness target, e.g. to match an export made before."}, "everything": {"type": "boolean", "description": "Leave nothing out: muted parts, tracks and buses play and solo is ignored, for this file only (like the window's export of everything)."}, "track": {"type": "string", "description": "Write only this free track (name), after its own fx, level and pan, without loudness change: a stem."}}), &[]),
         },
         ToolDef {
             name: "part_for_playing",
@@ -322,6 +322,38 @@ fn prune_renders(dir: &std::path::Path, prefix: &str, just_wrote: &std::path::Pa
     let mut n = 0;
     for (_, f) in files.into_iter().skip(keep) {
         if f != just_wrote && std::fs::remove_file(&f).is_ok() {
+            let _ = std::fs::remove_dir_all(stems_dir(&f));
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The folder a render's stems go in, beside it.
+fn stems_dir(wav: &std::path::Path) -> std::path::PathBuf {
+    wav.with_file_name(format!("{}-stems", wav.file_stem().and_then(|s| s.to_str()).unwrap_or("render")))
+}
+
+/// Keeps the newest `keep` renders an agent named (and their stems) in the cache's renders folder; the
+/// automatic ones ("song-<rev>-<time>") and instrument checks are left to `prune_renders`.
+fn prune_named_renders(dir: &std::path::Path, just_wrote: &std::path::Path, keep: usize) -> usize {
+    let auto = |n: &str| {
+        n.strip_prefix("song-").and_then(|r| r.strip_suffix(".wav")).is_some_and(|r| r.split('-').count() == 2 && r.split('-').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            (n.ends_with(".wav") && !auto(&n) && !n.starts_with("instrument-")).then(|| (e.metadata().and_then(|m| m.modified()).ok().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut n = 0;
+    for (_, f) in files.into_iter().skip(keep) {
+        if f != just_wrote && std::fs::remove_file(&f).is_ok() {
+            let _ = std::fs::remove_dir_all(stems_dir(&f));
             n += 1;
         }
     }
@@ -1851,11 +1883,17 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let path = dir.join(format!("{name}.wav"));
     render::sources::write_wav(&path, &r.audio, rate)?;
-    let pruned = prune_renders(&dir, "song-", &path, 3);
-    let _ = pruned; // older automatic renders are removed; named ones and `path` files stay
+    // Renders live in the cache, outside the project: the newest 3 automatic ones and 5 named ones stay
+    // (an export is the way to keep one).
+    prune_renders(&dir, "song-", &path, 3);
+    prune_named_renders(&dir, &path, 5);
+    song::cache::prune();
     t.push_str(&format!("\nWAV: {}\n", path.display()));
     if a.get("stems").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let stems = write_stems(&song, &r, &dir, &name, None)?;
+        let sd = stems_dir(&path);
+        let _ = std::fs::remove_dir_all(&sd);
+        std::fs::create_dir_all(&sd)?;
+        let stems = write_stems(&song, &r, &sd, &name, None)?;
         if stems.is_empty() {
             t.push_str("Stems: the song has no free tracks to write one by one.\n");
         } else {
@@ -2039,7 +2077,7 @@ fn events(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let song = match a.get("version").and_then(|v| v.as_u64()) {
         Some(rev) => {
             let dir = ctx.session.dir.clone();
-            let text = std::fs::read_to_string(song::store::version_path(&dir, rev)).with_context(|| format!("no song version {rev}"))?;
+            let text = song::store::read_version_text(&dir, rev).with_context(|| format!("no song version {rev}"))?;
             let mut s: song::Song = serde_json::from_str(&text)?;
             s.dir = Some(dir);
             s.fill_played_bpm();
@@ -2087,8 +2125,7 @@ fn events(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     }
     let mut changed = Value::Null;
     if let Some(since) = a.get("since").and_then(|v| v.as_u64()) {
-        let p = store::version_path(&ctx.session.dir, since);
-        let old: Song = serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| format!("there is no song version {since}"))?)?;
+        let old: Song = store::read_version(&ctx.session.dir, since).with_context(|| format!("there is no song version {since}"))?;
         let ch: Vec<&str> = song
             .sections
             .iter()
@@ -2193,8 +2230,7 @@ fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let path = match s(a, "path").filter(|p| !p.is_empty()) {
         Some(p) => out_path(&ctx.session.dir, &p)?,
         None => {
-            let dir = ctx.session.renders_dir();
-            std::fs::create_dir_all(&dir)?;
+            let dir = ctx.session.exports_dir();
             let name = s(a, "name").filter(|n| !n.is_empty()).unwrap_or_else(|| format!("export-{}-{}", song.rev, now_ms() as u64));
             let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
             dir.join(format!("{name}.wav"))
@@ -2202,7 +2238,7 @@ fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     };
     render::sources::write_wav(&path, &cut, RATE)?;
     if s(a, "path").filter(|p| !p.is_empty()).is_none() && s(a, "name").filter(|n| !n.is_empty()).is_none() && a.get("start_s").is_none() && a.get("len_s").is_none() {
-        prune_renders(&ctx.session.renders_dir(), "export-", &path, 3);
+        prune_renders(&ctx.session.exports_dir(), "export-", &path, 3);
     }
     let (s0, s1) = (a0 as f64 / RATE as f64, a1 as f64 / RATE as f64);
     Ok(Out {
@@ -2243,8 +2279,7 @@ fn export_track(ctx: &Ctx, song: &Song, r: &song::SongRender, want: &str, a: &Va
     let path = match s(a, "path").filter(|p| !p.is_empty()) {
         Some(p) => out_path(&ctx.session.dir, &p)?,
         None => {
-            let dir = ctx.session.renders_dir();
-            std::fs::create_dir_all(&dir)?;
+            let dir = ctx.session.exports_dir();
             let name = s(a, "name").filter(|n| !n.is_empty()).unwrap_or_else(|| format!("stem-{}", song.rev));
             let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
             dir.join(format!("{name}-{safe}.wav"))

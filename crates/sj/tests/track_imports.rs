@@ -99,11 +99,11 @@ fn other_audio_kinds_folders_and_sfz() {
                    {"name": "Drums", "sound": "kit:dl", "parts": {"a": [{"id": "m", "text": "1.1 kick-01, 1.3 snare-hit"}]}},
                    {"name": "Pad", "sound": "sampler:pad", "parts": {"a": [{"id": "m", "text": "1.1 D4 1/2 50"}]}}]});
     let o = call(&mut ctx, "apply_song_change", json!({"change": ch}));
-    assert!(o.text.contains("converted tone.m4a to WAV") && o.text.contains("converted Snare Hit.aiff to WAV"), "{}", o.text);
+    assert!(o.text.contains("converted tone.m4a (") && o.text.contains("converted Snare Hit.aiff ("), "{}", o.text);
     assert!(o.text.contains("Library: kit dl (2 rows) added"), "{}", o.text);
     let t = tracks(&mut ctx);
     let file = t["tracks"][0]["parts"]["a"][0]["file"].as_str().unwrap().to_string();
-    assert!(file.starts_with("sounds/") && file.ends_with(".wav"), "{file}");
+    assert!(file.starts_with("sounds/") && file.ends_with(".flac"), "{file}");
     assert!(ctx.session.dir.join(&file).is_file());
     let pad = &t["library"]["samplers"]["pad"]["zones"];
     assert_eq!(pad.as_array().unwrap().len(), 3, "{pad}");

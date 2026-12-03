@@ -172,7 +172,13 @@ fn the_drums_panel_changes_the_drummer() {
         h.get_by_label("Listen").click();
         h.step();
     }
-    h.state_mut().as_mut().unwrap().show(Tab::Drums);
+    // The band's drums open in the editor (a double-click on the drums lane does this).
+    {
+        let a = h.state_mut().as_mut().unwrap();
+        let sec = a.st.view.as_ref().and_then(|v| v.drums.as_ref()).map(|d| d.section.clone()).unwrap();
+        a.st.open_band_drums(&sec);
+        a.show(Tab::Editor);
+    }
     for _ in 0..3 {
         h.step();
     }
@@ -338,9 +344,9 @@ fn nothing_looping_says_what_to_do() {
     let dir = tmp("empty");
     let wav = guitarist(&dir);
     let mut h = open(&dir.join("session"), &wav);
-    h.state_mut().as_mut().unwrap().show(Tab::Drums);
+    h.state_mut().as_mut().unwrap().show(Tab::Editor);
     h.step();
     h.step();
-    h.get_by_label_contains("Keep a phrase in Jam");
+    h.get_by_label_contains("Double-click a track");
     shot(&mut h, "20-drums-empty");
 }

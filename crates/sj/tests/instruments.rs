@@ -59,7 +59,7 @@ fn make_keep_and_play_an_instrument() {
     // Auditioned: a WAV, measurements and a picture.
     let o = call(&mut ctx, "audition_instrument", json!({"id": "soft-saw"}));
     let path = o.data.as_ref().unwrap()["path"].as_str().unwrap().to_string();
-    assert!(std::path::Path::new(&path).is_file() && path.contains("/renders/"));
+    assert!(std::path::Path::new(&path).is_file() && path.contains("/renders/") && !path.contains(".sj/"));
     assert_eq!(o.pictures.len(), 1);
     assert!(o.text.contains("cents off"), "{}", o.text);
     let o = call(&mut ctx, "audition_instrument", json!({"id": "soft-saw", "notes": "C3 E3+G3 C4"}));
@@ -84,13 +84,13 @@ fn make_keep_and_play_an_instrument() {
     }
     let o = call(&mut ctx, "render_song", json!({"name": "custom"}));
     eprintln!("{}", o.text);
-    let wav = dir.join("renders/custom.wav");
+    let wav = ctx.session.renders_dir().join("custom.wav");
     let peak = if wav.is_file() {
         let mut r = hound::WavReader::open(&wav).unwrap();
         r.samples::<i32>().map(|s| s.unwrap().unsigned_abs()).max().unwrap_or(0) as f64 / 8_388_607.0
     } else {
         // render_song names its file itself; find the newest WAV.
-        let mut v: Vec<_> = std::fs::read_dir(dir.join("renders")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav") && !p.to_string_lossy().contains("instrument-")).collect();
+        let mut v: Vec<_> = std::fs::read_dir(ctx.session.renders_dir()).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav") && !p.to_string_lossy().contains("instrument-")).collect();
         v.sort();
         let p = v.last().expect("render_song wrote no WAV");
         let mut r = hound::WavReader::open(p).unwrap();

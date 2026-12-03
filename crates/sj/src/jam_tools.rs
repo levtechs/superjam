@@ -99,21 +99,12 @@ fn resolve(session: &Path, p: &str) -> PathBuf {
 
 /// A WAV as mono samples and its rate.
 pub fn read_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
-    let mut r = hound::WavReader::open(path).with_context(|| format!("cannot open {} as a WAV file", path.display()))?;
-    let spec = r.spec();
-    let ch = spec.channels.max(1) as usize;
-    let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => r.samples::<f32>().collect::<std::result::Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            let full = (1i64 << (spec.bits_per_sample - 1)) as f32;
-            r.samples::<i32>().map(|x| x.map(|v| v as f32 / full)).collect::<std::result::Result<_, _>>()?
-        }
-    };
-    let mono: Vec<f32> = raw.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
+    let s = kit::sound_file::read(path).with_context(|| format!("cannot open {} as a sound file", path.display()))?;
+    let mono = s.mono();
     if mono.is_empty() {
         bail!("{} is empty", path.display());
     }
-    Ok((mono, spec.sample_rate))
+    Ok((mono, s.rate))
 }
 
 fn write_stem(path: &Path, st: &kit::Stem, rate: u32) -> Result<()> {
