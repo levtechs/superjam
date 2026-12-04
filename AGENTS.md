@@ -28,6 +28,9 @@ macOS killing 70 services. So:
   Don't work around either; if a render hits the limit, that is a bug to fix.
 - Measuring memory: one process, `/usr/bin/time -l` ("peak memory footprint"), `SJ_TIMES=1 SJ_MEM=1`.
 - No heavy builds or tests in parallel with renders either (`cargo test` of the whole workspace is heavy).
+- To wait for someone else's run, anchor the pattern so it cannot match your own shell command (which contains
+  the pattern text): `while pgrep -f '^(\./)?target/debug/examples/drive ' >/dev/null; do sleep 5; done`.
+  An unanchored `pgrep -f "examples/drive|..."` matches itself and waits forever.
 
 ## Never play sound, never open the microphone, in tests or scripts
 
