@@ -80,7 +80,8 @@ pub fn opened(dir: &Path) {
 
 /// A project in the temporary folder: a test's or a scratch run's, never the person's.
 fn scratch(dir: &Path) -> bool {
-    key(dir).starts_with(key(&std::env::temp_dir()))
+    let k = key(dir);
+    k.starts_with(key(&std::env::temp_dir())) || k.starts_with("/private/tmp") || k.starts_with("/tmp")
 }
 
 /// Lists or unlists a project.
