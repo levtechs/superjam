@@ -1,6 +1,5 @@
 import { Plugin } from "@opencode/plugin";
-import { isAbsolute, join } from "node:path";
-import { ProjectLog, projectPaths, resultText, worksOnOpenProject } from "./activity";
+import { fewPaths, ProjectLog, projectPaths, resultText, workdirOf, worksOnOpenProject } from "./activity";
 import { ProjectsRPC } from "./rpc";
 import { currentProject, locateSj } from "./backend/sj";
 
@@ -28,16 +27,8 @@ export default Plugin.define({
     }
 
     const log = new ProjectLog();
-    // A call naming many projects lists them (`ls`, a search); one that works on a project names one or two.
-    const one = (paths: string[]) => (paths.length > 3 ? [] : paths);
     const parents = new Map<string, Promise<void>>();
     const directories = new Map<string, string>();
-    const workdirOf = (sessionID: string, input: unknown): string | undefined => {
-      const given = input && typeof input === "object" ? (input as Record<string, unknown>).workdir : undefined;
-      const base = directories.get(sessionID);
-      if (typeof given === "string" && given) return isAbsolute(given) || !base ? given : join(base, given);
-      return base;
-    };
     const known = (sessionID: string) => {
       if (!parents.has(sessionID)) {
         if (parents.size > 400) parents.delete(parents.keys().next().value!);
@@ -52,20 +43,34 @@ export default Plugin.define({
     // Each mention is later than the one before, even within one millisecond: the panel follows the newest.
     let last = 0;
     const tick = () => (last = Math.max(Date.now(), last + 1));
+    // Following the song must never get in the way of the agent's own work: a failure here only loses a mention.
+    const quietly = (what: string, work: () => void) => {
+      try {
+        work();
+      } catch (cause) {
+        console.warn(`[superjam] could not read the project from a tool call (${what}):`, cause);
+      }
+    };
     ctx.tool.hook("execute.before", async (event) => {
       await known(event.sessionID);
-      log.note(event.sessionID, one(projectPaths(event.input, workdirOf(event.sessionID, event.input))), tick());
+      quietly(event.tool, () => {
+        const workdir = workdirOf(event.input, directories.get(event.sessionID));
+        log.note(event.sessionID, fewPaths(projectPaths(event.input, workdir)), tick());
+      });
     });
     ctx.tool.hook("execute.after", async (event) => {
       await known(event.sessionID);
       if (event.status !== "completed") return;
-      const found = one(projectPaths([resultText(event.result), event.result.output, event.result.metadata], workdirOf(event.sessionID, event.input)));
-      if (worksOnOpenProject(event.tool, event.input)) {
-        const open = session || currentProject();
-        if (open) found.unshift(open);
-      }
-      // What a call reports (the folder it wrote) is newer than what it was asked.
-      log.note(event.sessionID, found, tick());
+      quietly(event.tool, () => {
+        const workdir = workdirOf(event.input, directories.get(event.sessionID));
+        const found = fewPaths(projectPaths([resultText(event.result), event.result.output, event.result.metadata], workdir));
+        if (worksOnOpenProject(event.tool, event.input)) {
+          const open = session || currentProject();
+          if (open) found.unshift(open);
+        }
+        // What a call reports (the folder it wrote) is newer than what it was asked.
+        log.note(event.sessionID, found, tick());
+      });
     });
     await ctx.rpc.register(ProjectsRPC, {
       list: async (input) => JSON.stringify(log.list((input as { sessionID: string }).sessionID)),

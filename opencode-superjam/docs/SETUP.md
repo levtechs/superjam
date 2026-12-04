@@ -33,12 +33,18 @@ command palette.
 
 ## How the panel finds the song
 
-The server half of the plugin watches the session's tool calls (and its subagents'). Whenever a
-call names a SuperJam project, a folder ending in `.sj`, in its input or its result, the panel
-switches to the newest one once the folder holds a song. That covers `sj run song.py` with
-`SJ_SESSION=...` or `--session ...`, scripts that create a project, and file edits inside one. A call
-to the `superjam` MCP tools, or `sj` without a project named, works on the project open in the
-SuperJam window, so the panel shows that one.
+The panel follows the newest SuperJam project, a folder ending in `.sj`, that the session's tool
+calls name in their input or result, once the folder holds a song. That covers `sj run song.py`
+with `SJ_SESSION=...` or `--session ...` (after `cd`, `$PWD` and the command's own variables),
+scripts that create a project, and file edits inside one. A call to SuperJam's own tools (directly
+or from Code Mode), or `sj` without a project named, works on the project open in the SuperJam
+window, so the panel shows that one.
+
+When the panel opens on a chat, it first reads the chat's earlier messages, newest first, and the
+chats of its subagents and of the chat it was forked from, so a chat that has worked on a song for
+hours opens on that song. A chat that only ever used the window's project opens on whatever the
+window has open now, since that is all it named. From then on, the server half of the plugin
+reports each call as it happens.
 
 Each session remembers its project, so reopening the session shows the same song. A new session
 starts empty.

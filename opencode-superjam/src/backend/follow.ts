@@ -6,6 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { OPEN } from "../activity";
 import { emptyStatus, hasBand, songView } from "../song";
 import type { Events, RawSong, Status } from "../song";
 import { currentProject, isFile, isProject, locateApp, projectName, sjCall } from "./sj";
@@ -92,7 +93,8 @@ export class Follow {
   discover(mentions: readonly Mention[]): void {
     const fresh = mentions
       .filter((m) => m.t > this.binding.t && m.path)
-      .map((m) => ({ path: resolvePath(m.path, this.scope.directory), t: m.t }));
+      .map((m) => ({ path: m.path === OPEN ? currentProject() : resolvePath(m.path, this.scope.directory), t: m.t }))
+      .filter((m) => m.path);
     if (!fresh.length) return;
     const byPath = new Map(this.pending.map((m) => [m.path, m.t]));
     for (const m of fresh) byPath.set(m.path, Math.max(byPath.get(m.path) ?? 0, m.t));
