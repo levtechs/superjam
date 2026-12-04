@@ -22,6 +22,9 @@ Rules:
   Your copy of the person's project is in `target/tmp/ui/<you>/projects/Happy Club Remix.sj` (song, shell, seq,
   storage). Never touch `/Users/lev/projects/happy3`: the person has it open. Try narrow and wide windows.
 - Write labels and messages the way the codebase does: plain words, short. Fewer words on screen is better.
+- Never run two renders at once (`sj call render_song`/`export_song_wav`/`measure_tracks`, `sj run`, render examples):
+  no `&` loops, no parallel A/B of two binaries. Parallel renders once crashed the Mac (kernel panic). `sj` waits its turn
+  and quits past a third of the Mac's memory; if that happens it is a bug, tell the parent.
 - Never play sound out loud (no afplay, no transport play outside the drive runner, which has no sound card).
 - Order your work so the most important part is done first. Aim to be done in about 3 hours.
 - When done, tell the parent with `~/.claude/skills/opencode-subagents/oc.sh --tell "..."`: what works, what doesn't,

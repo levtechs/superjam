@@ -14,6 +14,9 @@ Rules:
   worker's half-finished file may break the build for a minute: wait and retry, don't edit their file.
 - Keep the whole workspace compiling whenever you stop. Add tests for what you build.
 - Write messages and errors the way the codebase does: plain words, short, saying what to do next.
+- Never run two renders at once (`sj call render_song`/`export_song_wav`/`measure_tracks`, `sj run`, render examples):
+  no `&` loops, no parallel A/B of two binaries. Parallel renders once crashed the Mac (kernel panic). `sj` waits its turn
+  and quits past a third of the Mac's memory; if that happens it is a bug, tell the parent.
 - Never play sound out loud (no afplay, no transport play).
 - Hard stop: 03:45 EST (check `date`). By then everything you have must compile and work, even if smaller than the
   brief. Order your work so the most important part is done first.

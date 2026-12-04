@@ -11,6 +11,7 @@ use render::RATE;
 use serde_json::{Map, Value, json};
 use song::model::{self, COMPS, NOTE_PARTS, TPQ};
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use song::{BassPart, DrumPart, NotePart, Section, Song, Take, store};
 
 const NAMES: [&str; 20] =
@@ -410,7 +411,7 @@ fn need(ctx: &Ctx) -> Result<Song> {
 }
 
 fn new_song() -> Song {
-    Song { title: "Untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![] }
+    Song { title: "Untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default() }
 }
 
 fn sec_mut<'a>(song: &'a mut Song, id: &str) -> Result<&'a mut Section> {
@@ -1402,7 +1403,7 @@ fn song_line(song: &Song) -> String {
         at += song.section(id).map(|s| s.seconds()).unwrap_or(0.0);
     }
     format!(
-        "'{}' in {}, style {}, seed {}, ending {}, version {}.\nOrder: {} (about {}:{:02}).\n",
+        "'{}' in {}, style {}, seed {}, ending {}, version {}.\nOrder: {} (about {}:{:02}).\n{}",
         song.title,
         song.key,
         song.style,
@@ -1411,8 +1412,19 @@ fn song_line(song: &Song) -> String {
         song.rev,
         if order.is_empty() { "empty".into() } else { order.join(", ") },
         (at / 60.0) as u32,
-        (at % 60.0) as u32
+        (at % 60.0) as u32,
+        lane_names_line(song)
     )
+}
+
+/// "Band lanes named: drums is "Beat", bass is "Low end".", or nothing when none was renamed.
+pub fn lane_names_line(song: &Song) -> String {
+    let named: Vec<String> = song::model::BAND_LANES
+        .iter()
+        .filter(|l| song.lane_name(l) != **l)
+        .map(|l| format!("{l} is \"{}\"", song.lane_name(l)))
+        .collect();
+    if named.is_empty() { String::new() } else { format!("Band lanes named: {}.\n", named.join(", ")) }
 }
 
 fn db_text(db: f32) -> String {
@@ -1748,7 +1760,20 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let lap = song::track_render::Lap::new("render_song tool");
     let st = ctx.session.load()?;
     let setup = ctx.setup(&st)?;
-    let r = render_with_tracks(ctx, &song, &setup)?;
+    let dir = ctx.session.renders_dir();
+    std::fs::create_dir_all(&dir)?;
+    let name = s(a, "name").filter(|n| !n.is_empty()).unwrap_or_else(|| format!("song-{}-{}", song.rev, now_ms() as u64));
+    let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let path = dir.join(format!("{name}.wav"));
+    // Stems are written as each track is made, so they are never all in memory at once.
+    let want_stems = a.get("stems").and_then(|v| v.as_bool()).unwrap_or(false);
+    let sd = stems_dir(&path);
+    if want_stems {
+        let _ = std::fs::remove_dir_all(&sd);
+        std::fs::create_dir_all(&sd)?;
+    }
+    let stems = StemWriter::new(&song, &sd, &name, None);
+    let r = if want_stems { render_with_tracks_each(ctx, &song, &setup, Some(&|t, st, _| stems.track(t, st)), Some(&|b, st| stems.bus(b, st)))? } else { render_with_tracks(ctx, &song, &setup)? };
     lap.at("render");
     let heard = song::render::heard(&r.loops, &setup)?;
     lap.at("heard");
@@ -1776,14 +1801,6 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         g(&whole, "width"),
         lim_text
     );
-    let lufs_in = |s: &kit::Stem, a0: usize, a1: usize| -> f64 {
-        let a1 = a1.min(s.l.len());
-        if a1 <= a0 {
-            return -120.0;
-        }
-        let l = song::balance::lufs_of(s, rate, a0, a1) as f64;
-        if l.is_finite() { l } else { -120.0 }
-    };
     let mut rows = vec![];
     for (p, m) in r.perf.placed.iter().zip(&ms) {
         let a0 = (p.start_s * rate as f64).round() as usize;
@@ -1791,7 +1808,7 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         let mut parts = vec![];
         let mut levels = Map::new();
         for (i, src) in render::sources::SOURCES.iter().enumerate() {
-            let db = lufs_in(&heard[i], a0, a1);
+            let db = heard.lufs_in(i, rate, a0, a1);
             let plays = plays_in(&r.perf, p, src);
             let word = if muted(&setup, src) {
                 "muted".to_string()
@@ -1808,12 +1825,13 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             parts.push(format!("{src} {word}"));
         }
         // The song's own tracks, by name, measured the same way (after their own fx, level and pan).
-        for (tid, tr) in &r.track_stems {
+        for tm in &r.track_meters {
+            let tid = &tm.id;
             let Some(trk) = song.tracks.iter().find(|x| &x.id == tid) else { continue };
             let name = if trk.name.is_empty() { trk.id.clone() } else { trk.name.clone() };
             // The render already measured each track per section (the same numbers as the Tracks block below).
             let metered = r.track_meters.iter().find(|m| &m.id == tid).and_then(|m| m.sections.iter().find(|x| x.0 == p.id && x.1 == p.nth)).map(|x| x.2 as f64);
-            let l = metered.unwrap_or_else(|| lufs_in(tr, a0, a1));
+            let l = metered.unwrap_or(-120.0);
             let plays = trk.parts.get(&p.id).is_some_and(|c| !c.is_empty());
             // Sound with nothing starting here is the tail of the section before (a reverb, a long note).
             let tail = !plays && l > -69.9;
@@ -1860,7 +1878,7 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             }
         }
         extra.insert("curves".into(), cd);
-        let m = crate::render_notes::measure(&song, &r.perf, rate, &r.bus_stems, &r.track_ducks, &r.track_meters);
+        let m = crate::render_notes::measure(&song, &r.perf, rate, &r.bus_meters, &r.track_ducks, &r.track_meters);
         t.push_str(&m.text);
         extra.insert("measured".into(), m.data);
     }
@@ -1881,11 +1899,6 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     };
     let (bt, bd) = balance(&r.audio, &heard, &r.perf.placed, &song.style, refr.as_ref());
     t.push_str(&bt);
-    let dir = ctx.session.renders_dir();
-    std::fs::create_dir_all(&dir)?;
-    let name = s(a, "name").filter(|n| !n.is_empty()).unwrap_or_else(|| format!("song-{}-{}", song.rev, now_ms() as u64));
-    let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    let path = dir.join(format!("{name}.wav"));
     render::sources::write_wav(&path, &r.audio, rate)?;
     // Renders live in the cache, outside the project: the newest 3 automatic ones and 5 named ones stay
     // (an export is the way to keep one).
@@ -1893,11 +1906,8 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     prune_named_renders(&dir, &path, 5);
     song::cache::prune();
     t.push_str(&format!("\nWAV: {}\n", path.display()));
-    if a.get("stems").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let sd = stems_dir(&path);
-        let _ = std::fs::remove_dir_all(&sd);
-        std::fs::create_dir_all(&sd)?;
-        let stems = write_stems(&song, &r, &sd, &name, None)?;
+    if want_stems {
+        let stems = stems.done()?;
         if stems.is_empty() {
             t.push_str("Stems: the song has no free tracks to write one by one.\n");
         } else {
@@ -1933,33 +1943,61 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     Ok(Out { text: t, data: Some(data), pictures: vec![("song.png".into(), png)], is_error: false })
 }
 
-/// Writes each free track (or only `only`) and each measured bus to `<dir>/<name>-<track>.wav`. Returns (name, path).
-fn write_stems(song: &Song, r: &song::SongRender, dir: &std::path::Path, name: &str, only: Option<&str>) -> Result<Vec<(String, String)>> {
-    let safe = |s: &str| -> String { s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect() };
-    let mut out = vec![];
-    for (id, st) in &r.track_stems {
-        let Some(t) = song.tracks.iter().find(|t| &t.id == id) else { continue };
+/// Writes each free track (or only `only`) and each bus to `<dir>/<name>-<track>.wav` as the render makes them
+/// (`track` and `bus` are the render's callbacks); `done` gives (name, path) in track order, then the buses.
+struct StemWriter<'a> {
+    song: &'a Song,
+    dir: &'a std::path::Path,
+    name: &'a str,
+    only: Option<&'a str>,
+    out: Mutex<Vec<(usize, String, String)>>,
+    err: Mutex<Option<String>>,
+}
+
+impl<'a> StemWriter<'a> {
+    fn new(song: &'a Song, dir: &'a std::path::Path, name: &'a str, only: Option<&'a str>) -> Self {
+        StemWriter { song, dir, name, only, out: Mutex::new(vec![]), err: Mutex::new(None) }
+    }
+    fn safe(s: &str) -> String {
+        s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    }
+    fn track(&self, t: &song::tracks::Track, st: &kit::Stem) {
         let n = if t.name.is_empty() { t.id.clone() } else { t.name.clone() };
-        if only.is_some_and(|o| !o.eq_ignore_ascii_case(&n) && o != t.id) {
-            continue;
+        if self.only.is_some_and(|o| !o.eq_ignore_ascii_case(&n) && o != t.id) {
+            return;
         }
-        let p = dir.join(format!("{name}-{}.wav", safe(&n)));
-        render::sources::write_wav(&p, st, RATE)?;
-        out.push((n, p.display().to_string()));
+        let i = self.song.tracks.iter().position(|x| x.id == t.id).unwrap_or(usize::MAX);
+        self.write(i, n.clone(), &format!("{}-{}.wav", self.name, Self::safe(&n)), st);
     }
-    if only.is_none() {
-        for (n, st) in &r.bus_stems {
-            let p = dir.join(format!("{name}-bus-{}.wav", safe(n)));
-            render::sources::write_wav(&p, st, RATE)?;
-            out.push((format!("bus {n}"), p.display().to_string()));
+    fn bus(&self, b: &song::tracks::Bus, st: &kit::Stem) {
+        if self.only.is_some() {
+            return;
+        }
+        let i = self.song.tracks.len() + self.song.buses.iter().position(|x| x.name == b.name).unwrap_or(0);
+        self.write(i, format!("bus {}", b.name), &format!("{}-bus-{}.wav", self.name, Self::safe(&b.name)), st);
+    }
+    fn write(&self, i: usize, n: String, file: &str, st: &kit::Stem) {
+        let p = self.dir.join(file);
+        match render::sources::write_wav(&p, st, RATE) {
+            Ok(()) => self.out.lock().unwrap().push((i, n, p.display().to_string())),
+            Err(e) => {
+                self.err.lock().unwrap().get_or_insert(format!("writing {}: {e}", p.display()));
+            }
         }
     }
-    Ok(out)
+    fn done(self) -> Result<Vec<(String, String)>> {
+        if let Some(e) = self.err.into_inner().unwrap() {
+            bail!(e);
+        }
+        let mut v = self.out.into_inner().unwrap();
+        v.sort_by_key(|x| x.0);
+        Ok(v.into_iter().map(|(_, n, p)| (n, p)).collect())
+    }
 }
 
 /// The whole mix against pink noise, bass against kick below 120 Hz, and loudness per
 /// section: a text block (with a plain line for each thing far off) and the same as data.
-fn balance(mix: &kit::Stem, heard: &[kit::Stem], placed: &[song::perform::Placed], style: &str, refr: Option<&Reference>) -> (String, Value) {
+fn balance(mix: &kit::Stem, heard: &song::render::Heard, placed: &[song::perform::Placed], style: &str, refr: Option<&Reference>) -> (String, Value) {
     use song::balance as b;
     let dev = b::pink(mix, RATE);
     let bands: Vec<String> = b::OCTAVES.iter().zip(&dev).map(|(f, d)| format!("{} {:+.1}", b::band_name(*f), d)).collect();
@@ -1990,7 +2028,7 @@ fn balance(mix: &kit::Stem, heard: &[kit::Stem], placed: &[song::perform::Placed
     }
     let ix = |n: &str| render::sources::source_index(n);
     let gap = match (ix("kick"), ix("bass")) {
-        (Some(k), Some(bs)) if k < heard.len() && bs < heard.len() => b::bass_under_kick(&heard[k], &heard[bs], RATE),
+        (Some(k), Some(bs)) if k < heard.len() && bs < heard.len() => b::bass_under_kick(&heard.stem(k), &heard.stem(bs), RATE),
         _ => None,
     };
     if let Some(g) = gap {
@@ -2289,10 +2327,22 @@ fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     }
     let (st, gone) = crate::tools::bypassed(&st, a)?;
     let setup = ctx.setup(&st)?;
-    let r = render_with_tracks(ctx, &song, &setup)?;
     if let Some(want) = s(a, "track").filter(|t| !t.is_empty()) {
-        return export_track(ctx, &song, &r, &want, a);
+        let names = || song.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>().join(", ");
+        let t = song.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(&want) || t.id == want).ok_or_else(|| anyhow!("no track '{want}'. Tracks: {}", names()))?;
+        let id = t.id.clone();
+        // Only that track is kept as the render makes it.
+        let kept: Mutex<Option<kit::Stem>> = Mutex::new(None);
+        let keep = |tr: &song::tracks::Track, st: &kit::Stem, w: &[(usize, usize)]| {
+            if tr.id == id && !w.is_empty() {
+                *kept.lock().unwrap() = Some(st.clone());
+            }
+        };
+        let _r = render_with_tracks_each(ctx, &song, &setup, Some(&keep), None)?;
+        let stem = kept.into_inner().unwrap();
+        return export_track(ctx, &song, t, stem, a);
     }
+    let r = render_with_tracks(ctx, &song, &setup)?;
     let n = r.audio.l.len();
     let start = a.get("start_s").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
     let a0 = ((start * RATE as f64).round() as usize).min(n);
@@ -2364,10 +2414,8 @@ fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
 
 /// export_song_wav with `track`: one free track as it leaves its own fx, level and pan, no
 /// loudness change, so the stems of one render add up to the tracks' share of the mix.
-fn export_track(ctx: &Ctx, song: &Song, r: &song::SongRender, want: &str, a: &Value) -> Result<Out> {
-    let names = || song.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>().join(", ");
-    let t = song.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(want) || t.id == want).ok_or_else(|| anyhow!("no track '{want}'. Tracks: {}", names()))?;
-    let stem = r.track_stems.iter().find(|(id, _)| id == &t.id).map(|x| x.1.clone()).ok_or_else(|| anyhow!("'{}' made no sound in this render (muted, or no clips). Unmute it or pass everything: true", t.name))?;
+fn export_track(ctx: &Ctx, song: &Song, t: &song::tracks::Track, stem: Option<kit::Stem>, a: &Value) -> Result<Out> {
+    let stem = stem.ok_or_else(|| anyhow!("'{}' made no sound in this render (muted, or no clips). Unmute it or pass everything: true", t.name))?;
     let n = stem.l.len();
     let start = a.get("start_s").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
     let a0 = ((start * RATE as f64).round() as usize).min(n);
@@ -2447,9 +2495,14 @@ pub fn track_block(project: &std::path::Path, id: &str) -> Result<(pedal::block:
 
 /// `song::render_song` with the song's tracks finding their blocks in this project and the recipes.
 pub fn render_with_tracks(ctx: &Ctx, song: &Song, setup: &render::mix::Setup) -> Result<song::SongRender> {
+    render_with_tracks_each(ctx, song, setup, None, None)
+}
+
+/// `render_with_tracks` that also hands each track and bus to the callbacks as it is made (see `render_song_each`).
+pub fn render_with_tracks_each(ctx: &Ctx, song: &Song, setup: &render::mix::Setup, each: Option<song::track_render::Each>, each_bus: Option<song::track_render::EachBus>) -> Result<song::SongRender> {
     let dir = ctx.session.dir.clone();
     let resolve = move |id: &str| track_block(&dir, id);
-    song::render::render_song_with(song, setup, Some(&resolve))
+    song::render::render_song_each(song, setup, Some(&resolve), each, each_bus)
 }
 
 /// The song's own tracks as measured in a render: each one's peak and loudness in every section it sounds in.

@@ -50,6 +50,13 @@ macro_rules! say {
 }
 
 fn main() -> Result<()> {
+    // One sj may use at most a third of the Mac's memory: past that it stops instead of pushing the Mac into swap.
+    song::guard::watch(0.33);
+    // Renders here start warm from the piece files on disk, so small memory caches are enough.
+    if std::env::var_os("SJ_FULL_CACHES").is_none() {
+        song::track_render::lean();
+        kit::player::lean();
+    }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut session_dir: Option<PathBuf> = None;
     let mut who: Option<String> = std::env::var("SJ_AS").ok();

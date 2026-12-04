@@ -7,7 +7,7 @@ use kit::{Kit, Stem};
 use render::mix::Setup;
 use render::sources::{DRUM_BUSES, LoopSpec, Loops, SOURCES};
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub fn kit() -> Result<&'static Kit> {
     static KIT: OnceLock<std::result::Result<Kit, String>> = OnceLock::new();
@@ -87,12 +87,10 @@ pub struct SongRender {
     /// Empty for a song without tracks.
     pub track_meters: Vec<crate::track_render::TrackMeter>,
     /// Each track's sound after its fx, level and pan, by track id (empty without tracks).
-    pub track_stems: Vec<(String, Arc<Stem>)>,
+    /// Each bus something reached, measured like a track (peak, loudness per place); muted buses left out.
+    pub bus_meters: Vec<crate::track_render::TrackMeter>,
     /// What the track renderer could not do (an unknown sound, a missing file), in plain words.
     pub track_notes: Vec<String>,
-    /// (bus name, its sound after its blocks, level and pan) for every bus something reached (empty without
-    /// tracks). Read bus levels here rather than rendering again.
-    pub bus_stems: Vec<(String, Arc<Stem>)>,
     /// How far each ducked track or bus is pushed down per place a section plays (deepest and average, in dB).
     pub track_ducks: Vec<crate::track_render::DuckMeter>,
 }
@@ -750,13 +748,48 @@ fn put_free(mut free: crate::track_render::FreeMix, perf: &Performance, stems: &
 
 /// `render_song`, with a way to find the blocks the tracks' fx name (None: tracks with fx fail with a note).
 pub fn render_song_with(song: &Song, setup: &Setup, resolve: Option<crate::track_render::Resolve>) -> Result<SongRender> {
+    render_song_each(song, setup, resolve, None, None)
+}
+
+/// `render_song_with` that also hands every track and bus to `each` / `each_bus` as it is made (to write stems or
+/// keep one track). Tracks are measured as they are made and let go, so a long song with many tracks never has
+/// all of them in memory at once.
+pub fn render_song_each(song: &Song, setup: &Setup, resolve: Option<crate::track_render::Resolve>, each: Option<crate::track_render::Each>, each_bus: Option<crate::track_render::EachBus>) -> Result<SongRender> {
+    let _turn = crate::guard::heavy(&format!("rendering '{}'", song.title));
     let t0 = std::time::Instant::now();
     let perf = perform(song)?;
     let lap = crate::track_render::Lap::new("render_song");
     // Not the cached band: a song without tracks must sound exactly as it did.
     let mut tracks = stems(song, &perf, render::RATE)?;
     lap.at("band");
-    let free = add_tracks_keeping(song, &perf, &mut tracks, resolve, true)?;
+    // Each track measured (and drawn as a lane) as it is made, then let go.
+    let n = song.tracks.len();
+    let measured: Mutex<Vec<Option<(crate::track_render::TrackMeter, Vec<(f64, f64)>)>>> = Mutex::new((0..n).map(|_| None).collect());
+    let bus_measured: Mutex<Vec<Option<crate::track_render::TrackMeter>>> = Mutex::new((0..song.buses.len()).map(|_| None).collect());
+    let perf_ref = &perf;
+    let on_track = |t: &crate::tracks::Track, st: &Stem, w: &[(usize, usize)]| {
+        let m = crate::track_render::meter(song, perf_ref, &t.id, st, w, render::RATE);
+        let lane = if w.is_empty() { Vec::new() } else { sounding(st, render::RATE) };
+        if let Some(i) = song.tracks.iter().position(|x| x.id == t.id) {
+            measured.lock().unwrap()[i] = Some((m, lane));
+        }
+        if let Some(f) = each {
+            f(t, st, w);
+        }
+    };
+    let on_bus = |b: &crate::tracks::Bus, st: &Stem| {
+        let m = crate::track_render::bus_meter(&b.name, st, perf_ref, render::RATE);
+        if let Some(i) = song.buses.iter().position(|x| x.name == b.name) {
+            bus_measured.lock().unwrap()[i] = Some(m);
+        }
+        if let Some(f) = each_bus {
+            f(b, st);
+        }
+    };
+    let free = match crate::track_render::render_each(song, &perf, render::RATE, resolve, Some(&on_track), Some(&on_bus))? {
+        Some(f) => Some(put_free(f, &perf, &mut tracks)),
+        None => None,
+    };
     lap.at("tracks");
     let frames = (perf.total_s * render::RATE as f64).ceil() as usize;
     let first = &perf.placed[0];
@@ -765,28 +798,25 @@ pub fn render_song_with(song: &Song, setup: &Setup, resolve: Option<crate::track
     let r = render::mix::render(&loops, setup, None, 1, true).context("the mixer failed")?;
     lap.at("mixer");
     let mut lanes = lanes(&perf);
-    let (mut track_meters, mut track_stems, mut track_notes, mut bus_stems, mut track_ducks) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut track_meters, mut track_notes, mut track_ducks) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(f) = free {
-        track_meters = crate::track_render::meters(song, &perf, &f, render::RATE);
-        for (id, st) in &f.tracks {
-            let name = song.tracks.iter().find(|t| &t.id == id).map(|t| if t.name.is_empty() { t.id.clone() } else { t.name.clone() }).unwrap_or_else(|| id.clone());
-            let v = sounding(st, render::RATE);
+        for (t, m) in song.tracks.iter().zip(measured.into_inner().unwrap()) {
+            let Some((m, v)) = m else { continue };
+            track_meters.push(m);
             if !v.is_empty() {
-                lanes.push((name, v));
+                lanes.push((if t.name.is_empty() { t.id.clone() } else { t.name.clone() }, v));
             }
         }
-        track_stems = f.tracks;
         track_notes = f.notes;
-        bus_stems = f.buses;
         track_ducks = f.ducks;
     }
+    let bus_meters: Vec<crate::track_render::TrackMeter> = bus_measured.into_inner().unwrap().into_iter().flatten().collect();
     lap.at("meters");
     Ok(SongRender {
         lanes,
         track_meters,
-        track_stems,
+        bus_meters,
         track_notes,
-        bus_stems,
         track_ducks,
         perf,
         loops,
@@ -854,35 +884,74 @@ pub fn section_loops_with(song: &Song, id: &str, resolve: Option<crate::track_re
     })
 }
 
-/// What each source sounds like as heard: after its own block chain and its mixer level
-/// (before the drum group and the master), one stem per source in `SOURCES` order. A
-/// source with no blocks is its dry stem times its level; one with blocks runs its chain
-/// alone over the song. Muted sources come back silent.
-pub fn heard(loops: &Arc<Loops>, setup: &Setup) -> Result<Vec<Stem>> {
-    std::thread::scope(|sc| {
-        let hs: Vec<_> = SOURCES
-            .iter()
-            .enumerate()
-            .map(|(i, src)| {
-                sc.spawn(move || -> Result<Stem> {
-                    let muted = setup.mute.contains(*src) || (DRUM_BUSES.contains(src) && setup.mute.contains("drums")) || setup.solo.as_deref().is_some_and(|s| s != *src && !(s == "drums" && DRUM_BUSES.contains(src)));
-                    if muted {
-                        return Ok(Stem::default());
-                    }
-                    match setup.chains.get(*src).filter(|c| !c.is_empty()) {
-                        Some(chain) => {
-                            let one = Setup { chains: [(src.to_string(), chain.clone())].into_iter().collect(), gains_db: setup.gains_db.clone(), mute: Default::default(), solo: None };
-                            Ok(render::mix::render(loops, &one, Some(src), 1, false)?.audio)
-                        }
-                        None => {
-                            let mut st = loops.tracks[i].clone();
-                            scale(&mut st, setup.gain_db(src));
-                            Ok(st)
-                        }
-                    }
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().map_err(|_| anyhow::anyhow!("a level render panicked"))?).collect()
-    })
+/// Each band source as heard (after its blocks and its mixer level, before the master), for measuring.
+/// Without memory to spare for 11 more copies of the song: a source without blocks is read from the render itself
+/// (its level is a dB offset), a silent or muted one is nothing, and only a source with blocks is rendered through
+/// them, one at a time.
+pub struct Heard<'a> {
+    loops: &'a Loops,
+    parts: Vec<HeardPart>,
+}
+
+enum HeardPart {
+    Silent,
+    /// The render's own stem of this source, `gain_db` louder.
+    Same(f32),
+    Own(Stem),
+}
+
+impl Heard<'_> {
+    pub fn len(&self) -> usize {
+        self.parts.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+    /// The loudness (LUFS) of source `i` between frames `a0` and `a1`; -120 where it is silent.
+    pub fn lufs_in(&self, i: usize, rate: u32, a0: usize, a1: usize) -> f64 {
+        let (st, off) = match &self.parts[i] {
+            HeardPart::Silent => return -120.0,
+            HeardPart::Same(g) => (&self.loops.tracks[i], *g as f64),
+            HeardPart::Own(st) => (st, 0.0),
+        };
+        let a1 = a1.min(st.l.len());
+        if a1 <= a0 {
+            return -120.0;
+        }
+        let l = crate::balance::lufs_of(st, rate, a0, a1) as f64;
+        if l.is_finite() { l + off } else { -120.0 }
+    }
+    /// Source `i` as heard (a copy only when its level is not 0 dB).
+    pub fn stem(&self, i: usize) -> std::borrow::Cow<'_, Stem> {
+        match &self.parts[i] {
+            HeardPart::Silent => std::borrow::Cow::Owned(Stem::default()),
+            HeardPart::Same(g) if *g == 0.0 => std::borrow::Cow::Borrowed(&self.loops.tracks[i]),
+            HeardPart::Same(g) => {
+                let mut st = self.loops.tracks[i].clone();
+                scale(&mut st, *g);
+                std::borrow::Cow::Owned(st)
+            }
+            HeardPart::Own(st) => std::borrow::Cow::Borrowed(st),
+        }
+    }
+}
+
+pub fn heard<'a>(loops: &'a Arc<Loops>, setup: &Setup) -> Result<Heard<'a>> {
+    let mut parts = Vec::with_capacity(SOURCES.len());
+    for (i, src) in SOURCES.iter().enumerate() {
+        let muted = setup.mute.contains(*src) || (DRUM_BUSES.contains(src) && setup.mute.contains("drums")) || setup.solo.as_deref().is_some_and(|s| s != *src && !(s == "drums" && DRUM_BUSES.contains(src)));
+        let silent = loops.tracks.get(i).is_none_or(|t| !t.l.iter().chain(&t.r).any(|v| *v != 0.0));
+        parts.push(if muted || silent {
+            HeardPart::Silent
+        } else {
+            match setup.chains.get(*src).filter(|c| !c.is_empty()) {
+                Some(chain) => {
+                    let one = Setup { chains: [(src.to_string(), chain.clone())].into_iter().collect(), gains_db: setup.gains_db.clone(), mute: Default::default(), solo: None };
+                    HeardPart::Own(render::mix::render(loops, &one, Some(src), 1, false)?.audio)
+                }
+                None => HeardPart::Same(setup.gain_db(src)),
+            }
+        });
+    }
+    Ok(Heard { loops, parts })
 }

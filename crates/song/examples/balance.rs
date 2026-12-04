@@ -25,13 +25,14 @@ fn main() -> anyhow::Result<()> {
     row("mix", &r.audio);
     let h = heard(&r.loops, &setup)?;
     for (i, src) in render::sources::SOURCES.iter().enumerate() {
-        if h[i].l.iter().any(|v| *v != 0.0) {
-            row(src, &h[i]);
-            println!("{:>10} low {:.1} dB", "", low_db(&h[i], rate));
+        let st = h.stem(i);
+        if st.l.iter().any(|v| *v != 0.0) {
+            row(src, &st);
+            println!("{:>10} low {:.1} dB", "", low_db(&st, rate));
         }
     }
     let ix = |n: &str| render::sources::source_index(n).unwrap();
-    println!("bass under kick: {:?} dB", bass_under_kick(&h[ix("kick")], &h[ix("bass")], rate));
+    println!("bass under kick: {:?} dB", bass_under_kick(&h.stem(ix("kick")), &h.stem(ix("bass")), rate));
     Ok(())
 }
 

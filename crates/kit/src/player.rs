@@ -28,6 +28,7 @@ pub struct Stem {
 struct Sample {
     rate: u32,
     l: Vec<f32>,
+    /// Empty for a mono file: the right channel is the left one (kept once, not twice).
     r: Vec<f32>,
     /// Copies read at other speeds (playback ratio bits -> the copy), each made once on first use.
     at_ratio: std::sync::Mutex<Vec<(u64, Arc<std::sync::OnceLock<Arc<Resampled>>>)>>,
@@ -36,12 +37,24 @@ struct Sample {
 /// A sample read at a fixed speed: frame `i` is the sample at position `i * ratio`.
 struct Resampled {
     l: Vec<f32>,
+    /// Empty when the sample is mono.
     r: Vec<f32>,
+}
+
+impl Resampled {
+    fn rr(&self) -> &[f32] {
+        if self.r.is_empty() { &self.l } else { &self.r }
+    }
 }
 
 impl Sample {
     fn new(rate: u32, l: Vec<f32>, r: Vec<f32>) -> Sample {
         Sample { rate, l, r, at_ratio: Default::default() }
+    }
+
+    /// The right channel (the left one for a mono file).
+    fn rr(&self) -> &[f32] {
+        if self.r.is_empty() { &self.l } else { &self.r }
     }
 
     /// The sample read at `ratio` with Hermite interpolation, `len / ratio` frames, made once
@@ -65,7 +78,7 @@ impl Sample {
             Arc::new(if (ratio - 1.0).abs() < 1e-9 {
                 Resampled { l: self.l[..n.min(self.l.len())].to_vec(), r: self.r[..n.min(self.r.len())].to_vec() }
             } else {
-                Resampled { l: (0..n).map(|i| hermite(&self.l, i as f64 * ratio)).collect(), r: (0..n).map(|i| hermite(&self.r, i as f64 * ratio)).collect() }
+                Resampled { l: (0..n).map(|i| hermite(&self.l, i as f64 * ratio)).collect(), r: if self.r.is_empty() { Vec::new() } else { (0..n).map(|i| hermite(&self.r, i as f64 * ratio)).collect() } }
             })
         })
         .clone()
@@ -97,6 +110,18 @@ struct Voice {
 
 /// Most decoded samples kept between renders, in bytes; past it the oldest decoded go first.
 const SHARED_CAP_BYTES: usize = 1 << 30;
+
+static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps a quarter of the decoded samples between renders, for a process that renders a few
+/// times and ends (see `song::track_render::lean`). A render still holds every sample it plays.
+pub fn lean() {
+    LEAN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn shared_cap() -> usize {
+    if LEAN.load(std::sync::atomic::Ordering::Relaxed) { SHARED_CAP_BYTES / 4 } else { SHARED_CAP_BYTES }
+}
 
 type SampleCell = Arc<std::sync::OnceLock<std::result::Result<Arc<Sample>, String>>>;
 
@@ -138,7 +163,7 @@ fn shared_sample(path: &Path) -> Result<Arc<Sample>> {
         let mut g = shared.lock().unwrap();
         let (map, total, _) = &mut *g;
         *total += (s.l.len() + s.r.len()) * 8;
-        while *total > SHARED_CAP_BYTES && map.len() > 1 {
+        while *total > shared_cap() && map.len() > 1 {
             let oldest = map.iter().filter(|(_, (c, _))| c.get().is_some()).min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone());
             let Some(oldest) = oldest else { break };
             if let Some((c, _)) = map.remove(&oldest) {
@@ -169,9 +194,7 @@ fn load_flac(path: &Path) -> Result<Sample> {
         }
         buf = block.into_buffer();
     }
-    if ch == 1 {
-        r = l.clone();
-    }
+    // A mono file keeps one channel; `Sample::rr` reads it for the right side too.
     Ok(Sample::new(info.sample_rate, l, r))
 }
 
@@ -352,7 +375,7 @@ impl Kit {
                     }
                 }
                 let (sl, sr) = if exact {
-                    (v.sample.l[i], v.sample.r[i])
+                    (v.sample.l[i], v.sample.rr()[i])
                 } else {
                     let pos = i as f64 * v.ratio;
                     let i0 = pos as usize;
@@ -362,7 +385,7 @@ impl Kit {
                     let t = (pos - i0 as f64) as f32;
                     (
                         v.sample.l[i0] + (v.sample.l[i0 + 1] - v.sample.l[i0]) * t,
-                        v.sample.r[i0] + (v.sample.r[i0 + 1] - v.sample.r[i0]) * t,
+                        { let r = v.sample.rr(); r[i0] + (r[i0 + 1] - r[i0]) * t },
                     )
                 };
                 let o = (v.start + i) % len;
@@ -503,7 +526,7 @@ impl Kit {
             .iter()
             .map(|v| {
                 let rs = v.sample.resampled(v.ratio);
-                let out_len = (((v.sample.l.len() as f64) / v.ratio) as usize).min(len.saturating_sub(v.start)).min(rs.l.len()).min(rs.r.len());
+                let out_len = (((v.sample.l.len() as f64) / v.ratio) as usize).min(len.saturating_sub(v.start)).min(rs.l.len()).min(rs.rr().len());
                 // Played in full up to the cut, then faded out.
                 let full = match v.cut {
                     Some((at, _)) => at.saturating_sub(v.start).min(out_len),
@@ -534,12 +557,12 @@ impl Kit {
             let (dl, dr) = (&mut stem.l[v.start..v.start + out_len], &mut stem.r[v.start..v.start + out_len]);
             let (gl, gr) = (v.gain_l, v.gain_r);
             dl[..full].iter_mut().zip(&rs.l[..full]).for_each(|(o, s)| *o += s * gl);
-            dr[..full].iter_mut().zip(&rs.r[..full]).for_each(|(o, s)| *o += s * gr);
+            dr[..full].iter_mut().zip(&rs.rr()[..full]).for_each(|(o, s)| *o += s * gr);
             if v.cut.is_some() {
                 for i in full..out_len {
                     let g = 1.0 - (i - full) as f32 / fade as f32;
                     dl[i] += rs.l[i] * gl * g;
-                    dr[i] += rs.r[i] * gr * g;
+                    dr[i] += rs.rr()[i] * gr * g;
                 }
             }
         }
@@ -608,10 +631,10 @@ pub(crate) mod tests {
                 }
             }
             let (sl, sr) = if exact {
-                (v.sample.l[i], v.sample.r[i])
+                (v.sample.l[i], v.sample.rr()[i])
             } else {
                 let pos = i as f64 * v.ratio;
-                (hermite(&v.sample.l, pos), hermite(&v.sample.r, pos))
+                (hermite(&v.sample.l, pos), hermite(v.sample.rr(), pos))
             };
             let o = v.start + i;
             l[o] += sl * v.gain_l * g;
@@ -646,7 +669,8 @@ pub(crate) mod tests {
             if ch == 1 {
                 r = l.clone();
             }
-            assert!(a.l == l && a.r == r, "{} decodes differently", p.display());
+            assert!(a.l == l && a.rr() == &r[..], "{} decodes differently", p.display());
+            assert!(ch > 1 || a.r.is_empty(), "a mono file keeps one channel");
             assert_eq!(a.rate, info.sample_rate);
         }
     }

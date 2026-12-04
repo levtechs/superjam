@@ -48,11 +48,11 @@ fn rock_section_sits_near_pink_with_kick_and_bass_level() {
     assert!(p[8] >= -8.0, "8 kHz band {:+.1} dB: the cymbals are lost ({show})", p[8]);
     let h = heard(&r.loops, &setup).unwrap();
     let ix = |n: &str| render::sources::source_index(n).unwrap();
-    let gap = bass_under_kick(&h[ix("kick")], &h[ix("bass")], render::RATE).unwrap();
+    let gap = bass_under_kick(&h.stem(ix("kick")), &h.stem(ix("bass")), render::RATE).unwrap();
     assert!(gap.abs() <= 4.0, "below 120 Hz the bass is {gap:+.1} dB under the kick");
     // The cymbals are audible: hats and overheads together carry most of the top octave.
     let top = |s: &kit::Stem| render::measure::spectrum(&render::measure::mid(s), render::RATE).band(8000.0, 16000.0);
-    let cym = top(&h[ix("hats")]) + top(&h[ix("overheads")]);
+    let cym = top(&h.stem(ix("hats"))) + top(&h.stem(ix("overheads")));
     assert!(cym > 0.5 * top(&r.audio), "cymbals are under half of the 8-16 kHz octave");
 }
 

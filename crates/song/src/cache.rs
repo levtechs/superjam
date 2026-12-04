@@ -64,7 +64,10 @@ pub fn prune_dir(dir: &Path, cap: u64) -> u64 {
     if total <= cap {
         return total;
     }
-    let render = |p: &Path| p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "renders");
+    // A render's stems (renders/<name>-stems/*.wav) count as the render: they are written while the song
+    // renders, before this runs, and must not go before older pieces.
+    let in_renders = |d: Option<&Path>| d.and_then(|d| d.file_name()).is_some_and(|n| n == "renders");
+    let render = |p: &Path| in_renders(p.parent()) || in_renders(p.parent().and_then(|d| d.parent()));
     files.sort_by_key(|f| (render(&f.2), f.0));
     for (_, len, p) in files {
         if total <= cap {

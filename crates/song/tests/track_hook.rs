@@ -48,7 +48,7 @@ fn a_song_without_tracks_renders_exactly_as_before() {
     let setup = render::mix::Setup::default();
     let r = render_song(&s, &setup).unwrap();
     assert_eq!(r.loops.tracks.len(), render::sources::SOURCES.len());
-    assert!(r.track_meters.is_empty() && r.track_stems.is_empty());
+    assert!(r.track_meters.is_empty() && r.bus_meters.is_empty());
     // The old way: the band's stems straight into the mixer.
     let perf = perform(&s).unwrap();
     let tracks = stems(&s, &perf, R).unwrap();

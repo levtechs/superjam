@@ -174,6 +174,14 @@ pub fn clashes(song: &Song, section: &str, ms: &[Meter]) -> Vec<Clash> {
     out
 }
 
+/// One track's numbers for each measured section, made while the track is in memory.
+#[derive(Default)]
+struct Per {
+    bars: Vec<Vec<f32>>,
+    lows: Vec<[f32; 11]>,
+    meters: Vec<Option<Meter>>,
+}
+
 fn r1(x: f32) -> f64 {
     (x as f64 * 10.0).round() / 10.0
 }
@@ -363,23 +371,41 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let dir = ctx.session.dir.clone();
     let resolve = move |id: &str| crate::song_tools::track_block(&dir, id);
     let rate = render::RATE;
-    let mix = song::track_render::render(&part, &perf, rate, Some(&resolve))?.ok_or_else(|| anyhow!("the song has no free tracks"))?;
-    let t_render = t0.elapsed().as_secs_f32();
     let places: Vec<&song::Placed> = perf.placed.iter().filter(|p| p.nth == 0 && want_secs.as_ref().is_none_or(|w| w.contains(&p.id))).collect();
     if places.is_empty() {
         bail!("none of those sections is in the order, so none of them plays");
     }
-    let stems: Vec<(String, &kit::Stem)> = mix
-        .tracks
-        .iter()
-        .filter_map(|(id, s)| part.tracks.iter().find(|t| &t.id == id).map(|t| (t.name.clone(), s.as_ref())))
-        .filter(|(n, _)| want_tracks.as_ref().is_none_or(|w| w.contains(n)))
-        .collect();
     let span = |pl: &song::Placed, len: usize| {
         let a = ((pl.start_s * rate as f64) as usize).min(len);
         let b = (((pl.start_s + pl.len_s) * rate as f64) as usize).min(len);
         (a, b)
     };
+    let bars_of = |pl: &song::Placed, a: usize, b: usize| -> Vec<(usize, usize)> {
+        let bar = (b - a) as f64 / pl.bars.max(1) as f64;
+        (0..pl.bars as usize).map(|i| ((i as f64 * bar) as usize, ((i + 1) as f64 * bar) as usize)).collect()
+    };
+    // Each track is measured as soon as it is made and then let go, so only a few tracks are in memory at once
+    // (a 30-track song held whole took gigabytes).
+    let per: std::sync::Mutex<std::collections::HashMap<String, Per>> = Default::default();
+    let each = |t: &Track, st: &kit::Stem, _w: &[(usize, usize)]| {
+        if want_tracks.as_ref().is_some_and(|w| !w.contains(&t.name)) {
+            return;
+        }
+        // The sections in parallel: the render hands tracks over one at a time.
+        let at = |p: usize| span(places[p], st.l.len());
+        let r = Per {
+            bars: if by_bar { par(places.len(), Vec::new(), |p| { let (a, b) = at(p); bar_lufs(&st.l[a..b], &st.r[a..b], rate, &bars_of(places[p], a, b)) }) } else { vec![] },
+            lows: if low { par(places.len(), [0f32; 11], |p| { let (a, b) = at(p); if b <= a { [0.0; 11] } else { low_bands(&st.l[a..b], &st.r[a..b], rate) } }) } else { vec![] },
+            meters: if !by_bar && !low { par(places.len(), None, |p| { let (a, b) = at(p); measure(&st.l[a..b], &st.r[a..b], rate, &t.name) }) } else { vec![] },
+        };
+        per.lock().unwrap().insert(t.name.clone(), r);
+    };
+    let _turn = song::guard::heavy("measuring tracks");
+    let mix = song::track_render::render_each(&part, &perf, rate, Some(&resolve), Some(&each), None)?.ok_or_else(|| anyhow!("the song has no free tracks"))?;
+    let t_render = t0.elapsed().as_secs_f32();
+    let per = per.into_inner().unwrap();
+    // In the song's track order.
+    let stems: Vec<(String, &Per)> = part.tracks.iter().filter_map(|t| per.get(&t.name).map(|r| (t.name.clone(), r))).collect();
     let sum_name = if want_tracks.is_some() { "(these together)" } else { "(all together)" };
     let mut text = String::new();
     let mut data = serde_json::Map::new();
@@ -387,22 +413,14 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
 
     if by_bar {
         // Loudness per bar: one row per track that sounds in the section, then all of them together.
-        let n = places.len() * (stems.len() + 1);
-        let rows = par(n, Vec::new(), |j| {
-            let (p, t) = (j / (stems.len() + 1), j % (stems.len() + 1));
-            let pl = places[p];
-            let st = if t < stems.len() { stems[t].1 } else { &mix.stereo };
-            let (a, b) = span(pl, st.l.len());
-            let bar = (b - a) as f64 / pl.bars.max(1) as f64;
-            let bars: Vec<(usize, usize)> = (0..pl.bars as usize).map(|i| ((i as f64 * bar) as usize, ((i + 1) as f64 * bar) as usize)).collect();
-            bar_lufs(&st.l[a..b], &st.r[a..b], rate, &bars)
+        let st = &mix.stereo;
+        let sums = par(places.len(), Vec::new(), |p| {
+            let (a, b) = span(places[p], st.l.len());
+            bar_lufs(&st.l[a..b], &st.r[a..b], rate, &bars_of(places[p], a, b))
         });
         let lows = par(places.len(), Vec::new(), |p| {
-            let pl = places[p];
-            let (a, b) = span(pl, mix.stereo.l.len());
-            let bar = (b - a) as f64 / pl.bars.max(1) as f64;
-            let bars: Vec<(usize, usize)> = (0..pl.bars as usize).map(|i| ((i as f64 * bar) as usize, ((i + 1) as f64 * bar) as usize)).collect();
-            bar_lows(&mix.stereo.l[a..b], &mix.stereo.r[a..b], rate, &bars)
+            let (a, b) = span(places[p], st.l.len());
+            bar_lows(&st.l[a..b], &st.r[a..b], rate, &bars_of(places[p], a, b))
         });
         let low_name = "(lows, <120 Hz)";
         let mut secs = vec![];
@@ -412,7 +430,7 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             text.push_str(&format!("{} ({} bars at {:.0} bpm)\n  {:w$} {}\n", pl.id, pl.bars, pl.tempo, "bar", (1..=pl.bars).map(|b| format!("{b:>4}")).collect::<String>()));
             let mut tr = serde_json::Map::new();
             for t in 0..=stems.len() {
-                let v = &rows[pi * (stems.len() + 1) + t];
+                let v = if t < stems.len() { &stems[t].1.bars[pi] } else { &sums[pi] };
                 if t < stems.len() && v.iter().all(|x| *x <= -69.9) {
                     continue;
                 }
@@ -429,10 +447,8 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
 
     if low {
         // The low end in 1/3 octaves: each track against the loudest low band of all of them together.
-        let n = places.len() * (stems.len() + 1);
-        let pw = par(n, [0f32; 11], |j| {
-            let (p, t) = (j / (stems.len() + 1), j % (stems.len() + 1));
-            let st = if t < stems.len() { stems[t].1 } else { &mix.stereo };
+        let st = &mix.stereo;
+        let sums = par(places.len(), [0f32; 11], |p| {
             let (a, b) = span(places[p], st.l.len());
             if b <= a { [0.0; 11] } else { low_bands(&st.l[a..b], &st.r[a..b], rate) }
         });
@@ -440,7 +456,7 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         let mut secs = vec![];
         let mut fills: Vec<(String, String, String, String)> = vec![]; // section, a, b, range
         for (pi, pl) in places.iter().enumerate() {
-            let row = |t: usize| &pw[pi * (stems.len() + 1) + t];
+            let row = |t: usize| if t < stems.len() { &stems[t].1.lows[pi] } else { &sums[pi] };
             let sum = row(stems.len());
             let top = sum.iter().cloned().fold(0f32, f32::max).max(1e-20);
             let w = stems.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0).max(sum_name.len());
@@ -521,17 +537,10 @@ pub fn call(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     }
 
     if !by_bar && !low {
-        let jobs: Vec<(usize, usize)> = (0..places.len()).flat_map(|p| (0..stems.len()).map(move |t| (p, t))).collect();
-        let results = par(jobs.len(), None, |j| {
-            let (p, t) = jobs[j];
-            let s = stems[t].1;
-            let (a, b) = span(places[p], s.l.len());
-            measure(&s.l[a..b], &s.r[a..b], rate, &stems[t].0)
-        });
         let mut secs_json = vec![];
         let mut all_clashes = vec![];
         for (pi, pl) in places.iter().enumerate() {
-            let mut ms: Vec<Meter> = (0..stems.len()).filter_map(|t| results[pi * stems.len() + t].clone()).collect();
+            let mut ms: Vec<Meter> = stems.iter().filter_map(|(_, r)| r.meters[pi].clone()).collect();
             if detail {
                 text.push_str(&format!("{} ({} bars at {:.0} bpm):\n", pl.id, pl.bars, pl.tempo));
                 if ms.is_empty() {

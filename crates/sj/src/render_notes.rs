@@ -4,7 +4,6 @@
 //! so these numbers are what was heard, not what was set.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use kit::Stem;
 use serde_json::{Value, json};
@@ -135,22 +134,6 @@ fn sec_label(p: &song::perform::Placed) -> String {
     song::picture::repeat_label(&p.id, p.nth)
 }
 
-fn range(p: &song::perform::Placed, rate: u32, len: usize) -> (usize, usize) {
-    let a = ((p.start_s * rate as f64).round() as usize).min(len);
-    let b = (((p.start_s + p.len_s) * rate as f64).round() as usize).min(len);
-    (a, b)
-}
-
-fn peak_db(s: &Stem) -> f32 {
-    20.0 * s
-        .l
-        .iter()
-        .chain(&s.r)
-        .fold(0f32, |m, x| m.max(x.abs()))
-        .max(1e-9)
-        .log10()
-}
-
 /// Curves that play in this render, one line per track or bus: "Lead: fx:filter.cutoff 300->16000 in build".
 pub fn curve_lines(song: &Song, perf: &Performance) -> (Vec<String>, Value) {
     let mut lines = vec![];
@@ -215,7 +198,7 @@ pub fn curve_lines(song: &Song, perf: &Performance) -> (Vec<String>, Value) {
     (lines, json!(data))
 }
 
-/// Bus loudness and duck depths, read from the one render (`SongRender::bus_stems` and `track_ducks`): no
+/// Bus loudness and duck depths, read from the one render (`SongRender::bus_meters` and `track_ducks`): no
 /// extra rendering. Empty when the song has neither buses nor ducks.
 pub struct Measured {
     pub text: String,
@@ -229,8 +212,8 @@ fn db_set(depth: f32) -> f32 {
 pub fn measure(
     song: &Song,
     perf: &Performance,
-    rate: u32,
-    buses: &[(String, Arc<Stem>)],
+    _rate: u32,
+    buses: &[song::track_render::TrackMeter],
     ducks: &[DuckMeter],
     meters: &[song::track_render::TrackMeter],
 ) -> Measured {
@@ -263,7 +246,7 @@ pub fn measure(
                         if b.mute {
                             return Some((format!("  {}: muted\n", b.name), Value::Null));
                         }
-                        let st = buses.iter().find(|x| x.0 == b.name).map(|x| x.1.as_ref());
+                        let st = buses.iter().find(|x| x.id == b.name);
                         let feeds: Vec<String> = song
                             .tracks
                             .iter()
@@ -272,14 +255,11 @@ pub fn measure(
                         let feeds_text = if feeds.is_empty() { "  (nothing feeds it)".to_string() } else { format!("  <- {}", feeds.join(", ")) };
                         // A bus nothing reached is not in the render: silent everywhere.
                         let (pk, secs): (f32, Vec<(String, f32)>) = match st {
-                            Some(st) => (
-                                peak_db(st),
+                            Some(m) => (
+                                m.peak_db,
                                 perf.placed
                                     .iter()
-                                    .map(|p| {
-                                        let (a, z) = range(p, rate, st.l.len());
-                                        (sec_label(p), if z > a { song::balance::lufs_of(st, rate, a, z) } else { -70.0 })
-                                    })
+                                    .map(|p| (sec_label(p), m.sections.iter().find(|x| x.0 == p.id && x.1 == p.nth).map(|x| x.2).unwrap_or(-70.0)))
                                     .collect(),
                             ),
                             None => (-180.0, perf.placed.iter().map(|p| (sec_label(p), -70.0)).collect()),
@@ -309,14 +289,7 @@ pub fn measure(
         // Only where the ducked track or bus makes sound: a dip under silence is not heard.
         let sounds = |id: &str, bus: bool, sec: &str, nth: usize| -> bool {
             if bus {
-                let Some(st) = buses.iter().find(|x| x.0 == id).map(|x| x.1.as_ref()) else {
-                    return false;
-                };
-                let Some(p) = perf.placed.iter().find(|p| p.id == sec && p.nth == nth) else {
-                    return false;
-                };
-                let (a, z) = range(p, rate, st.l.len());
-                z > a && song::balance::lufs_of(st, rate, a, z) > -69.9
+                buses.iter().find(|x| x.id == id).is_some_and(|m| m.sections.iter().any(|s| s.0 == sec && s.1 == nth && s.2 > -69.9))
             } else {
                 meters.iter().find(|m| m.id == id).is_some_and(|m| {
                     m.sections

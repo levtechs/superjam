@@ -17,3 +17,4 @@ render.workspace = true
 pedal.workspace = true
 rustfft.workspace = true
 flate2.workspace = true
+libc = "0.2"

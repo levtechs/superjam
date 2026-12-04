@@ -16,6 +16,19 @@ Notes for an agent changing this repository. For using SuperJam as a musician's 
 - Incremental builds and most debug info are off in `Cargo.toml` on purpose: the build folder once filled the
   disk. If `target/` grows past a few GB, stale copies in `target/debug/deps` are the cause.
 
+## One heavy process at a time: the Mac has 16 GB
+
+Several `sj` renders at once (parallel `&` loops, two agents rendering the same song, an old and a new binary
+A/B'd side by side) took 12-30 GB together and caused a kernel panic, a frozen Mac that needed a hard reset, and
+macOS killing 70 services. So:
+- Never run `sj call render_song`, `export_song_wav`, `measure_tracks`, `sj run` or a render example in parallel,
+  in background `&` loops, or next to another agent's render. Compare two builds one after the other.
+- `sj` itself now waits for another render on the machine to finish (`song::guard::heavy`, a file lock in the
+  cache folder) and quits with a message past a third of the Mac's memory (`song::guard::watch`; `SJ_MAX_MEM_GB`).
+  Don't work around either; if a render hits the limit, that is a bug to fix.
+- Measuring memory: one process, `/usr/bin/time -l` ("peak memory footprint"), `SJ_TIMES=1 SJ_MEM=1`.
+- No heavy builds or tests in parallel with renders either (`cargo test` of the whole workspace is heavy).
+
 ## Never play sound, never open the microphone, in tests or scripts
 
 Tests open the window with `Options { audio: false, .. }`; the window then drives the engine itself and a

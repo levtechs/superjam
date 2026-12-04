@@ -3801,6 +3801,7 @@ dependencies = [
  "hound",
  "inst",
  "kit",
+ "libc",
  "pedal",
  "render",
  "rustfft",

@@ -20,6 +20,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// (so a revised block is heard).
 pub type Resolve<'a> = &'a (dyn Fn(&str) -> Result<(BlockDef, String)> + Sync);
 
+/// Called with every track as soon as it is made (muted ones too), from several threads at once: the track, its
+/// sound as it goes to its output (after its blocks, level and pan) and the stretches that hold sound. The sound is
+/// let go after the call (unless the render keeps it), so a caller that measures or writes each track here never
+/// holds more than a few whole tracks at once.
+pub type Each<'a> = &'a (dyn Fn(&Track, &Stem, &[(usize, usize)]) + Sync);
+/// Called with every bus something reached and that is not muted, after its blocks, level and pan.
+pub type EachBus<'a> = &'a (dyn Fn(&Bus, &Stem) + Sync);
+
 /// The song's tracks mixed, and each track as it goes to its output (after its blocks, level and pan).
 pub struct FreeMix {
     /// The whole song long (`ceil(total_s * rate)` frames).
@@ -157,6 +165,22 @@ impl Lap {
 
 // ---------------------------------------------------------------- caches
 
+static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps the memory caches small, for a process that renders once or a few times and then
+/// ends (`sj call`, `sj run`, the MCP server): its next render starts warm from the piece files
+/// on disk anyway, so holding every track in memory only costs the machine RAM. The window
+/// keeps the large caches, where a one-note change is heard from memory. Call before the
+/// first render.
+pub fn lean() {
+    LEAN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A cache's size: `full`, or an eighth of it (at least 32 MB) in a lean process.
+fn cap(full: usize) -> usize {
+    if LEAN.load(std::sync::atomic::Ordering::Relaxed) { (full / 8).max(32 << 20) } else { full }
+}
+
 struct Lru<V> {
     map: HashMap<u64, (V, u64, usize)>,
     tick: u64,
@@ -199,7 +223,8 @@ struct Chunk {
 
 fn chunks() -> &'static Mutex<Lru<Arc<Chunk>>> {
     static C: OnceLock<Mutex<Lru<Arc<Chunk>>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(Lru::new(512 << 20)))
+    // A quarter even when lean: a song repeats its clips across sections, and each one found here is not made again.
+    C.get_or_init(|| Mutex::new(Lru::new(if LEAN.load(std::sync::atomic::Ordering::Relaxed) { 128 << 20 } else { 512 << 20 })))
 }
 
 struct Decoded {
@@ -211,6 +236,8 @@ struct Decoded {
 /// A WAV file, read once while it stays the same.
 fn decoded(path: &Path) -> Result<Arc<Decoded>> {
     static C: OnceLock<Mutex<Lru<Arc<Decoded>>>> = OnceLock::new();
+    // Kept whole even when lean: one long recording is often cut into many clips, and reading it again for each one
+    // costs seconds.
     let c = C.get_or_init(|| Mutex::new(Lru::new(256 << 20)));
     let path = &kit::sound_file::find(path);
     let key = hash_of(&[&path, &stamp(path)]);
@@ -308,10 +335,12 @@ fn naked_key(row: &str) -> Option<u8> {
         "crash" | "cr" => 55,
         "crash2" | "c2" => 57,
         "china" | "ch" => 52,
-        "tom" | "tom1" | "high-tom" | "t1" => 48,
-        "tom2" | "mid-tom" | "t2" => 47,
+        "hat-tip" | "ht" => 39,
+        "hat-edge" | "oh" => 49,
+        "tom" | "tom1" | "high-tom" | "tom-hi" | "t1" => 48,
+        "tom2" | "mid-tom" | "tom-mid" | "t2" => 47,
         "tom3" | "low-tom" | "t3" => 45,
-        "tom4" | "floor-tom" | "t4" => 43,
+        "tom4" | "floor-tom" | "tom-lo" | "t4" => 43,
         "tom5" | "t5" => 41,
         _ => {
             let up = r.to_uppercase();
@@ -319,6 +348,35 @@ fn naked_key(row: &str) -> Option<u8> {
         }
     };
     Some(k)
+}
+
+/// The acoustic kit's rows by name, each with its key; `naked_row` gives these names back.
+pub const NAKED_ROWS: [(&str, u8); 20] = [
+    ("kick", 36),
+    ("kick2", 35),
+    ("snare", 38),
+    ("rim", 40),
+    ("sidestick", 37),
+    ("hat-tip", 39),
+    ("hat", 42),
+    ("open-hat", 46),
+    ("pedal", 44),
+    ("ride", 51),
+    ("ride-bell", 53),
+    ("crash", 55),
+    ("crash2", 57),
+    ("hat-edge", 49),
+    ("china", 52),
+    ("tom", 48),
+    ("tom2", 47),
+    ("tom3", 45),
+    ("tom4", 43),
+    ("tom5", 41),
+];
+
+/// The row name `naked_key` reads back as this key ("kick" for 36; "k60" for a key with no name).
+pub fn naked_row(key: u8) -> String {
+    NAKED_ROWS.iter().find(|r| r.1 == key).map(|r| r.0.to_string()).unwrap_or_else(|| format!("k{key}"))
 }
 
 /// A kit's row for a key given as a number (General MIDI drum keys).
@@ -527,8 +585,9 @@ fn render_notes(snd: &Sound, base: Option<&Path>, evs: &[Ev], rate: u32, seed: u
             let stems = kit.render_straight_short(&hits, end + crate::render::DRUM_TAIL_S, rate, seed)?;
             let mut out = Stem::default();
             for (bus, s) in stems {
-                // The hi-hat sits a little left, as in the band's kit.
-                let s = if bus == "hats" { crate::render::pan(&s, -0.3) } else { s };
+                // The hi-hat sits a little left, and each drum is trimmed, as in the band's kit.
+                let mut s = if bus == "hats" { crate::render::pan(&s, -0.3) } else { s };
+                crate::render::scale(&mut s, crate::render::trim_db(&bus));
                 crate::render::add_into(&mut out, &s);
             }
             Ok(out)
@@ -804,7 +863,7 @@ type BusPiece = Arc<(usize, Option<Body>)>;
 
 fn fx_pieces() -> &'static Mutex<Lru<BusPiece>> {
     static C: OnceLock<Mutex<Lru<BusPiece>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(Lru::new(512 << 20)))
+    C.get_or_init(|| Mutex::new(Lru::new(cap(512 << 20))))
 }
 
 struct FxSpec {
@@ -1178,16 +1237,16 @@ static DISK_LOADS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// Drops every render kept in memory, as a new process starts.
 #[cfg(test)]
 fn forget_memory() {
-    *lasts().lock().unwrap() = Lru::new(1024 << 20);
-    *chunks().lock().unwrap() = Lru::new(512 << 20);
-    *fx_pieces().lock().unwrap() = Lru::new(512 << 20);
+    *lasts().lock().unwrap() = Lru::new(cap(1024 << 20));
+    *chunks().lock().unwrap() = Lru::new(cap(512 << 20));
+    *fx_pieces().lock().unwrap() = Lru::new(cap(512 << 20));
     extents().lock().unwrap().clear();
 }
 
 /// Each track's last render, by project, track, length and rate.
 fn lasts() -> &'static Mutex<Lru<Arc<Last>>> {
     static C: OnceLock<Mutex<Lru<Arc<Last>>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(Lru::new(1024 << 20)))
+    C.get_or_init(|| Mutex::new(Lru::new(cap(1024 << 20))))
 }
 
 fn last_size(l: &Last) -> usize {
@@ -1606,26 +1665,33 @@ pub fn audition(track: &Track, dir: Option<&Path>, key: Key, vel: u8, dur_s: f64
 }
 
 pub fn render(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>) -> Result<Option<FreeMix>> {
-    render_keeping(song, perf, rate, resolve, true, false)
+    render_keeping(song, perf, rate, resolve, true, false, None, None)
+}
+
+/// `render_mix` that hands each track (`each`) and bus (`each_bus`) to the caller as it is made, then lets it go:
+/// the way to measure or write every track of a long song without holding all of them in memory.
+pub fn render_each(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>, each: Option<Each>, each_bus: Option<EachBus>) -> Result<Option<FreeMix>> {
+    render_keeping(song, perf, rate, resolve, false, false, each, each_bus)
 }
 
 /// `render` without keeping each track's sound: every track is added into the mix and let go as soon as it is
 /// made, so only a few tracks are in memory at once (`FreeMix::tracks` comes back empty). For playing.
 pub fn render_mix(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>) -> Result<Option<FreeMix>> {
-    render_keeping(song, perf, rate, resolve, false, false)
+    render_keeping(song, perf, rate, resolve, false, false, None, None)
 }
 
 /// `render_mix` for playing in the window: also each track and bus that goes straight to the master on its own
 /// (`FreeMix::live`), kept small, so the player can mute, solo and move it at once (`render::mix::FreeStem`).
 /// Muted buses are made too (not mixed), so unmuting one is heard at once.
 pub fn render_live(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>) -> Result<Option<FreeMix>> {
-    render_keeping(song, perf, rate, resolve, false, true)
+    render_keeping(song, perf, rate, resolve, false, true, None, None)
 }
 
 /// How many tracks are made at once (each one runs its own pieces on every core).
 const TRACKS_AT_ONCE: usize = 4;
 
-fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>, keep: bool, live: bool) -> Result<Option<FreeMix>> {
+#[allow(clippy::too_many_arguments)]
+fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>, keep: bool, live: bool, each: Option<Each>, each_bus: Option<EachBus>) -> Result<Option<FreeMix>> {
     if song.tracks.is_empty() {
         return Ok(None);
     }
@@ -1692,6 +1758,10 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
                 }
                 let mut notes = Vec::new();
                 let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_track(t, ctx, &mut notes)));
+                // Handed over here, outside the lock, so the tracks being made at once are measured side by side.
+                if let (Some(f), Ok(Ok((s, w)))) = (each, &made) {
+                    f(t, s, w);
+                }
                 // Packed here, outside the lock, so the tracks being made at once pack side by side.
                 let packed = match (&made, live && to_master(&t.out)) {
                     (Ok(Ok((s, w))), true) => Some(live_stem(&t.id, false, t.level_db, t.pan, &t.curves, !(t.mute || (any_solo && !t.solo)), s, w)),
@@ -1773,6 +1843,9 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
             continue;
         }
         channel_strip(&mut st, &b.fx, &b.curves, b.level_db, b.pan, b.duck.as_ref(), &ctx, &b.name)?;
+        if let (Some(f), false) = (each_bus, b.mute) {
+            f(b, &st);
+        }
         if live && to_master(&b.out) {
             live_stems.push(live_stem(&b.name, true, b.level_db, b.pan, &b.curves, !b.mute, &st, &[(0, frames)]));
         }
@@ -1810,52 +1883,72 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
 
 /// Each track's peak and its loudness in every place a section plays (before mute and solo).
 pub fn meters(song: &Song, perf: &Performance, mix: &FreeMix, rate: u32) -> Vec<TrackMeter> {
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = mix.tracks.iter().zip(&mix.sounding).map(|((id, s), w)| sc.spawn(move || meter(song, perf, id, s, w, rate))).collect();
+        hs.into_iter().map(|h| h.join().expect("a track meter panicked")).collect()
+    })
+}
+
+/// One track's peak and its loudness in every place a section plays. Only the stretches `w` that hold sound are
+/// read (the rest is silence that takes no memory until read).
+pub fn meter(song: &Song, perf: &Performance, id: &String, s: &Stem, w: &[(usize, usize)], rate: u32) -> TrackMeter {
     static SEEN: OnceLock<Mutex<HashMap<u64, f32>>> = OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
     let r = rate as f64;
-    // Only the stretches that hold sound are read (the rest is silence that takes no memory until read).
-    let one = |id: &String, s: &Stem, w: &[(usize, usize)]| -> TrackMeter {
-        let name = song.tracks.iter().find(|t| &t.id == id).map(|t| t.name.clone()).unwrap_or_default();
-        let peak = w.iter().map(|&(a, b)| (a.min(s.l.len()), b.min(s.l.len()))).flat_map(|(a, b)| s.l[a..b].iter().chain(&s.r[a..b])).fold(0f32, |m, v| m.max(v.abs()));
-        let sections = perf
-            .placed
-            .iter()
-            .map(|p| {
-                let a = ((p.start_s * r) as usize).min(s.l.len());
-                let b = (((p.start_s + p.len_s) * r) as usize).min(s.l.len());
-                if !w.iter().any(|&(x, y)| x < b && y > a) {
-                    return (p.id.clone(), p.nth, -70.0);
-                }
-                let key = hash_of(&[&audio_hash(&s.l[a..b], &s.r[a..b]), &rate]);
-                if let Some(l) = seen.lock().unwrap().get(&key) {
-                    return (p.id.clone(), p.nth, *l);
-                }
-                // Gated loudness reads a short tail as loud as a part playing all through; scaled by how much
-                // of the section sounds, it is the loudness over the whole section.
-                let (pl, pr) = (&s.l[a..b], &s.r[a..b]);
-                let win = (rate / 10) as usize;
-                let all = pl.len().div_ceil(win).max(1);
-                let on = pl.chunks(win).zip(pr.chunks(win)).filter(|(l, r)| l.iter().chain(*r).map(|v| v * v).sum::<f32>() / (2 * l.len()) as f32 > 1e-6).count();
-                let l = if on == 0 {
-                    -70.0
-                } else {
-                    let part = Stem { l: pl.to_vec(), r: pr.to_vec() };
-                    (render::measure::lufs(&part, rate) + 10.0 * (on as f32 / all as f32).log10()).max(-70.0)
-                };
-                let mut m = seen.lock().unwrap();
-                if m.len() > 100_000 {
-                    m.clear();
-                }
-                m.insert(key, l);
-                (p.id.clone(), p.nth, l)
-            })
-            .collect();
-        TrackMeter { id: id.clone(), name, peak_db: if peak > 0.0 { 20.0 * peak.log10() } else { -120.0 }, sections }
-    };
-    std::thread::scope(|sc| {
-        let hs: Vec<_> = mix.tracks.iter().zip(&mix.sounding).map(|((id, s), w)| sc.spawn(move || one(id, s, w))).collect();
-        hs.into_iter().map(|h| h.join().expect("a track meter panicked")).collect()
-    })
+    let name = song.tracks.iter().find(|t| &t.id == id).map(|t| t.name.clone()).unwrap_or_default();
+    let peak = w.iter().map(|&(a, b)| (a.min(s.l.len()), b.min(s.l.len()))).flat_map(|(a, b)| s.l[a..b].iter().chain(&s.r[a..b])).fold(0f32, |m, v| m.max(v.abs()));
+    let sections = perf
+        .placed
+        .iter()
+        .map(|p| {
+            let a = ((p.start_s * r) as usize).min(s.l.len());
+            let b = (((p.start_s + p.len_s) * r) as usize).min(s.l.len());
+            if !w.iter().any(|&(x, y)| x < b && y > a) {
+                return (p.id.clone(), p.nth, -70.0);
+            }
+            let key = hash_of(&[&audio_hash(&s.l[a..b], &s.r[a..b]), &rate]);
+            if let Some(l) = seen.lock().unwrap().get(&key) {
+                return (p.id.clone(), p.nth, *l);
+            }
+            // Gated loudness reads a short tail as loud as a part playing all through; scaled by how much
+            // of the section sounds, it is the loudness over the whole section.
+            let (pl, pr) = (&s.l[a..b], &s.r[a..b]);
+            let win = (rate / 10) as usize;
+            let all = pl.len().div_ceil(win).max(1);
+            let on = pl.chunks(win).zip(pr.chunks(win)).filter(|(l, r)| l.iter().chain(*r).map(|v| v * v).sum::<f32>() / (2 * l.len()) as f32 > 1e-6).count();
+            let l = if on == 0 {
+                -70.0
+            } else {
+                let part = Stem { l: pl.to_vec(), r: pr.to_vec() };
+                (render::measure::lufs(&part, rate) + 10.0 * (on as f32 / all as f32).log10()).max(-70.0)
+            };
+            let mut m = seen.lock().unwrap();
+            if m.len() > 100_000 {
+                m.clear();
+            }
+            m.insert(key, l);
+            (p.id.clone(), p.nth, l)
+        })
+        .collect();
+    TrackMeter { id: id.clone(), name, peak_db: if peak > 0.0 { 20.0 * peak.log10() } else { -120.0 }, sections }
+}
+
+/// A bus's peak and its loudness (gated, over the whole place) in every place a section plays, as `TrackMeter`
+/// with the bus name for id and name.
+pub fn bus_meter(name: &str, st: &Stem, perf: &Performance, rate: u32) -> TrackMeter {
+    let r = rate as f64;
+    let peak = st.l.iter().chain(&st.r).fold(0f32, |m, v| m.max(v.abs()));
+    let sections = perf
+        .placed
+        .iter()
+        .map(|p| {
+            let a = ((p.start_s * r) as usize).min(st.l.len());
+            let b = (((p.start_s + p.len_s) * r) as usize).min(st.l.len());
+            let l = if b > a { crate::balance::lufs_of(st, rate, a, b) } else { -70.0 };
+            (p.id.clone(), p.nth, if l.is_finite() { l.max(-70.0) } else { -70.0 })
+        })
+        .collect();
+    TrackMeter { id: name.to_string(), name: name.to_string(), peak_db: if peak > 0.0 { 20.0 * peak.log10() } else { -180.0 }, sections }
 }
 
 /// Finds a project's own block: the newest version in `<project>/blocks/<id>/`.

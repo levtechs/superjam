@@ -14,6 +14,7 @@ pub mod balance;
 pub mod cache;
 pub mod draft;
 pub mod edits;
+pub mod guard;
 pub mod lineups;
 pub mod model;
 pub mod perform;
