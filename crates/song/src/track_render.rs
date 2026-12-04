@@ -2051,8 +2051,8 @@ pub fn inputs_stamp(song: &Song) -> u64 {
 // ---------------------------------------------------------------- pieces kept on disk
 
 /// Track and bus pieces kept in `<project>/tmp/pieces`, so that a new process (each `sj call`, a window opened
-/// again) finds what an earlier one made instead of rendering the whole song. Files carry the build that wrote
-/// them: another build's files are not read (a new one replaces them). The folder is trimmed to `CAP`, the
+/// again) finds what an earlier one made instead of rendering the whole song. Files carry a hash of the sound
+/// source that wrote them: files from source that sounds different are not read (a new one replaces them). The folder is trimmed to `CAP`, the
 /// least recently used first. `SJ_NO_PIECE_FILES` turns it off.
 mod disk {
     use super::*;
@@ -2070,15 +2070,12 @@ mod disk {
         ctx.dir.map(|d| crate::cache::project_dir(d).join("pieces"))
     }
 
-    /// The installed programs (`sj` and the window, side by side), so both share the files of one build.
+    /// The source that decides how a track sounds (the song, kit, band, instrument, render and block crates, the
+    /// built-in synths, the block recipes and the locked dependencies; hashed by build.rs). Pieces stay valid
+    /// across rebuilds and installs that change none of it, so the first open after an update starts warm.
     fn build() -> u64 {
         static B: OnceLock<u64> = OnceLock::new();
-        *B.get_or_init(|| {
-            let exe = std::env::current_exe().unwrap_or_default();
-            let near = exe.parent().map(|d| ["sj", "superjam"].iter().map(|n| d.join(n)).filter(|p| p.is_file()).map(|p| stamp(&p)).collect::<Vec<_>>()).unwrap_or_default();
-            let st = if near.is_empty() { vec![stamp(&exe)] } else { near };
-            hash_of(&[&st, &env!("CARGO_PKG_VERSION")])
-        })
+        *B.get_or_init(|| hash_of(&[&env!("SJ_SOUND_SOURCE"), &env!("CARGO_PKG_VERSION")]))
     }
 
     struct W(Vec<u8>);

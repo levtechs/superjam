@@ -182,7 +182,8 @@ pub fn reject(dir: &Path) -> Result<(u64, Song)> {
     }
     let old = store::read_version(dir, acc.rev).with_context(|| format!("the accepted version {} is missing", acc.rev))?;
     let back = store::save(dir, old, &format!("rejected the draft (version {}), back to the accepted version {}", cur.rev, acc.rev))?;
-    save(dir, &Accepted { rev: back.rev, by: None })?;
+    // Who made the draft stays on record, so that taking this back (Undo) shows the same name on the card.
+    save(dir, &Accepted { rev: back.rev, by: acc.by.clone() })?;
     Ok((cur.rev, back))
 }
 

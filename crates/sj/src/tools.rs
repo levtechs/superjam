@@ -315,7 +315,16 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value, default_as: Option<String>)
             paths: own.into_iter().map(|x| x.0).collect(),
             left_out: left.into_iter().map(|x| x.0).collect(),
         });
-        out.text.push_str(&format!("\nThe person edited these themselves, so their version stays:\n{}\nPass `over` with a path (or [\"all\"]) only when they ask you to redo it.", kept.join("\n")));
+        // Two kinds: what the person changed with their own hands, and what they left out of an earlier draft.
+        let left_line = |l: &&String| l.contains("left your change out");
+        let (lines_left, lines_own): (Vec<&String>, Vec<&String>) = kept.iter().partition(left_line);
+        if !lines_own.is_empty() {
+            out.text.push_str(&format!("\nThe person edited these themselves, so their version stays:\n{}", lines_own.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n")));
+        }
+        if !lines_left.is_empty() {
+            out.text.push_str(&format!("\nThe person left these out when they chose what to keep of your earlier draft, so they stay as the person has them:\n{}", lines_left.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n")));
+        }
+        out.text.push_str("\nPass `over` with a path (or [\"all\"]) only when they ask you to redo it.");
         if let Some(d) = out.data.as_mut().and_then(|d| d.as_object_mut()) {
             d.insert("kept_theirs".into(), json!(kept));
         }
