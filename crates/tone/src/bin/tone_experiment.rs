@@ -363,9 +363,9 @@ fn main() -> Result<()> {
     hard.push(trial(&cx, Some(brown), "hard: single-note dry riff", &norm_peak(ref_brown.clone(), 0.5), &plucked, &held, &truth, None)?);
     // The owner's own takes, if present: through the brown chain as reference and held-out.
     let owner = [
-        "/Users/lev/code/lupe/projects/rocky-groove.media/track-1-take-1.wav",
-        "/Users/lev/code/lupe/projects/rocky-groove.media/track-2-take-1.wav",
-        "/Users/lev/code/lupe/projects/jam-5.media/track-2-take-1.wav",
+        "/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/rocky-groove.media/track-1-take-1.wav",
+        "/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/rocky-groove.media/track-2-take-1.wav",
+        "/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/jam-5.media/track-2-take-1.wav",
     ];
     let mut own = vec![];
     if owner.iter().all(|p| Path::new(p).exists()) {

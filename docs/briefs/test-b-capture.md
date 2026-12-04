@@ -79,8 +79,8 @@ All functions take mono `&[f32]` plus a sample rate and run offline (not on the 
    from a list of notes and chords at a known tempo, with timing errors added in known amounts (random error,
    rushing, dragging, one bad pass among good ones, wrong notes). Ground truth comes with every file.
 2. **Real recordings:**
-   - The owner's own playing: `/Users/lev/code/lupe/projects/*.media/*.wav` (mono, 48 kHz, 16-bit). Read-only.
-     The matching project files `/Users/lev/code/lupe/projects/*.lupe.db` are SQLite; table `meta` has a
+   - The owner's own playing: `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/*.media/*.wav` (mono, 48 kHz, 16-bit). Read-only.
+     The matching project files `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/*.lupe.db` are SQLite; table `meta` has a
      `project_json` value that includes the project tempo, which is usually what the take was played to. Use
      these as the most important real-world check for tempo detection. Never modify or delete these files.
    - GuitarSet (CC BY 4.0) has real guitar with annotated tempo, chords and notes. Downloading its annotation

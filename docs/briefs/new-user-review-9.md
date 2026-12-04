@@ -20,7 +20,7 @@ Rows C1 to C4 and D1 in `docs/reviews/fix-list.md`, section "Round 8":
    runner, so judge the card as it looks. Open the Add block menu and read the hints.
 4. Drop a sound file that is not a WAV on the window (`drop PATH`): make an m4a with
    `afconvert -f m4af -d aac IN.wav OUT.m4a` from any WAV of the simulated guitarist or a take in
-   `/Users/lev/code/lupe/projects/*.media/` (read only), and drop a text file too.
+   `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/*.media/` (read only), and drop a text file too.
 5. A 4-bar and an 8-bar phrase played over a looping idea: how many bars does the message say?
 
 ## Part 2: one short evening, start to finish, with fresh eyes

@@ -71,14 +71,9 @@ pub fn data_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support/superjam")
 }
 
-/// Where the library of real drummers' grooves is: SuperJam's own copy, or the older app's copy when
-/// SuperJam has none yet.
+/// Where the library of real drummers' grooves is (the Groove MIDI Dataset, in SuperJam's data folder).
 pub fn groove_dir() -> PathBuf {
-    let own = data_dir().join("grooves/groove");
-    if own.join("info.csv").exists() {
-        return own;
-    }
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support/lupe/patterns/core-grooves/groove")
+    data_dir().join("grooves/groove")
 }
 
 impl LoopSpec {

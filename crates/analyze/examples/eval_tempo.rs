@@ -49,7 +49,7 @@ fn load(gs_count: usize) -> anyhow::Result<Vec<Item>> {
         items.push(Item { set: "sim", name: f.file_stem().unwrap().to_string_lossy().into(), bpm: t.played_bpm, x, sr });
     }
     for (p, bpm) in OWNER {
-        let path = PathBuf::from("/Users/lev/code/lupe/projects").join(p);
+        let path = PathBuf::from("/Users/lev/Library/Application Support/superjam/recordings/lupe-takes").join(p);
         let (x, sr) = wav::read_mono(&path)?;
         items.push(Item { set: "owner", name: p.to_string(), bpm: *bpm, x, sr });
     }

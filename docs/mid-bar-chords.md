@@ -76,7 +76,7 @@ Tests:
 - `tune` (ignored) sweeps the costs.
 - `owners_takes` (ignored) prints the readings below.
 
-## The owner's takes (`/Users/lev/code/lupe/projects/*.media/*.wav`)
+## The owner's takes (`/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/*.media/*.wav`)
 
 There is no right answer to compare against. Each take is read with the tempo and bar one the app finds. "Before"
 lists the roots the old reader would write (it only split a bar into halves); "now" is the new reading.

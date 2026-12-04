@@ -26,7 +26,7 @@ Use only `claude-agent/*` models. First confirm with a trivial prompt that the c
 2. "The snare sounds thin, make it fatter, and show me what changed." (A word the checks find hard.)
 3. "Write me a 16-bar rock song in E minor from scratch: intro, verse, chorus, and render it." Expect song tools,
    a song draft, a render.
-4. With a recording: copy `/Users/lev/code/lupe/projects/rocky-groove.media/track-1-take-1.wav` into the session
+4. With a recording: copy `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/rocky-groove.media/track-1-take-1.wav` into the session
    folder as `recordings/riff.wav` and ask "Build a short song around my riff in recordings/riff.wav (it is at
    116 bpm)."
 5. Two agents at once on one session (two children started together, different requests): do the answers stay

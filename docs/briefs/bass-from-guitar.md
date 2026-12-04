@@ -44,7 +44,7 @@ for what a real bass sounds like.
 ## Measure it (nobody can listen tonight)
 - Test material: guitar lines with known notes. `crates/analyze/src/sim.rs` has a simulated guitar; make
   bass-style single-note lines at several tempos, with fast notes, slides, muted notes and low and high
-  positions. Also the owner's own takes in `/Users/lev/code/lupe/projects/*.media/*.wav` (read-only; some are
+  positions. Also the owner's own takes in `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/*.media/*.wav` (read-only; some are
   chords, find the single-note parts).
 - Note reading: how many notes are found with the right pitch and start (precision, recall), octave errors.
 - Live: delay in ms, share of time on the wrong octave or warbling, behaviour at note starts.

@@ -433,7 +433,7 @@ fn tune() {
 #[test]
 #[ignore]
 fn owners_takes() {
-    let Ok(dirs) = std::fs::read_dir("/Users/lev/code/lupe/projects") else { return };
+    let Ok(dirs) = std::fs::read_dir("/Users/lev/Library/Application Support/superjam/recordings/lupe-takes") else { return };
     let mut files: Vec<std::path::PathBuf> = dirs
         .flatten()
         .filter(|d| d.path().extension().map(|e| e == "media").unwrap_or(false))
@@ -455,7 +455,7 @@ fn owners_takes() {
         let audio: Vec<f32> = raw.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
         let rate = spec.sample_rate;
         let an = analyze::analyze(&audio, rate, &analyze::AnalyzeOptions::default());
-        let name = f.strip_prefix("/Users/lev/code/lupe/projects").unwrap_or(&f).display().to_string();
+        let name = f.strip_prefix("/Users/lev/Library/Application Support/superjam/recordings/lupe-takes").unwrap_or(&f).display().to_string();
         let Some(g) = an.grid.clone() else {
             println!("{name}: no steady beat found");
             continue;

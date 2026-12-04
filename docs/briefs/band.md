@@ -25,7 +25,7 @@ decided, and keep going. Work until the crate is built, tested and measured.
   Kit keys: kick 36, side stick 37, snare 38 and 40, toms 48/47/45/43/41, ride 51, ride bell 53, crashes 55 and
   57, hi-hat pedal 44, tight 39, closed 42, half open 46, open 49.
 - Real drummer performances (Groove MIDI Dataset, CC BY 4.0, 1,150 files, played on an electronic kit by 10
-  drummers): `~/Library/Application Support/lupe/patterns/core-grooves/groove/` with `info.csv` (columns:
+  drummers): `~/Library/Application Support/superjam/grooves/groove/` with `info.csv` (columns:
   drummer, session, id, style, bpm, beat_type, time_signature, midi_filename, audio_filename, duration, split).
   Read-only. `load_gmd` maps the dataset's note numbers to the kit's keys.
 

@@ -33,7 +33,7 @@ and, for agent calls outside the runner, `sj-review` in the same folder. This fi
    practice drummer playing at its tempo, play `strum` at that tempo and keep: does it land on the bar?
 3. **The owner's real takes.** Drop each of these and report what it became and whether "Tempo wrong?" offers
    the right fix when it is wrong (true tempos in brackets):
-   `/Users/lev/code/lupe/projects/rocky-groove.media/track-1-take-1.wav` (116),
+   `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/rocky-groove.media/track-1-take-1.wav` (116),
    `.../rocky-groove.media/track-2-take-1.wav` (116), `.../jam-7.media/track-1-take-1.wav` (92),
    `.../jam-5.media/track-1-take-1.wav` (120), `.../jam-3.media/track-1-take-1.wav` (140).
 4. **One short evening, start to finish**, as the person: first open, practice drummer, a sung line as an idea

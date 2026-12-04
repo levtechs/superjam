@@ -43,7 +43,7 @@ to use the app.
    (`python3 tools/install.py`, `open dist/SuperJam.app`, `docs/getting-started.md`).
 
 Make the project look like real use: several ideas, two or three agent-made blocks with real names, a song with
-five or more parts. You may drop the owner's take `/Users/lev/code/lupe/projects/rocky-groove.media/track-1-take-1.wav`
+five or more parts. You may drop the owner's take `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/rocky-groove.media/track-1-take-1.wav`
 as one of the ideas.
 
 ## Making the film

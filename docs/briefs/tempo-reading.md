@@ -31,7 +31,7 @@ Ideas, in the order I would try them. Use your judgment.
 ## Pass marks, and honesty
 Measure on the three sets the first worker used (find its harness in `crates/analyze` tests, examples or `sim`):
 the simulated set, the GuitarSet comping excerpts, and the owner's 11 takes in
-`/Users/lev/code/lupe/projects/*.media/*.wav` (project tempos: jam-3 140, jam-5 120, jam-7 92, rocky-groove 116;
+`/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/*.media/*.wav` (project tempos: jam-3 140, jam-5 120, jam-7 92, rocky-groove 116;
 others are in the results doc). Read-only on the owner's files.
 - Owner's takes: top choice within 2% on at least 8 of 11 (now 5).
 - Simulated set: top choice within 2% on at least 80% (now 63%); right tempo in the top 3 at least 95%.

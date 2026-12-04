@@ -14,7 +14,7 @@ Write `docs/reviews/new-user-4.md`, pictures in `docs/reviews/new-user-4/`.
 ## Part 1: were round 3's five things fixed? (20 minutes)
 Read `docs/reviews/new-user-3.md`. For each of its "five things to fix first" and each smaller item, try it again
 and mark FIXED / PARTLY / NOT FIXED with one line of evidence. In particular:
-- Drop `/Users/lev/code/lupe/projects/rocky-groove.media/track-1-take-1.wav` (really 116 bpm). Is the right
+- Drop `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/rocky-groove.media/track-1-take-1.wav` (really 116 bpm). Is the right
   tempo now one click away and easy to see? (The first reading may still be wrong: another worker is on that.)
 - An agent adds a part with only bass: does the draft banner say what the part lacks?
 - An agent's failed sound: is it said in the status line?

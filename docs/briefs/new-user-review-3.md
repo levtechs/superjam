@@ -29,7 +29,7 @@ Play one evening of this person's life with the app, start to finish, and stop w
 3. Play a second, different part as a new idea at another tempo or feel. Put a lead line on top of one of them.
    Take one part off again. Undo something.
 4. Drop one of these recordings on the window and see what it makes of it (they are real guitar takes at about
-   116 bpm): `/Users/lev/code/lupe/projects/rocky-groove.media/track-1-take-1.wav`.
+   116 bpm): `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/rocky-groove.media/track-1-take-1.wav`.
 5. Ask "your agent" for help, by running agent tool calls the way the earlier rounds did
    (`agent TOOL {json}`): a sound for the guitar ("warmer, a bit crunchy"), a punchier kick, then a real song
    out of your ideas (an intro, the ideas as verse and chorus in a sensible order, an ending). Decide on each

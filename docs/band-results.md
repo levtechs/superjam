@@ -10,7 +10,7 @@ All numbers below come from release builds on this machine, measured 2026-11-29 
 | `check [--render N]` | runs flatten, jitter and humanize on the held-out test split, prints the comparison tables, and renders the listening trios |
 | `measure` | runs the follow-me phrases, word search, the tab round trip, and the timings |
 
-Data used: the Groove MIDI Dataset (CC BY 4.0), read-only from `~/Library/Application Support/lupe/patterns/core-grooves/groove/`.
+Data used: the Groove MIDI Dataset (CC BY 4.0), read-only from `~/Library/Application Support/superjam/grooves/groove/`.
 
 ## What was built
 

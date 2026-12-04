@@ -77,13 +77,13 @@ only for blocks that would ship inside SuperJam.
 | What | Licence | Where it is | Used for | Credit needed |
 |---|---|---|---|---|
 | Naked Drums, Wilkinson Audio | CC BY 4.0 (licence file in the download) | `~/Library/Application Support/superjam/kits/naked-drums` (1.2 GB) | the drum kit: 16 microphones, several loudness layers and round-robin takes | Yes: name Wilkinson Audio and the licence. |
-| Groove MIDI Dataset, Google Magenta | CC BY 4.0 per its page | lupe's copy, `~/Library/Application Support/lupe/patterns/core-grooves` (1,150 performances) | real-drummer grooves and fills; the timing and loudness model for human feel | Yes. |
+| Groove MIDI Dataset, Google Magenta | CC BY 4.0 per its page | SuperJam's copy, `~/Library/Application Support/superjam/grooves` (1,150 performances) | real-drummer grooves and fills; the timing and loudness model for human feel | Yes. |
 | Growlybass, Karoryfer Samples | CC0 per its page | `~/Library/Application Support/superjam/instruments/growlybass` (about 340 MB) | the sampled bass | No. |
 | FreePats Electric Guitar FSBS (clean), version 2026-08-07 | CC0 (README in the download) | `~/Library/Application Support/superjam/instruments/freepats-electric-guitar-FSBS-clean` (127 MB), from github.com/freepats | the electric guitar ("guitar"): a Fender, bridge pickup, through a clean amp; two loudness layers, four takes | No. |
 | FreePats Spanish Classical Guitar, 2019-06-18 | CC0 (README in the download) | `~/Library/Application Support/superjam/instruments/freepats-spanish-classical-guitar` (5 MB), from github.com/freepats | the nylon guitar ("nylon-guitar") | No. |
 | FreePats Electric Bass YR, 2019-09-30 | CC0 (README in the download) | `~/Library/Application Support/superjam/instruments/freepats-electric-bass-YR` (6 MB) | not played; a reference for measuring the bass | No. |
 | GuitarSet | CC BY 4.0 per its page | `~/Library/Application Support/superjam/testdata/guitarset` | testing only: checking beat, chord and note reading against labelled guitar recordings | Not shipped. |
-| The owner's recordings in lupe | the owner's | `/Users/lev/code/lupe/projects/*.media` | testing only | |
+| The owner's recordings in lupe | the owner's | `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/*.media` | testing only | |
 | Salamander drum kit (lupe's old kit) | CC BY-SA 3.0 per one page | lupe's folder | not used by SuperJam | |
 
 Keys, organ, lead and the steel-string acoustic guitar (and the electric and nylon guitars when their

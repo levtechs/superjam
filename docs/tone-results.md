@@ -184,7 +184,7 @@ No downloads were made. Everything used was already in the repository:
 - **`tonestacks.lib`** (Guitarix project, LGPL-2.1-or-later; used only in the hidden test chains).
 - **`reverbs.lib`** `mono_freeverb` (Faust libraries, LGPL with the Faust exception; only in the reverb hard case).
 
-The shipped block template uses only `stdfaust.lib` basics and literal `fi.tf2` biquads. The owner's takes were read from `/Users/lev/code/lupe/projects/` and not copied into the repository. Only derived listening files went to `~/Library/Application Support/superjam/testdata/tone-match/listen/`.
+The shipped block template uses only `stdfaust.lib` basics and literal `fi.tf2` biquads. The owner's takes were read from `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/` and not copied into the repository. Only derived listening files went to `~/Library/Application Support/superjam/testdata/tone-match/listen/`.
 
 ## Files
 

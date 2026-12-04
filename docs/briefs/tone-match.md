@@ -49,7 +49,7 @@ what it matched, how close it got and what it could not match.
 
 - Make references you know the truth of: dry riffs (the simulated guitarist in `analyze::sim`, the plucked
   riff in `render::sources::guitar_riff`, and the owner's own takes in
-  `/Users/lev/code/lupe/projects/*.media/*.wav` if they are dry) played through HIDDEN amp chains that are
+  `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/*.media/*.wav` if they are dry) played through HIDDEN amp chains that are
   NOT your template: at least four characters (clean and chimey, edge-of-breakup crunch, a hot-rodded
   Marshall-style "brown sound", scooped high-gain), built differently from the template (other clipping
   shapes, `tubes.lib` or `wdmodels.lib` stages, comb-filter speaker colouring, a different order). Use a

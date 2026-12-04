@@ -17,7 +17,7 @@ Songs already accept several chords in a bar: "C G | Am F G | ...", and the Song
 1. Build a test set: simulated strummed and arpeggiated progressions (`analyze::sim`: `make_score`, `render`,
    `Timing`) with (a) one chord per bar, (b) a change at half bar, (c) changes on other beats (beat 2 or 4, and
    3/4 time), at several tempos, with timing wobble. Also the owner's takes in
-   `/Users/lev/code/lupe/projects/*.media/*.wav` (no ground truth: just report what is read and judge it).
+   `/Users/lev/Library/Application Support/superjam/recordings/lupe-takes/*.media/*.wav` (no ground truth: just report what is read and judge it).
 2. Make one shared reader (in `crates/jam`, used by both the window and the `sj` tools) that places chords on
    beats and writes a bar as one chord, or two (half bar), or one per beat when that is what was played; no
    chord changes from strum noise. Pass marks: half-bar changes found in at least 80% of bars that have one;

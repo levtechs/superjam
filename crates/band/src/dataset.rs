@@ -28,13 +28,9 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
 }
 
-/// SuperJam's own copy of the groove library, or the older app's copy when SuperJam has none yet.
+/// SuperJam's copy of the groove library (the Groove MIDI Dataset).
 pub fn default_groove_dir() -> PathBuf {
-    let own = home().join("Library/Application Support/superjam/grooves/groove");
-    if own.join("info.csv").exists() {
-        return own;
-    }
-    home().join("Library/Application Support/lupe/patterns/core-grooves/groove")
+    home().join("Library/Application Support/superjam/grooves/groove")
 }
 
 pub fn default_cache_dir() -> PathBuf {

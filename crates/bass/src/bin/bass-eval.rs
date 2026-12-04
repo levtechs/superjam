@@ -418,7 +418,7 @@ fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
 /// Single-note stretches of the owner's takes (name, file, from s, to s). Filled in after
 /// listening through the files' measurements; see docs/bass-results.md.
 fn owner_takes() -> Vec<(String, PathBuf, f64, f64)> {
-    let root = PathBuf::from("/Users/lev/code/lupe/projects");
+    let root = PathBuf::from("/Users/lev/Library/Application Support/superjam/recordings/lupe-takes");
     // Picked with a YIN periodicity scan of every take (50 ms steps): these are the stretches
     // that are mostly one clear pitch at a time. The rest of the takes are chords.
     let list: &[(&str, &str, f64, f64)] = &[
