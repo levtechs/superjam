@@ -46,11 +46,8 @@ const EDGE_S: f64 = 0.005;
 const JOIN_S: f64 = 0.012;
 
 pub fn resolve(dir: Option<&Path>, file: &str) -> PathBuf {
-    let p = PathBuf::from(file);
-    match dir {
-        Some(d) if p.is_relative() => d.join(p),
-        _ => p,
-    }
+    // The same lookup as every other sound: `store:` names, FLAC copies and adopted files are found too.
+    crate::tracks::resolve_file(dir, file)
 }
 
 /// Length of a WAV in seconds (reads the header only).

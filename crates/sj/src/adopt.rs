@@ -17,6 +17,13 @@ use std::path::{Component, Path, PathBuf};
 
 /// Every sound file name a song's clips give.
 fn song_files(song: &mut Song, f: &mut dyn FnMut(&mut String)) {
+    // Band-lane takes: the person's own recordings live in the project's takes/ folder and stay there
+    // (`movable`); a take that is a file elsewhere (an agent's rendered part) moves like any other sound.
+    for sec in song.sections.iter_mut() {
+        for t in sec.takes.iter_mut() {
+            f(&mut t.file);
+        }
+    }
     for t in song.tracks.iter_mut() {
         for list in t.parts.values_mut() {
             for c in list.iter_mut() {
