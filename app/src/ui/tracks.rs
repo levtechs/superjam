@@ -49,6 +49,8 @@ pub struct TracksView {
     pub review: Option<Vec<super::review::ReviewNode>>,
     /// The project folder (for the project's own kits and samplers).
     pub dir: std::path::PathBuf,
+    /// Names given to the band's lanes ("drums" -> "Beat"); a lane not here keeps its own name.
+    pub lane_names: BTreeMap<String, String>,
 }
 
 /// Where a kit row comes in its kit: the order of the kit's own file for the built-in kits (the list of rows
@@ -155,7 +157,7 @@ pub fn view_for(ctx: &mut sj::ctx::Ctx, song: Option<&song::Song>, draft: bool) 
     } else {
         None
     };
-    let v = Arc::new(TracksView { rev: song.rev, tracks: song.tracks.clone(), buses: song.buses.clone(), secs, sounds, review, dir: ctx.session.dir.clone() });
+    let v = Arc::new(TracksView { rev: song.rev, tracks: song.tracks.clone(), buses: song.buses.clone(), secs, sounds, review, dir: ctx.session.dir.clone(), lane_names: song.lane_names.clone() });
     CACHE.with(|c| *c.borrow_mut() = Some((key, v.clone())));
     Some(v)
 }
@@ -200,12 +202,28 @@ pub fn parse_sounds(d: &Value) -> Vec<Sound> {
     out
 }
 
-/// A track's colour: its own, else one picked from its name.
+/// The band lane a track was made from ("Edit notes as a track"), if it was: it plays that lane's role and
+/// its clips carry the lane's name ("drums-verse"). Such a track is drawn where the band row was, in its colour.
+pub fn from_lane(t: &Track) -> Option<&'static str> {
+    let lane = song::model::BAND_LANES.iter().find(|l| **l == t.role)?;
+    let prefix = format!("{lane}-");
+    t.parts.values().flatten().any(|c| match c {
+        Clip::Notes(n) => n.id.starts_with(&prefix),
+        // A voice lane made into a track carries its takes as audio clips.
+        Clip::Audio(a) => *lane == "voice" && a.id.starts_with("take-"),
+    })
+    .then_some(*lane)
+}
+
+/// A track's colour: its own, else its band lane's (a track made from one), else one picked from its name.
 pub fn track_colour(t: &Track) -> Color32 {
     if let Some(hex) = t.color.strip_prefix('#').filter(|h| h.len() == 6) {
         if let Ok(v) = u32::from_str_radix(hex, 16) {
             return Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         }
+    }
+    if let Some(lane) = from_lane(t) {
+        return crate::widgets::target_colour(lane);
     }
     const PALETTE: [Color32; 8] = [
         Color32::from_rgb(110, 170, 255),
@@ -265,7 +283,7 @@ pub struct TracksUi {
     /// The draft the ticks were made for.
     pub ticks_for: u64,
     add_name: String,
-    rename: String,
+    pub(super) rename: String,
     /// Band parts the person brought back with "+ Track" while they are still empty (this session only).
     pub band_shown: std::collections::BTreeSet<String>,
     /// What a sound file dropped now would go to: the track (and row or key) under the pointer this frame.
@@ -320,7 +338,8 @@ impl St {
 
     /// The free tracks' rows on the Song tab, lined up with the section tabs above and carrying on its list
     /// of rows (`above` band rows come first). The caller holds them in its scrolling list.
-    pub(super) fn track_rows(&mut self, ui: &mut Ui, view: &View, song: &SongView, above: usize, g: &Geom) {
+    /// `skip`: tracks already drawn among the band rows (made from a band lane, in its place).
+    pub(super) fn track_rows(&mut self, ui: &mut Ui, view: &View, song: &SongView, above: usize, g: &Geom, skip: &[usize]) {
         let Some(tv) = view.tracks.clone().filter(|t| !t.tracks.is_empty()) else {
             if above == 0 {
                 ui.label(RichText::new("Nothing plays yet. Add a track with + Track below, or ask your agent.").weak());
@@ -328,8 +347,10 @@ impl St {
             return;
         };
         ui.spacing_mut().item_spacing.y = 0.0;
-        for i in 0..tv.tracks.len() {
-            self.track_row(ui, view, song, &tv, i, above, Some(*g));
+        let mut k = above;
+        for i in (0..tv.tracks.len()).filter(|i| !skip.contains(i)) {
+            self.track_row(ui, view, song, &tv, i, k, Some(*g));
+            k += 1;
         }
     }
 
@@ -387,7 +408,8 @@ impl St {
         });
     }
 
-    fn track_row(&mut self, ui: &mut Ui, view: &View, song: &SongView, tv: &Arc<TracksView>, i: usize, above: usize, geom: Option<Geom>) {
+    /// One free track's row; `stripe` is its place in the whole list (for the alternating shade).
+    pub(super) fn track_row(&mut self, ui: &mut Ui, view: &View, song: &SongView, tv: &Arc<TracksView>, i: usize, stripe: usize, geom: Option<Geom>) {
         let t = &tv.tracks[i];
         let row_h = geom.map(|g| g.row_h).unwrap_or(super::song::ROW_DEFAULT);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), egui::Sense::hover());
@@ -400,7 +422,7 @@ impl St {
         let lanes = egui::Rect::from_min_max(egui::pos2(g.left, rect.top()), egui::pos2(g.right.min(rect.right()), rect.bottom()));
         let label = egui::Rect::from_min_max(rect.min, egui::pos2(lanes.left(), rect.bottom()));
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 0.0, if (i + above) % 2 == 0 { v.extreme_bg_color } else { v.extreme_bg_color.gamma_multiply(0.9) });
+        p.rect_filled(rect, 0.0, if stripe % 2 == 0 { v.extreme_bg_color } else { v.extreme_bg_color.gamma_multiply(0.9) });
         p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, v.faint_bg_color));
         let colour = track_colour(t);
         let soloing = tv.tracks.iter().any(|x| x.solo);
@@ -410,6 +432,13 @@ impl St {
         p.with_clip_rect(name_r).text(name_r.left_center(), egui::Align2::LEFT_CENTER, &t.name, egui::FontId::proportional(11.5), if quiet { v.weak_text_color() } else { colour });
         let tip = format!("{}: {}{}. Right-click for its sound, name, colour and place; double-click a part to write its notes.", t.name, tv.sound_label(&t.sound), if t.role.is_empty() { String::new() } else { format!(", plays the {}", t.role) });
         let name_resp = ui.interact(name_r, ui.id().with(("track-name", &t.id)), egui::Sense::click()).on_hover_text(tip);
+        let row_key = format!("track:{}", t.id);
+        if name_resp.clicked() {
+            super::song::select_row(ui.ctx(), &row_key);
+        }
+        if super::song::row_selected(ui.ctx(), &row_key) {
+            p.rect_stroke(name_r.expand2(vec2(4.0, -3.0)), 3.0, Stroke::new(1.0, colour), egui::StrokeKind::Inside);
+        }
         let sr = egui::Rect::from_center_size(egui::pos2(label.right() - 12.0, rect.center().y), vec2(18.0, 16.0));
         let mr = sr.translate(vec2(-21.0, 0.0));
         let (id, name) = (t.id.clone(), t.name.clone());
@@ -692,6 +721,20 @@ pub fn summary(t: &Track, sec: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_track_made_from_a_band_row_knows_its_row() {
+        use song::tracks::NoteClip;
+        let clip = |id: &str| Clip::Notes(NoteClip { id: id.into(), notes: vec![], sound: String::new(), gain_db: 0.0 });
+        let mut t = Track { role: "drums".into(), ..Default::default() };
+        t.parts.insert("verse".into(), vec![clip("drums-verse")]);
+        assert_eq!(from_lane(&t), Some("drums"));
+        // Its own colour unless it was given one.
+        assert_eq!(track_colour(&t), crate::widgets::target_colour("drums"));
+        // A drum track the person made is not one.
+        t.parts.insert("verse".into(), vec![clip("c1")]);
+        assert_eq!(from_lane(&t), None);
+    }
 
     #[test]
     fn names_from_files_and_versions_in_words() {

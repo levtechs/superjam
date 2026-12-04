@@ -704,6 +704,7 @@ impl St {
     /// Option+swipe up and down (or Option+pinch) to make the rows taller or shorter.
     pub(super) fn song_rows(&mut self, ui: &mut Ui, view: &View, song: &SongView, only: Option<&str>, max_h: f32) {
         self.seek_again(ui.ctx());
+        let max_h = if only.is_none() { max_h - self.band_track_offer(ui, view, song) } else { max_h };
         let area = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), max_h.max(60.0)));
         let label_w = LABEL_W;
         let (lanes_l, lanes_r) = (area.left() + label_w, area.right() - 2.0);
@@ -776,11 +777,27 @@ impl St {
         let left = (max_h - head_h - foot).max(30.0);
         egui::ScrollArea::vertical().id_salt(("song-rows", only.unwrap_or(""))).auto_shrink([false, true]).max_height(left).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (i, (label, subs)) in rows.iter().enumerate() {
-                self.band_row(ui, view, song, i, label, subs, &g, only);
+            // The band's rows in their usual order; a track made from one of them sits right where it was.
+            let tv_now = view.tracks.clone();
+            let n_tracks = tv_now.as_ref().map_or(0, |t| t.tracks.len());
+            let lane_of = |i: usize| tv_now.as_ref().and_then(|t| t.tracks.get(i)).and_then(super::tracks::from_lane);
+            let (mut placed, mut stripe) = (vec![], 0);
+            for (label, subs) in ROWS.iter() {
+                if rows.iter().any(|(l, _)| l == label) {
+                    self.band_row(ui, view, song, stripe, label, subs, &g, only);
+                    stripe += 1;
+                }
+                if let Some(tv) = &tv_now {
+                    for i in (0..n_tracks).filter(|i| lane_of(*i) == Some(*label)) {
+                        self.track_row(ui, view, song, tv, i, stripe, Some(g));
+                        stripe += 1;
+                        placed.push(i);
+                    }
+                }
             }
-            self.track_rows(ui, view, song, rows.len(), &g);
+            self.track_rows(ui, view, song, stripe, &g, &placed);
         });
+        self.row_keys(ui, view);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
@@ -1072,7 +1089,7 @@ impl St {
             }
         }
         // Delete with nothing chosen says what it would do, instead of nothing.
-        if sel.is_none() && only.is_none() && ui.ui_contains_pointer() && !super::typing_now(ui.ctx()) && self.editor_open().is_none() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+        if sel.is_none() && only.is_none() && ui.data(|d| d.get_temp::<String>(egui::Id::new(ROW_SEL))).is_none() && ui.ui_contains_pointer() && !super::typing_now(ui.ctx()) && self.editor_open().is_none() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
             self.say("Click a part's name on top first; then Delete takes it out of the song.", false);
         }
         // A part's own menu (right-click its tab).
@@ -1157,12 +1174,21 @@ impl St {
         let quiet = muted || view.solo.as_deref().is_some_and(|s| !s.is_empty() && s != label);
         let (one, hint) = if matches!(label, "guitar" | "keys" | "lead") { lane_label(Some(song), label) } else { (None, String::new()) };
         let part_inst = only.and_then(|id| song.sections.iter().find(|x| x.id == id)).and_then(|x| x.parts.iter().find(|(l, _)| l == label).map(|(_, inst)| inst_title(inst).to_lowercase()));
-        let shown = part_inst.or_else(|| one.map(|n| n.to_lowercase())).unwrap_or_else(|| label.to_string());
+        let named = lane_named(view, label);
+        let shown = named.clone().or(part_inst).or_else(|| one.map(|n| n.to_lowercase())).unwrap_or_else(|| label.to_string());
         p.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, top + 4.0), vec2(4.0, row_h - 8.0)), 1.0, colour);
         let name_r = egui::Rect::from_min_max(egui::pos2(rect.left() + 10.0, top), egui::pos2(lanes.left() - 46.0, top + row_h));
         p.with_clip_rect(name_r).text(name_r.left_center(), egui::Align2::LEFT_CENTER, cap_first(&shown), egui::FontId::proportional(12.5), if quiet { v.weak_text_color() } else { colour });
         let tip = if hint.is_empty() { format!("The {label}, played by the band in each part. Double-click a part to change its notes.") } else { format!("The {label} row. {hint} Double-click a part to change its notes.") };
-        ui.interact(name_r, ui.id().with(("lane-name", label)), egui::Sense::hover()).on_hover_text(tip);
+        let tip = format!("{tip} Right-click to rename it, remove it or make it a track.");
+        let name_resp = ui.interact(name_r, ui.id().with(("lane-name", label)), egui::Sense::click()).on_hover_text(tip);
+        let row_key = format!("band:{label}");
+        if name_resp.clicked() {
+            select_row(ui.ctx(), &row_key);
+        }
+        if row_selected(ui.ctx(), &row_key) {
+            p.rect_stroke(name_r.expand2(vec2(4.0, -3.0)), 3.0, Stroke::new(1.0, colour), egui::StrokeKind::Inside);
+        }
         let sr = egui::Rect::from_center_size(egui::pos2(lanes.left() - 12.0, top + row_h * 0.5), vec2(18.0, 16.0));
         let mr = sr.translate(vec2(-21.0, 0.0));
         let mut row_hit: Option<bool> = None;
@@ -1279,6 +1305,46 @@ impl St {
             }
         }
         let resp = ui.interact(lanes, ui.id().with(("band-cells", label)), egui::Sense::click());
+        // The row's own menu, as a track's: on its name or anywhere along it.
+        let title = cap_first(named.as_deref().unwrap_or(label));
+        let mut act: Option<(&str, serde_json::Value, String, String)> = None;
+        let mut menu = |ui: &mut Ui, st: &mut St| {
+            ui.label(RichText::new(&title).strong());
+            let make = if label == "voice" { "Make it a track" } else { "Edit notes as a track" };
+            if ui.button(make).on_hover_text(format!("{title} becomes a track playing exactly the same, so you can change every note. Undo turns it back.")).clicked() {
+                act = Some(st.band_to_track_call(view, label));
+                ui.close();
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut st.tracks_ui.rename).hint_text("a new name").desired_width(120.0));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let new = st.tracks_ui.rename.trim().to_string();
+                if (ui.button("Rename").clicked() || enter) && !new.is_empty() && new != title {
+                    act = Some(("set_band_lane", json!({ "lane": label, "name": new }), format!("{title} is now called {new}."), format!("renaming {title}")));
+                    st.tracks_ui.rename.clear();
+                    ui.close();
+                }
+            });
+            if named.is_some() && ui.button(format!("Call it {} again", cap_first(label))).clicked() {
+                act = Some(("set_band_lane", json!({ "lane": label, "name": "" }), format!("{title} is called {} again.", cap_first(label)), format!("renaming {title}")));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(format!("Remove {title}")).on_hover_text("Takes it out of every part. Undo brings it back.").clicked() {
+                act = Some(band_remove_call(label, &title));
+                ui.close();
+            }
+        };
+        egui::Popup::context_menu(&name_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| menu(ui, self));
+        egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| menu(ui, self));
+        if let Some((tool, args, say, undo)) = act {
+            if tool == "band_to_track" && label == "drums" && self.tracks_ui.editor.as_ref().is_some_and(|e| e.band_drums) {
+                self.tracks_ui.editor = None;
+            }
+            self.track_call(tool, args, say, undo);
+            return;
+        }
         let hover = resp.hover_pos().and_then(|p| cells.iter().find(|(r, ..)| r.contains(p)).cloned());
         if let Some((r, sec, empty)) = &hover {
             if *empty && label != "voice" {
@@ -1325,6 +1391,11 @@ impl St {
 
     /// Where the band's notes for one row in one part are written: that part's panel, on that row.
     fn write_band_notes(&mut self, ctx: &egui::Context, sec: &str, label: &str, here: bool) {
+        if label == "drums" {
+            // The band's drums are a grid of steps: moving one hit off it, or changing one hit's sound, needs
+            // a track. Offered once, in one line over the song.
+            offer_band_track(ctx, label);
+        }
         let lane = match label {
             "voice" => "takes",
             l => l,
@@ -1350,6 +1421,83 @@ impl St {
         } else {
             self.say(format!("{name} has no {label} part yet: click + Add a part below and pick {}.", cap_first(label)), false);
         }
+    }
+
+    /// Makes a band row a track: the call, its words and its Undo label. The track takes the row's name, or
+    /// "Drums 2" when a track has that name already.
+    fn band_to_track_call(&self, view: &View, label: &str) -> (&'static str, serde_json::Value, String, String) {
+        let title = cap_first(&lane_named(view, label).unwrap_or_else(|| label.to_string()));
+        let taken = |n: &str| view.tracks.as_ref().is_some_and(|t| t.tracks.iter().any(|x| x.name.eq_ignore_ascii_case(n)));
+        let name = (1..).map(|k| if k == 1 { title.clone() } else { format!("{title} {k}") }).find(|n| !taken(n)).unwrap_or_default();
+        (
+            "band_to_track",
+            json!({ "lane": label, "name": name }),
+            format!("{name} is a track now: double-click a part on it to change any note. Undo turns it back."),
+            format!("making {title} a track"),
+        )
+    }
+
+    /// Delete or Backspace on a selected row (its name clicked) takes it out; Undo brings it back.
+    fn row_keys(&mut self, ui: &mut Ui, view: &View) {
+        let ctx = ui.ctx().clone();
+        let hit = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(ROW_HIT))).unwrap_or(false);
+        let Some(sel) = ctx.data(|d| d.get_temp::<String>(egui::Id::new(ROW_SEL))) else { return };
+        if !hit && ctx.input(|i| i.pointer.primary_clicked()) {
+            // A click anywhere else lets go of the row.
+            ctx.data_mut(|d| d.remove::<String>(egui::Id::new(ROW_SEL)));
+            return;
+        }
+        let del = ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
+        if !del || super::typing_now(&ctx) || self.editor_open().is_some() || self.busy() {
+            return;
+        }
+        ctx.data_mut(|d| d.remove::<String>(egui::Id::new(ROW_SEL)));
+        if let Some(label) = sel.strip_prefix("band:") {
+            let title = cap_first(&lane_named(view, label).unwrap_or_else(|| label.to_string()));
+            let (tool, args, say, undo) = band_remove_call(label, &title);
+            self.track_call(tool, args, say, undo);
+        } else if let Some(id) = sel.strip_prefix("track:") {
+            let Some(t) = view.tracks.as_ref().and_then(|t| t.track(id)).cloned() else { return };
+            self.track_call("remove_track", json!({ "track": t.id }), format!("Removed the track {}. Undo brings it back.", t.name), format!("removing the track {}", t.name));
+        }
+    }
+
+    /// One line over the rows: "Turn Drums into a track you can edit note by note?" with one button (made a
+    /// track, undoable) and "Not now". Returns the height it took.
+    fn band_track_offer(&mut self, ui: &mut Ui, view: &View, song: &SongView) -> f32 {
+        let key = egui::Id::new(OFFER_KEY);
+        let Some(label) = ui.data(|d| d.get_temp::<String>(key)) else { return 0.0 };
+        if !self.band_rows(view, song).iter().any(|(l, _)| *l == label) {
+            // Made a track (or emptied) another way: nothing left to offer.
+            ui.data_mut(|d| d.remove::<String>(key));
+            return 0.0;
+        }
+        let title = cap_first(&lane_named(view, &label).unwrap_or_else(|| label.clone()));
+        let top = ui.cursor().top();
+        let mut choice = None;
+        egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(egui::Margin::symmetric(8, 4)).corner_radius(4.0).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Turn {title} into a track you can edit note by note?"));
+                if ui.add_enabled(!self.busy(), egui::Button::new(RichText::new("Make it a track").strong())).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Not now").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if let Some(yes) = choice {
+            ui.data_mut(|d| d.remove::<String>(key));
+            if yes {
+                // The band's drum grid has nothing left to show once the drums are a track.
+                if self.tracks_ui.editor.as_ref().is_some_and(|e| e.band_drums) && label == "drums" {
+                    self.tracks_ui.editor = None;
+                }
+                let (tool, args, say, undo) = self.band_to_track_call(view, &label);
+                self.track_call(tool, args, say, undo);
+            }
+        }
+        ui.cursor().top() - top
     }
 
     /// The "+" tab's menu: an intro or an outro made from the song's parts, a part from Jam, or a new empty part.
@@ -1526,6 +1674,37 @@ enum SecAct {
     Rename(String, String),
     /// The new order, what to say and what Undo calls it.
     Order(Vec<String>, String, String),
+}
+
+const ROW_SEL: &str = "song-sel-row";
+const ROW_HIT: &str = "song-row-hit";
+const OFFER_KEY: &str = "band-track-offer";
+
+/// Selects a row of the Song tab (its name was clicked): "band:drums" or "track:<id>". Delete takes it out.
+pub(super) fn select_row(ctx: &egui::Context, key: &str) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(ROW_SEL), key.to_string());
+        d.insert_temp(egui::Id::new(ROW_HIT), true);
+    });
+}
+
+pub(super) fn row_selected(ctx: &egui::Context, key: &str) -> bool {
+    ctx.data(|d| d.get_temp::<String>(egui::Id::new(ROW_SEL))).is_some_and(|k| k == key)
+}
+
+/// Offers, in one line over the Song rows, to make a band row a track that can be edited note by note: for
+/// when the person tries something its band part cannot hold (the Editor can call this too).
+pub(crate) fn offer_band_track(ctx: &egui::Context, lane: &str) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(OFFER_KEY), lane.to_string()));
+}
+
+/// The name the person gave a band row ("Beat" for the drums), if any.
+fn lane_named(view: &View, lane: &str) -> Option<String> {
+    view.tracks.as_ref().and_then(|t| t.lane_names.get(lane)).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+fn band_remove_call(label: &str, title: &str) -> (&'static str, serde_json::Value, String, String) {
+    ("set_band_lane", json!({ "lane": label, "remove": true }), format!("Took {title} out of every part. Undo brings it back."), format!("removing {title}"))
 }
 
 /// A part's name, then shorter forms of it for a narrow tab: the first letters of its first word and
