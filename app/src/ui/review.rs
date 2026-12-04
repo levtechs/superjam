@@ -206,7 +206,8 @@ fn adds(n: &ReviewNode) -> bool {
 /// What the unticked lines take out of the song, in words ("2 parts and 1 track"), or "" when nothing.
 pub fn takes_out(nodes: &[ReviewNode], ticks: &BTreeMap<String, bool>) -> String {
     let on = |p: &str| ticks.get(p).copied().unwrap_or(true);
-    let (mut parts, mut tracks, mut echoes) = (0, 0, 0);
+    // "Parts" are the song's own sections to the person; a track's new notes in one part are "new playing".
+    let (mut parts, mut tracks, mut echoes, mut playing) = (0, 0, 0, 0);
     for n in nodes.iter().filter(|n| !on(&n.path) && adds(n)) {
         // Counted once, at the top of what comes out.
         if nodes.iter().any(|a| is_under(&n.path, &a.path) && !on(&a.path) && adds(a)) {
@@ -216,7 +217,8 @@ pub fn takes_out(nodes: &[ReviewNode], ticks: &BTreeMap<String, bool>) -> String
         match (kind, path_depth(&n.path)) {
             ("track", 0) => tracks += 1,
             ("bus", 0) => echoes += 1,
-            ("section", 0) | ("track", 1) => parts += 1,
+            ("section", 0) => parts += 1,
+            ("track", 1) | ("track", 2) => playing += 1,
             _ => {}
         }
     }
@@ -230,6 +232,9 @@ pub fn takes_out(nodes: &[ReviewNode], ticks: &BTreeMap<String, bool>) -> String
     }
     if echoes > 0 {
         out.push(word(echoes, "echo", "echoes"));
+    }
+    if playing > 0 {
+        out.push(if playing == 1 { "one track's new playing in one part".to_string() } else { format!("new playing in {playing} places") });
     }
     match out.len() {
         0 => String::new(),
@@ -302,7 +307,12 @@ mod tests {
         for p in ["track:Kick/drop-1", "track:Pad", "bus:Verb"] {
             ticks.insert(p.into(), false);
         }
-        assert_eq!(takes_out(&nodes, &ticks), "1 part, 1 track and 1 echo");
+        assert_eq!(takes_out(&nodes, &ticks), "1 track, 1 echo and one track's new playing in one part");
+        // A whole new part of the song is a part.
+        nodes.push(n("section:bridge", false));
+        nodes[4].adds = true;
+        ticks.insert("section:bridge".into(), false);
+        assert_eq!(takes_out(&nodes, &ticks), "1 part, 1 track, 1 echo and one track's new playing in one part");
     }
 
     #[test]
