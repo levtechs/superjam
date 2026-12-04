@@ -165,6 +165,13 @@ fn main() {
         None => {
             let s = session.unwrap_or_else(|| std::env::temp_dir().join(format!("superjam-drive-{}", std::process::id())));
             std::fs::create_dir_all(&s).unwrap();
+            // Its own data folder beside the pictures, so the person's project list and open
+            // project are never touched by a run.
+            if std::env::var_os("SJ_PROJECTS").is_none() {
+                let home = std::path::absolute(out.join("home")).unwrap();
+                std::fs::create_dir_all(&home).unwrap();
+                unsafe { std::env::set_var("SJ_PROJECTS", &home) };
+            }
             println!("session folder: {}\npictures go to: {}", s.display(), out.display());
             Some(s)
         }

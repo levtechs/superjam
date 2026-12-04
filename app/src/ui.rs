@@ -237,6 +237,8 @@ pub struct App {
     home_ui: home::Home,
     /// The person has been in a project this time (so "Back to …" means something).
     visited: bool,
+    /// The start page's lists, read from disk at most once a second rather than every frame.
+    home_lists: Option<(std::time::Instant, Vec<sj::session::Project>, Vec<sj::session::Project>)>,
 }
 
 impl App {
@@ -375,6 +377,7 @@ impl App {
             home: false,
             home_ui: home::Home::default(),
             visited: false,
+            home_lists: None,
             st: St {
                 project,
                 want_project: None,
@@ -546,12 +549,20 @@ impl App {
 
     /// The start page: new project, the open one, and every project as a card.
     fn home_page(&mut self, ui: &mut Ui) {
-        let (listed, unlisted) = sj::listing::split();
+        if self.home_lists.as_ref().is_none_or(|(at, ..)| at.elapsed().as_secs_f32() > 1.0) {
+            let (l, u) = sj::listing::split();
+            self.home_lists = Some((std::time::Instant::now(), l, u));
+        }
+        let (listed, unlisted) = self.home_lists.as_ref().map(|(_, l, u)| (l.clone(), u.clone())).unwrap_or_default();
         let current = self.st.project.clone();
         let back = if self.visited { Some(current.as_path()) } else { None };
         self.home_ui.open = Some(current.clone());
         let action = egui::CentralPanel::default().show(ui, |ui| self.home_ui.ui(ui, &listed, &unlisted, back)).inner;
         let ctx = ui.ctx().clone();
+        if action.is_some() {
+            // Anything done on the page may change the lists: read them again next frame.
+            self.home_lists = None;
+        }
         match action {
             Some(home::HomeAction::Back) => {
                 self.home = false;
@@ -620,6 +631,16 @@ impl App {
         let ctx = ui.ctx().clone();
         self.st.open_tabs = self.dock.iter_all_tabs().map(|(_, t)| t.clone()).collect();
         self.st.jam.learning = playit::open_section(&ctx);
+        // The start page is quiet: going there stops the sound, a start still waiting for the sounds
+        // included, and the project's shortcuts (Space, K, Undo...) do nothing while it shows.
+        if std::mem::take(&mut self.st.want_home) {
+            self.st.go_quiet();
+            self.home = true;
+        }
+        if self.home {
+            self.home_page(ui);
+            return;
+        }
         // Shortcuts work unless he is typing. A clicked button keeps egui's focus, so "is any widget
         // focused" would swallow K and Space after every click, and Space would press that button again:
         // take Space before any widget sees it.
@@ -663,16 +684,6 @@ impl App {
         }
         if let Some(tab) = self.st.want_panel.take() {
             self.open_panel(tab);
-        }
-        if std::mem::take(&mut self.st.want_home) {
-            if self.st.playing {
-                self.st.toggle_play();
-            }
-            self.home = true;
-        }
-        if self.home {
-            self.home_page(ui);
-            return;
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.st.toolbar(ui));
         if self.st.jam.replace_take.is_some() {
@@ -1274,6 +1285,15 @@ impl St {
         let _ = std::thread::Builder::new().name("superjam-tape-save".into()).spawn(move || {
             let _ = tx.send(write_tape(snap));
         });
+    }
+
+    /// Stops the sound and any start still waiting for the sounds to be ready.
+    pub fn go_quiet(&mut self) {
+        self.play_when_ready = false;
+        if self.playing {
+            self.playing = false;
+        }
+        let _ = self.remote.send(Msg::Play(false));
     }
 
     pub fn toggle_play(&mut self) {

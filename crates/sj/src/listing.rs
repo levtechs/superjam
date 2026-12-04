@@ -57,10 +57,10 @@ pub fn noted(dir: &Path) {
     if dir.extension().is_none_or(|e| e != "sj") || !dir.is_dir() || inside(dir) {
         return;
     }
-    let k = key(dir);
-    if k.starts_with(key(&std::env::temp_dir())) {
+    if scratch(dir) {
         return;
     }
+    let k = key(dir);
     let mut l = load();
     if l.listed.contains(&k) || l.unlisted.contains(&k) {
         return;
@@ -70,9 +70,17 @@ pub fn noted(dir: &Path) {
     save(&l);
 }
 
-/// The window opened this project: it is listed from now on.
+/// The window opened this project: it is listed from now on. Projects in the temporary folder
+/// (tests, scratch runs) are never listed.
 pub fn opened(dir: &Path) {
-    set_listed(dir, true);
+    if !scratch(dir) {
+        set_listed(dir, true);
+    }
+}
+
+/// A project in the temporary folder: a test's or a scratch run's, never the person's.
+fn scratch(dir: &Path) -> bool {
+    key(dir).starts_with(key(&std::env::temp_dir()))
 }
 
 /// Lists or unlists a project.
