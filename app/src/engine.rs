@@ -614,6 +614,24 @@ impl Core {
 pub struct Output {
     _stream: cpal::Stream,
     pub device: String,
+    /// The rate the device itself runs at. When it is not the engine's, the sound is converted on the way out.
+    pub device_rate: u32,
+    /// The engine, which the device's callback plays. Taken back (the callback then plays silence) to move the
+    /// sound to another device without stopping the song.
+    core: Arc<std::sync::Mutex<Option<Core>>>,
+}
+
+impl Output {
+    /// The engine, taken out of this output so it can play somewhere else; this output goes quiet.
+    pub fn take_core(&self) -> Option<Core> {
+        self.core.lock().ok()?.take()
+    }
+}
+
+/// The name of the output the Mac itself would use now.
+pub fn default_output_name() -> Option<String> {
+    use cpal::traits::HostTrait;
+    cpal::default_host().default_output_device().map(|d| device_name(&d))
 }
 
 /// Opens the default output at `rate` and plays `core` through it.
@@ -653,7 +671,23 @@ pub fn devices() -> Devices {
 }
 
 /// Opens the named output (or the Mac's own choice when `want` is `None` or is not there).
-pub fn open_output(mut core: Core, rate: u32, want: Option<&str>) -> anyhow::Result<Output> {
+pub fn open_output(core: Core, rate: u32, want: Option<&str>) -> anyhow::Result<Output> {
+    try_open_output(core, rate, want).map_err(|(_, e)| e)
+}
+
+/// Like `open_output`, but gives the engine back when no output could be opened.
+pub fn try_open_output(core: Core, rate: u32, want: Option<&str>) -> Result<Output, (Core, anyhow::Error)> {
+    let slot = Arc::new(std::sync::Mutex::new(Some(core)));
+    match open_into(slot.clone(), rate, want) {
+        Ok(o) => Ok(o),
+        Err(e) => match slot.lock().ok().and_then(|mut g| g.take()) {
+            Some(core) => Err((core, e)),
+            None => Err((new(rate).0, e)),
+        },
+    }
+}
+
+fn open_into(slot: Arc<std::sync::Mutex<Option<Core>>>, rate: u32, want: Option<&str>) -> anyhow::Result<Output> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
     let named = want.and_then(|w| host.output_devices().ok().and_then(|mut l| l.find(|d| device_name(d) == w)));
@@ -675,19 +709,60 @@ pub fn open_output(mut core: Core, rate: u32, want: Option<&str>) -> anyhow::Res
             pick = Some(c);
         }
     }
-    let Some(range) = pick else {
-        anyhow::bail!("the sound output '{device}' cannot run at {rate} Hz; set it to {rate} Hz in Audio MIDI Setup");
+    // A device that cannot run at the engine's rate (Bluetooth headphones are often fixed at 44100 Hz, or lower
+    // while their microphone is in use) is opened at the nearest rate it has, and the sound is converted on the way out.
+    let mut device_rate = rate;
+    let range = match pick {
+        Some(r) => r,
+        None => {
+            let mut best: Option<(u32, cpal::SupportedStreamConfigRange)> = None;
+            for c in dev.supported_output_configs()? {
+                if c.sample_format() != cpal::SampleFormat::F32 {
+                    continue;
+                }
+                let near = rate.clamp(rate_of(c.min_sample_rate()), rate_of(c.max_sample_rate()));
+                let better = match &best {
+                    None => true,
+                    Some((r, b)) => near.abs_diff(rate) < r.abs_diff(rate) || (near == *r && c.channels() == 2 && b.channels() != 2),
+                };
+                if better {
+                    best = Some((near, c));
+                }
+            }
+            let Some((near, r)) = best else {
+                anyhow::bail!("the sound output '{device}' takes sound in a form SuperJam cannot make");
+            };
+            device_rate = near;
+            r
+        }
     };
-    let cfg = small_buffer(with_rate(range, rate));
-    let channels = cfg.channels as usize;
-    let shared = core.shared.clone();
-    let lat = core.shared.clone();
+    let cfg = small_buffer(with_rate(range, device_rate));
+    let channels = (cfg.channels as usize).max(1);
+    let (shared, lat) = {
+        let g = slot.lock().map_err(|_| anyhow::anyhow!("the sound engine stopped"))?;
+        let c = g.as_ref().ok_or_else(|| anyhow::anyhow!("the sound engine is playing elsewhere"))?;
+        (c.shared.clone(), c.shared.clone())
+    };
+    let core = slot.clone();
+    let mut convert = (device_rate != rate).then(|| OutResampler::new(rate, device_rate, channels));
     let stream = dev.build_output_stream(
         cfg,
         move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
             let t = info.timestamp();
             lat.out_latency_us.store(t.playback.duration_since(t.callback).as_micros().min(u32::MAX as u128) as u32, Relaxed);
-            core.fill(data, channels)
+            // Only the window takes the lock, and only to move the engine to another output: never wait for it here.
+            let Ok(mut g) = core.try_lock() else {
+                data.fill(0.0);
+                return;
+            };
+            let Some(core) = g.as_mut() else {
+                data.fill(0.0);
+                return;
+            };
+            match convert.as_mut() {
+                None => core.fill(data, channels),
+                Some(c) => c.fill(core, data),
+            }
         },
         move |_| {
             shared.xruns.fetch_add(1, Relaxed);
@@ -695,7 +770,89 @@ pub fn open_output(mut core: Core, rate: u32, want: Option<&str>) -> anyhow::Res
         None,
     )?;
     stream.play()?;
-    Ok(Output { _stream: stream, device })
+    Ok(Output { _stream: stream, device, device_rate, core: slot })
+}
+
+/// Converts the engine's sound to an output that runs at another rate, pulling the engine's frames as they are
+/// needed, with the same four-point curve as `Resampler`. It adds about two samples of delay plus at most one chunk.
+pub struct OutResampler {
+    /// Engine frames per device frame.
+    step: f64,
+    pos: f64,
+    channels: usize,
+    /// The last four engine frames of each channel.
+    hist: Vec<[f32; 4]>,
+    /// Engine frames made but not used yet, interleaved like the device's.
+    buf: Vec<f32>,
+    at: usize,
+    have: usize,
+}
+
+impl OutResampler {
+    pub fn new(from: u32, to: u32, channels: usize) -> OutResampler {
+        let channels = channels.max(1);
+        OutResampler { step: from.max(1) as f64 / to.max(1) as f64, pos: 0.0, channels, hist: vec![[0.0; 4]; channels], buf: vec![0.0; 256 * channels], at: 0, have: 0 }
+    }
+
+    /// Fills `out` (interleaved, `channels` per frame) at the device's rate, asking `core` for engine frames.
+    pub fn fill(&mut self, core: &mut Core, out: &mut [f32]) {
+        let ch = self.channels;
+        self.fill_with(out, |buf| core.fill(buf, ch));
+    }
+
+    fn fill_with(&mut self, out: &mut [f32], mut make: impl FnMut(&mut [f32])) {
+        let ch = self.channels;
+        for frame in out.chunks_mut(ch) {
+            while self.pos >= 1.0 {
+                if self.at >= self.have {
+                    make(&mut self.buf);
+                    self.have = self.buf.len() / ch;
+                    self.at = 0;
+                }
+                for (c, h) in self.hist.iter_mut().enumerate() {
+                    *h = [h[1], h[2], h[3], self.buf[self.at * ch + c]];
+                }
+                self.at += 1;
+                self.pos -= 1.0;
+            }
+            let t = self.pos as f32;
+            for (o, h) in frame.iter_mut().zip(&self.hist) {
+                let [y0, y1, y2, y3] = *h;
+                let c1 = 0.5 * (y2 - y0);
+                let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                *o = ((c3 * t + c2) * t + c1) * t + y1;
+            }
+            self.pos += self.step;
+        }
+    }
+}
+
+#[cfg(test)]
+mod out_resampler_tests {
+    use super::OutResampler;
+
+    /// A 1 kHz tone made at 48000 Hz comes out at 44100 Hz still at 1 kHz and at the same level.
+    #[test]
+    fn a_tone_keeps_its_pitch_and_level_at_another_rate() {
+        let mut r = OutResampler::new(48000, 44100, 2);
+        let mut n = 0usize;
+        let mut out = vec![0.0f32; 44100 * 2];
+        r.fill_with(&mut out, |buf| {
+            for f in buf.chunks_mut(2) {
+                let x = (2.0 * std::f64::consts::PI * 1000.0 * n as f64 / 48000.0).sin() as f32;
+                f[0] = x;
+                f[1] = x;
+                n += 1;
+            }
+        });
+        let l: Vec<f32> = out.chunks(2).map(|f| f[0]).collect();
+        let ups = l.windows(2).skip(100).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        let want = 1000.0 * (l.len() - 101) as f64 / 44100.0;
+        assert!((ups as f64 - want).abs() <= 1.0, "{ups} cycles, want {want:.1}");
+        let peak = l[100..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!((peak - 1.0).abs() < 0.01, "peak {peak}");
+    }
 }
 
 /// A live input. Dropping it stops listening.

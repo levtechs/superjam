@@ -1759,12 +1759,11 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
         kept: Vec<Option<(Posted, Vec<String>)>>,
         notes: Vec<Vec<String>>,
         /// Made but not yet added: tracks go into the mix in their order, so the sum is the same every time.
-        waiting: BTreeMap<usize, Posted>,
+        waiting: BTreeMap<usize, Option<Posted>>,
         added: usize,
-        err: Option<anyhow::Error>,
         live: Vec<Option<render::mix::FreeStem>>,
     }
-    let sum = Mutex::new(Sum { master: empty(), inputs: song.buses.iter().map(|_| None).collect(), kept: song.tracks.iter().map(|_| None).collect(), notes: song.tracks.iter().map(|_| Vec::new()).collect(), waiting: BTreeMap::new(), added: 0, err: None, live: song.tracks.iter().map(|_| None).collect() });
+    let sum = Mutex::new(Sum { master: empty(), inputs: song.buses.iter().map(|_| None).collect(), kept: song.tracks.iter().map(|_| None).collect(), notes: song.tracks.iter().map(|_| Vec::new()).collect(), waiting: BTreeMap::new(), added: 0, live: song.tracks.iter().map(|_| None).collect() });
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for _ in 0..TRACKS_AT_ONCE.min(song.tracks.len()) {
@@ -1772,11 +1771,23 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
             sc.spawn(move || loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(t) = song.tracks.get(i) else { break };
-                if sum.lock().unwrap().err.is_some() {
-                    break;
-                }
                 let mut notes = Vec::new();
-                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_track(t, ctx, &mut notes)));
+                let mut made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_track(t, ctx, &mut notes)));
+                // A track whose blocks cannot be loaded still plays, without them.
+                if !matches!(made, Ok(Ok(_))) && !t.fx.is_empty() {
+                    let why = match &made {
+                        Ok(Err(e)) => format!("{e:#}"),
+                        _ => "making its sound failed".to_string(),
+                    };
+                    let bare = Track { fx: Vec::new(), ..t.clone() };
+                    let mut bare_notes = Vec::new();
+                    let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_track(&bare, ctx, &mut bare_notes)));
+                    if matches!(again, Ok(Ok(_))) {
+                        notes = bare_notes;
+                        notes.push(format!("plays without its effects: {why}"));
+                        made = again;
+                    }
+                }
                 // Handed over here, outside the lock, so the tracks being made at once are measured side by side.
                 if let (Some(f), Ok(Ok((s, w)))) = (each, &made) {
                     f(t, s, w);
@@ -1788,23 +1799,26 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
                 };
                 let mut g = sum.lock().unwrap();
                 g.live[i] = packed;
+                // One track that cannot play (a missing instrument or file) plays nothing and says why; the
+                // others still play.
                 let got = match made {
-                    Ok(Ok(x)) => x,
+                    Ok(Ok(x)) => Some(x),
                     Ok(Err(e)) => {
-                        g.err.get_or_insert(e);
-                        break;
+                        notes.push(format!("plays nothing: {e:#}"));
+                        None
                     }
                     Err(_) => {
-                        g.err.get_or_insert(anyhow!("a track render panicked"));
-                        break;
+                        notes.push("plays nothing: making its sound failed".to_string());
+                        None
                     }
                 };
                 g.notes[i].append(&mut notes);
                 g.waiting.insert(i, got);
                 loop {
                     let at = g.added;
-                    let Some((s, w)) = g.waiting.remove(&at) else { break };
+                    let Some(got) = g.waiting.remove(&at) else { break };
                     g.added += 1;
+                    let Some((s, w)) = got else { continue };
                     let t = &song.tracks[at];
                     let mut notes = Vec::new();
                 if !(t.mute || (any_solo && !t.solo)) {
@@ -1832,11 +1846,8 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
             });
         }
     });
-    let Sum { mut master, mut inputs, kept, notes: by_track, err, live: track_live, .. } = sum.into_inner().unwrap();
+    let Sum { mut master, mut inputs, kept, notes: by_track, live: track_live, .. } = sum.into_inner().unwrap();
     let mut live_stems: Vec<render::mix::FreeStem> = track_live.into_iter().flatten().collect();
-    if let Some(e) = err {
-        return Err(e);
-    }
     lap.at("each track");
     let mut tracks = Vec::new();
     let mut sounding = Vec::new();

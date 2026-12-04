@@ -370,14 +370,18 @@ impl St {
         egui::containers::menu::MenuButton::new("+ Track").config(stay).ui(ui, |ui| {
             ui.set_min_width(260.0);
             ui.label(RichText::new("A new track, empty: write its notes or have your agent fill it.").weak().small());
-            let r = ui.add(egui::TextEdit::singleline(&mut self.tracks_ui.add_name).hint_text("its name, like Pad or Shaker").desired_width(240.0));
-            let name = self.tracks_ui.add_name.trim().to_string();
-            let taken = tv.is_some_and(|t| t.tracks.iter().any(|x| x.name.eq_ignore_ascii_case(&name)));
+            // With no name typed it is called "Track 1" (or the next free number); the name can be changed later.
+            let names: Vec<String> = tv.map(|t| t.tracks.iter().map(|x| x.name.clone()).collect()).unwrap_or_default();
+            let fallback = default_track_name(&names);
+            let r = ui.add(egui::TextEdit::singleline(&mut self.tracks_ui.add_name).hint_text(format!("{fallback}, or a name like Pad")).desired_width(240.0));
+            let typed = self.tracks_ui.add_name.trim().to_string();
+            let name = if typed.is_empty() { fallback } else { typed };
+            let taken = names.iter().any(|x| x.eq_ignore_ascii_case(&name));
             if taken {
                 ui.label(RichText::new("There is already a track with that name.").color(crate::widgets::BAD).small());
             }
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.add_enabled(!name.is_empty() && !taken, egui::Button::new("Add the track")).clicked() || (enter && !name.is_empty() && !taken) {
+            if ui.add_enabled(!taken, egui::Button::new("Add the track")).clicked() || (enter && !taken) {
                 // Its sound is picked in the Editor, which opens on it next.
                 self.track_call("add_track", json!({ "name": name }), format!("Added the track {name}. Pick its sound in the Editor, then click to write a note."), format!("adding the track {name}"));
                 self.tracks_ui.open_new = Some(name.clone());
@@ -440,8 +444,19 @@ impl St {
         let quiet = t.mute || (soloing && !t.solo);
         p.rect_filled(egui::Rect::from_min_size(label.min + vec2(2.0, 4.0), vec2(4.0, row_h - 8.0)), 1.0, colour);
         let name_r = egui::Rect::from_min_max(label.min + vec2(10.0, 0.0), egui::pos2(label.right() - 44.0, label.bottom()));
-        p.with_clip_rect(name_r).text(name_r.left_center(), egui::Align2::LEFT_CENTER, &t.name, egui::FontId::proportional(11.5), if quiet { v.weak_text_color() } else { colour });
-        let tip = format!("{}: {}{}. Right-click for its sound, name, colour and place; double-click a part to write its notes.", t.name, tv.sound_label(&t.sound), if t.role.is_empty() { String::new() } else { format!(", plays the {}", t.role) });
+        // What the last play of the whole song found wrong with this track (a sound that is missing, ...).
+        let trouble = track_trouble(&view.track_notes, &t.name);
+        let mut name_txt = t.name.clone();
+        let mut name_col = if quiet { v.weak_text_color() } else { colour };
+        if let Some((silent, _)) = &trouble {
+            name_txt = if *silent { format!("! {}  no sound", t.name) } else { format!("! {}", t.name) };
+            name_col = v.warn_fg_color;
+        }
+        p.with_clip_rect(name_r).text(name_r.left_center(), egui::Align2::LEFT_CENTER, &name_txt, egui::FontId::proportional(11.5), name_col);
+        let mut tip = format!("{}: {}{}. Right-click for its sound, name, colour and place; double-click a part to write its notes.", t.name, tv.sound_label(&t.sound), if t.role.is_empty() { String::new() } else { format!(", plays the {}", t.role) });
+        if let Some((_, words)) = &trouble {
+            tip = format!("{words}\n\n{tip}");
+        }
         let name_resp = ui.interact(name_r, ui.id().with(("track-name", &t.id)), egui::Sense::click()).on_hover_text(tip);
         let row_key = format!("track:{}", t.id);
         if name_resp.clicked() {
@@ -977,5 +992,66 @@ impl St {
         if let Some((r, what)) = go {
             self.track_call("undo_song", json!({ "rev": r }), format!("The song is back to how it was after: {what}. The other versions are still under Versions."), "going to another version");
         }
+    }
+}
+
+/// The name a new track gets when none is typed: "Track 1", or the first number no track has.
+pub(super) fn default_track_name(have: &[String]) -> String {
+    (1..).map(|k| format!("Track {k}")).find(|n| !have.iter().any(|x| x.eq_ignore_ascii_case(n))).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod default_name_tests {
+    #[test]
+    fn a_track_with_no_name_gets_the_next_number() {
+        assert_eq!(super::default_track_name(&[]), "Track 1");
+        assert_eq!(super::default_track_name(&["track 1".into(), "Pad".into()]), "Track 2");
+    }
+}
+
+/// What the last whole-song play said about the track `name`, in plain words, and whether it left the track
+/// silent. The lines read "Talkbox: no instrument 'custom:talkbox-2' in this project. ...".
+pub(crate) fn track_trouble<'a>(lines: &'a [String], name: &str) -> Option<(bool, String)> {
+    // "Name: what" for one track; "the song's tracks could not be played: the track 'Name': what" when that
+    // track stopped the song's tracks from playing at all.
+    let about = |l: &'a String| -> Option<&'a str> {
+        if let Some(i) = l.find("the track '") {
+            let rest = &l[i + "the track '".len()..];
+            let (n, m) = rest.split_once("': ")?;
+            return (n == name).then_some(m);
+        }
+        l.split_once(": ").filter(|(n, _)| *n == name).map(|(_, m)| m)
+    };
+    let said: Vec<&str> = lines.iter().filter_map(about).collect();
+    let first = *said.first()?;
+    let silent = said.iter().any(|m| m.starts_with("no instrument") || m.contains("could not be played") || m.contains("no sound file"));
+    let all = lines.iter().any(|l| l.contains("could not be played") && l.contains(&format!("the track '{name}'")));
+    let words = if all {
+        let why = if first.starts_with("no instrument") { "the instrument it was made for is not in this project" } else { first.trim_end_matches('.') };
+        format!("None of the song's own tracks play, because of {name}: {why}. Pick another sound for {name} (right-click its name), or ask your agent to fix it.")
+    } else if said.iter().any(|m| m.starts_with("no instrument")) {
+        format!("{name} plays no sound: the instrument it was made for is not in this project. Pick another sound for it (right-click its name), or ask your agent to make the instrument.")
+    } else if silent {
+        format!("{name} plays no sound: {first}.")
+    } else {
+        let more = if said.len() > 1 { format!(" (and {} more)", said.len() - 1) } else { String::new() };
+        format!("About {name}: {}{more}.", first.trim_end_matches('.'))
+    };
+    Some((silent, words))
+}
+
+#[cfg(test)]
+mod trouble_tests {
+    #[test]
+    fn a_missing_instrument_marks_its_track_silent() {
+        let lines = vec!["Talkbox: no instrument 'custom:talkbox-2' in this project. Project instruments: a, b".to_string(), "Pad: only a synth glides from one note to the next (the glide is left out)".to_string()];
+        let (silent, words) = super::track_trouble(&lines, "Talkbox").unwrap();
+        assert!(silent && words.starts_with("Talkbox plays no sound") && !words.contains("custom:"));
+        let (silent, words) = super::track_trouble(&lines, "Pad").unwrap();
+        assert!(!silent && words.contains("glide"));
+        assert!(super::track_trouble(&lines, "Bass").is_none());
+        let whole = vec!["the song's tracks could not be played: the track 'Talkbox': no instrument 'custom:talkbox-2' in this project. Project instruments: x".to_string()];
+        assert!(super::track_trouble(&whole, "Talkbox").is_some_and(|(s, _)| s));
+        assert!(super::track_trouble(&whole, "the song's tracks could not be played").is_none());
     }
 }

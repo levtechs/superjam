@@ -756,6 +756,9 @@ impl St {
     /// Option+swipe up and down (or Option+pinch) to make the rows taller or shorter.
     pub(super) fn song_rows(&mut self, ui: &mut Ui, view: &View, song: &SongView, only: Option<&str>, max_h: f32) {
         self.seek_again(ui.ctx());
+        if only.is_none() {
+            self.say_silent_track(ui.ctx(), view);
+        }
         let max_h = if only.is_none() { max_h - self.band_track_offer(ui, view, song) } else { max_h };
         // No taller than what is in sight: a short panel cuts the list off, and a row "scrolled into sight"
         // and "+ Track" would then sit below the panel's edge.
@@ -1502,6 +1505,19 @@ impl St {
         } else {
             self.say(format!("{name} has no {label} part yet: click + Add a part below and pick {}.", cap_first(label)), false);
         }
+    }
+
+    /// Once a project is open and the whole song has been played through, a track that plays nothing is said
+    /// in the status line (once for each project and trouble); its row keeps the mark and the words on hover.
+    fn say_silent_track(&mut self, ctx: &egui::Context, view: &View) {
+        let Some(tv) = view.tracks.as_ref() else { return };
+        let Some(words) = tv.tracks.iter().filter_map(|t| super::tracks::track_trouble(&view.track_notes, &t.name)).find(|(silent, _)| *silent).map(|(_, w)| w) else { return };
+        let key = egui::Id::new(("silent-said", self.project.clone(), words.clone()));
+        if ctx.data(|d| d.get_temp::<bool>(key)).is_some() || self.busy() {
+            return;
+        }
+        ctx.data_mut(|d| d.insert_temp(key, true));
+        self.say(words, false);
     }
 
     /// Makes a band row a track: the call, its words and its Undo label. The track takes the row's name, or

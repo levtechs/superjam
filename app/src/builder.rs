@@ -571,6 +571,9 @@ pub struct View {
     pub practice_style: Option<String>,
     /// The drums of the looping section, for the Drums panel.
     pub drums: Option<std::sync::Arc<crate::ui::drums::DrumsView>>,
+    /// Why a track plays nothing or less than written, one line each ("Talkbox: no instrument 'custom:talkbox-2'
+    /// in this project"), from the last whole-song render.
+    pub track_notes: Arc<Vec<String>>,
 }
 
 impl View {
@@ -648,7 +651,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: Vec::new(), prebuild: None, prebuilt_for: None, want_before: None, before: false, before_song: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: Vec::new(), prebuild: None, prebuilt_for: None, want_before: None, before: false, before_song: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.load_history();
         b.run(job_rx);
     })?;
@@ -710,7 +713,9 @@ struct Builder {
     said: String,
     whole: bool,
     /// When the song and the ideas were last written.
-    stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
+    /// When the song, the ideas, the draft record and the kept-theirs notes were last written: an agent's re-send
+    /// that the guard kept out entirely writes only the notes, and the draft card still has to say so.
+    stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
     /// What Undo can take back, newest last, each with its name; and what Redo can bring back.
     undos: Vec<Undoable>,
     redos: Vec<Redoable>,
@@ -1472,7 +1477,7 @@ impl Builder {
             Err(e) => return self.problem(format!("could not read the session: {e:#}")),
         };
         let dir = self.ctx.session.dir.clone();
-        let stamp = (mtime(&song::store::current_path(&dir)), mtime(&dir.join("ideas.json")), mtime(&song::draft::path(&dir)));
+        let stamp = (mtime(&song::store::current_path(&dir)), mtime(&dir.join("ideas.json")), mtime(&song::draft::path(&dir)), mtime(&song::draft::kept_path(&dir)));
         if self.rev == Some(st.rev) && stamp == self.stamp {
             return;
         }
@@ -1527,7 +1532,8 @@ impl Builder {
                 // decision again (it does not quietly keep the agent's version).
                 match rejected_draft(&now.note).filter(|&(draft, _)| draft == parent) {
                     Some((_, accepted)) => {
-                        let rec = serde_json::to_string(&song::draft::Accepted { rev: accepted, by: None }).ok();
+                        let by = song::draft::load(&self.ctx.session.dir).and_then(|a| a.by);
+                        let rec = serde_json::to_string(&song::draft::Accepted { rev: accepted, by }).ok();
                         self.record("your \"Don't keep\" (from before you opened it): the agent's changes wait for you to choose again".to_string(), None, Step::Song { before: parent, draft: Some(rec) });
                     }
                     None => self.record(label, None, Step::Song { before: parent, draft: None }),
@@ -2542,6 +2548,7 @@ impl Builder {
             practice_style: st.loop_cfg.style.clone(),
             tracks: crate::ui::tracks::view_for(&mut self.ctx, song, song_draft.is_some()),
             song_draft,
+            track_notes: self.whole_loops.first().map(|w| w.3.clone()).unwrap_or_default(),
             hearing_before: self.before,
             // The selected part's drums, else the first part in the order that has a drummer.
             drums: crate::ui::drums::view_for(
@@ -3200,7 +3207,7 @@ mod failed_call_tests {
 /// What the whole song's sound is made from: its version, and for a song with tracks the files those read
 /// (the library, samples, blocks), so editing one of them makes the sound again.
 /// A whole song's sound: (its whole_key, the loops, the song's own tracks and buses one by one).
-type Whole = (u64, Arc<Loops>, Arc<Vec<render::mix::FreeStem>>);
+type Whole = (u64, Arc<Loops>, Arc<Vec<render::mix::FreeStem>>, Arc<Vec<String>>);
 
 /// Renders the whole song: the band through `stems` (the window's cache of band parts), the song's own tracks
 /// through the shared piece caches.
@@ -3213,11 +3220,16 @@ fn make_whole(song: &song::Song, stems: &mut song::render::StemCache, dir: &std:
     // The song's own tracks, mixed to one stereo stem the mixer adds to the master (none for a song without).
     let d = dir.to_path_buf();
     let resolve = move |id: &str| sj::song_tools::track_block(&d, id);
-    let mut free = Vec::new();
+    let (mut free, mut notes) = (Vec::new(), Vec::new());
     match song::render::add_tracks_live(song, &perf, &mut tracks, Some(&resolve)) {
-        Ok(f) => free = f.map(|f| f.live).unwrap_or_default(),
+        Ok(Some(f)) => {
+            notes = f.notes;
+            free = f.live;
+        }
+        Ok(None) => {}
         Err(e) => {
             eprintln!("the song's tracks could not be rendered: {e:#}");
+            notes.push(format!("the song's tracks could not be played: {e:#}"));
             tracks.truncate(render::sources::SOURCES.len());
         }
     }
@@ -3227,7 +3239,7 @@ fn make_whole(song: &song::Song, stems: &mut song::render::StemCache, dir: &std:
     let first = perf.placed.first().context("the song has no sections in its order")?;
     let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
     let l = Arc::new(Loops { rate: render::RATE, frames: tracks.iter().map(|t| t.l.len()).max().unwrap_or(0), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
-    Ok((wk, l, Arc::new(free)))
+    Ok((wk, l, Arc::new(free), Arc::new(notes)))
 }
 
 fn whole_key(song: &song::Song) -> u64 {

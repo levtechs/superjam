@@ -730,3 +730,15 @@ fn audition_plays_one_note_at_the_tracks_level() {
     assert!(peak(&quiet.l) < peak(&loud.l) * 0.4);
     assert!(quiet.l.last().unwrap().abs() < 1e-3);
 }
+
+#[test]
+fn a_track_that_cannot_play_does_not_silence_the_others() {
+    let d = tmp("missing-sound");
+    wav(&d.join("dc.wav"), &vec![0.3; 2 * R as usize]);
+    let mut s = song(&d, 1);
+    s.tracks.push(track("ok", "", vec![Clip::Audio(audio("c", "dc.wav"))]));
+    s.tracks.push(track("gone", "custom:nowhere", vec![notes("n", vec![note(0, 960, Key::Pitch(60), 100)])]));
+    let m = mix(&s);
+    assert!((m.stereo.l[R as usize] - 0.3).abs() < 1e-6, "the track that can play is heard");
+    assert!(m.notes.iter().any(|n| n.starts_with("gone: plays nothing")), "the other one says why: {:?}", m.notes);
+}

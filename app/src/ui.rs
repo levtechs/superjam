@@ -100,6 +100,9 @@ pub struct St {
     output: Option<Output>,
     /// The engine itself when no sound card is open.
     manual: Option<Core>,
+    /// When the Mac's own choice of output was last looked at, and what it was then.
+    out_check: Instant,
+    out_seen: Option<String>,
     scratch: Vec<f32>,
     input: Option<Input>,
     pub view: Option<View>,
@@ -291,13 +294,11 @@ impl App {
         let (mut core, remote) = engine::new(rate);
         let restored = restore_tape(&project, &mut core, rate);
         let (output, manual, audio_note) = if opts.audio {
-            match engine::open_output(core, rate, crate::settings::load().output.as_deref()) {
+            match engine::try_open_output(core, rate, crate::settings::load().output.as_deref()) {
                 Ok(o) => (Some(o), None, None),
-                Err(e) => {
-                    // The engine went into the failed stream; start a fresh
-                    // one that the window drives so everything else works.
-                    return Self::silent(ctx, opts, format!("No sound: {e:#}"));
-                }
+                // The window drives the engine itself so everything else works; the output is tried again
+                // when the Mac's choice of output changes.
+                Err((core, e)) => (None, Some(core), Some(format!("No sound: {e:#}"))),
             }
         } else {
             (None, Some(core), None)
@@ -402,6 +403,8 @@ impl App {
     fn assemble_inner(builder: Handle, remote: Remote, output: Option<Output>, manual: Option<Core>, audio_note: Option<String>, project: PathBuf, audio: bool) -> Self {
         // The project the window has open is the person's: it goes under Recent.
         sj::listing::opened(&project);
+        // A window that could not open its output tries again only once the Mac's choice changes.
+        let out_seen = output.as_ref().map(|o| o.device.clone()).or_else(|| if audio { engine::default_output_name() } else { None });
         Self {
             dock: layout(crate::settings::load().layout.as_deref().unwrap_or("default")),
             audio,
@@ -421,6 +424,8 @@ impl App {
                 builder,
                 remote,
                 output,
+                out_seen,
+                out_check: Instant::now(),
                 manual,
                 scratch: vec![0.0; 2 * 4800],
                 input: None,
@@ -854,6 +859,10 @@ impl App {
         } else if self.st.busy > 0 || !self.st.edits.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        if self.audio {
+            self.st.follow_output();
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
         if let Some(dir) = self.st.want_project.take() {
             self.open_project(&ctx, dir);
         }
@@ -1243,8 +1252,11 @@ impl St {
             let asked = self.undo_asked.is_some_and(|t| t.elapsed().as_secs_f32() < 15.0);
             if !asked {
                 self.undo_asked = Some(std::time::Instant::now());
+                // Name the change: "(Drums became a band row again)", "(your "Don't keep")".
+                let w = what.replace(" (from before you opened it)", "");
+                let w = w.split_once(": ").map(|(a, _)| a.to_string()).unwrap_or(w);
                 self.undo = Some((what, then_loop));
-                self.say("Undo now would take back the last change from before you opened this project. Press Undo again to do that.", false);
+                self.say(format!("Press Undo again to take back the last change from before you opened this project ({}).", w.trim_end_matches('.')), false);
                 return;
             }
         }
@@ -1899,6 +1911,45 @@ impl St {
         engine::round_trip_s(self.remote.shared.out_latency_us.load(std::sync::atomic::Ordering::Relaxed), input.latency_us.load(std::sync::atomic::Ordering::Relaxed), self.remote.rate)
     }
 
+    /// When SuperJam plays on the Mac's choice of output and the Mac switches (headphones plugged in, AirPods
+    /// connected), the sound moves there without stopping the song; an output that could not open is tried again
+    /// once the Mac's choice changes. An output picked in the Sound menu stays.
+    fn follow_output(&mut self) {
+        if self.out_check.elapsed() < Duration::from_millis(1500) {
+            return;
+        }
+        self.out_check = Instant::now();
+        if self.output.is_some() && self.settings.output.is_some() {
+            return;
+        }
+        let Some(now) = engine::default_output_name() else { return };
+        if self.out_seen.as_deref() == Some(now.as_str()) {
+            return;
+        }
+        self.out_seen = Some(now.clone());
+        if self.output.as_ref().is_some_and(|o| o.device == now) {
+            return;
+        }
+        let core = match &self.output {
+            Some(o) => o.take_core(),
+            None => self.manual.take(),
+        };
+        let Some(core) = core else { return };
+        self.output = None;
+        match engine::try_open_output(core, render::RATE, self.settings.output.as_deref()) {
+            Ok(o) => {
+                let to = o.device.clone();
+                self.output = Some(o);
+                self.say(format!("The sound now plays on {to}."), false);
+            }
+            Err((core, e)) => {
+                self.manual = Some(core);
+                self.last = Instant::now();
+                self.say(format!("No sound: {e:#}"), true);
+            }
+        }
+    }
+
     fn sound_menu(&mut self, ui: &mut Ui) {
         let delay_note = self.measured_round_trip().map(|rt| {
             format!("What you play reaches SuperJam {:.0} ms after you hear the beat (as the sound card reports it). Kept takes are moved back by that much, so they sit where you played them.", rt * 1000.0)
@@ -2427,9 +2478,10 @@ impl St {
                         let c = if self.status_bad { BAD } else { ui.visuals().text_color() };
                         ui.add(egui::Label::new(RichText::new(&self.status).color(c)).truncate()).on_hover_text(&self.status);
                     } else {
-                        // The Jam hint belongs with the Jam panel or an empty project; a song of tracks gets a quiet line.
-                        let tracks = self.view.as_ref().and_then(|v| v.tracks.as_ref()).is_some_and(|t| !t.tracks.is_empty());
-                        if self.jam_front || !tracks {
+                        // The Jam hint belongs with the Jam panel or an empty project; a song (band parts or tracks)
+                        // gets a quiet line.
+                        let song = self.view.as_ref().is_some_and(|v| v.song.is_some() || v.tracks.as_ref().is_some_and(|t| !t.tracks.is_empty()));
+                        if self.jam_front || !song {
                             ui.label(RichText::new("Play something and press K to keep it. Your agent can do anything here too: just ask it.").weak());
                         }
                     }

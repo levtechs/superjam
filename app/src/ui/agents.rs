@@ -50,6 +50,11 @@ impl St {
                 ui.add(egui::Label::new(RichText::new(format!("Your own changes stayed: {list}. {who}'s version of those was not used.")).color(DRAFT)).wrap())
                     .on_hover_text("You changed these yourself, so the agent's new version did not replace them. Ask your agent to redo them if you want its version.");
             }
+            // Parts he left out of an earlier draft that the agent sent again: they stayed out; say so.
+            if let Some(text) = left_out_line(&who, &d.left_out_again) {
+                ui.add(egui::Label::new(RichText::new(text).color(DRAFT)).wrap())
+                    .on_hover_text("You left these out when you chose what to keep, so the agent's new version of them was not used. Ask your agent for them if you want them after all.");
+            }
             ui.add_space(2.0);
             let before = self.view.as_ref().is_some_and(|v| v.hearing_before);
             // From two bars before the first part that changed, so the comparison comes at once.
@@ -113,7 +118,10 @@ impl St {
             }
             // Parts in different keys: said here as plain information, not as a one-click retune over a song he
             // has not kept yet (the Song tab offers that once the song is his).
-            if let Some(text) = self.view.as_ref().and_then(|v| draft_keys(v)).filter(|_| !listing) {
+            // Only on a draft that changes notes, chords or keys: a level-only change has nothing to do with keys.
+            let review = self.view.as_ref().and_then(|v| v.tracks.as_ref()).and_then(|t| t.review.clone());
+            let musical = touches_notes(&d.changes, review.as_deref());
+            if let Some(text) = self.view.as_ref().and_then(|v| draft_keys(v)).filter(|_| !listing && musical) {
                 ui.add(egui::Label::new(RichText::new(text).color(DRAFT).small()).wrap())
                     .on_hover_text("Your agent may have meant it (a key change between parts) or not. Ask it, or keep the song and the Song tab offers to move a part.");
             }
@@ -183,7 +191,8 @@ impl St {
             }
             // One line each, newest first: who, what (cut to fit; all of it on hover), when.
             let who_w = (ui.available_width() * 0.14).clamp(36.0, 80.0);
-            let lines: Vec<&crate::builder::LogLine> = self.activity.iter().filter(|l| show || !l.bad).collect();
+            let kinds = fold_kinds(self.activity.iter().filter(|l| show || !l.bad));
+            let lines: Vec<&crate::builder::LogLine> = kinds.iter().collect();
             for item in fold_repeats(&lines) {
                 let l = match item {
                     Fold::Line(l) => l,
@@ -252,7 +261,70 @@ fn fold_repeats<'a>(lines: &[&'a crate::builder::LogLine]) -> Vec<Fold<'a>> {
     out
 }
 
-/// A path from the edit ledger in plain words: "track:Kick/drop-1" is "Kick in Drop 1".
+/// A log line with what names one thing taken out ("moved the slider of \"Mix Glue\"" is `moved the slider of ""`)
+/// and the names it held: lines with the same shape are the same kind of action.
+fn shape_of(text: &str) -> (String, Vec<String>) {
+    let mut shape = String::new();
+    let mut names = vec![];
+    let mut parts = text.split('"');
+    shape.push_str(parts.next().unwrap_or(""));
+    while let (Some(name), rest) = (parts.next(), parts.next()) {
+        names.push(name.to_string());
+        shape.push_str("\"\"");
+        shape.push_str(rest.unwrap_or(""));
+    }
+    let shape = shape.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+    (shape, names)
+}
+
+/// Runs of the same kind of action by the same one, differing only in the block or the value, as one line:
+/// "moved the slider of Mix Glue, Keys Spread and Drum Smash, 12 times".
+fn fold_kinds<'a>(lines: impl Iterator<Item = &'a crate::builder::LogLine>) -> Vec<crate::builder::LogLine> {
+    let lines: Vec<&crate::builder::LogLine> = lines.collect();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let (shape, _) = shape_of(&lines[i].text);
+        let run = lines[i..].iter().take_while(|l| l.by == lines[i].by && l.bad == lines[i].bad && shape_of(&l.text).0 == shape).count();
+        let first = lines[i];
+        let mut names: Vec<String> = vec![];
+        for l in &lines[i..i + run] {
+            for n in shape_of(&l.text).1 {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        // Two lines alike stay as they are; from three on (or the same thing twice) they become one.
+        let text = if run >= 3 || (run == 2 && lines[i].text == lines[i + 1].text) {
+            let quoted = first.text.split('"').count() == 3;
+            if quoted {
+                let mut bits = first.text.splitn(3, '"');
+                let (before, after) = (bits.next().unwrap_or("").trim_end(), bits.nth(1).unwrap_or(""));
+                let more = names.len().saturating_sub(4);
+                let shown: Vec<String> = names.iter().take(4).cloned().collect();
+                let list = match shown.as_slice() {
+                    [one] => one.clone(),
+                    [rest @ .., last] if more == 0 => format!("{} and {last}", rest.join(", ")),
+                    all => format!("{} and {more} more", all.join(", ")),
+                };
+                format!("{before} {list}{after}, {run} times")
+            } else {
+                format!("{}, {run} times", first.text)
+            }
+        } else {
+            out.extend(lines[i..i + run].iter().map(|l| (*l).clone()));
+            i += run;
+            continue;
+        };
+        out.push(crate::builder::LogLine { t_ms: first.t_ms, by: first.by.clone(), text, bad: first.bad });
+        i += run;
+    }
+    out
+}
+
+/// A path from the edit ledger in plain words: "track:Kick/drop-1" is "Kick's notes in Drop 1",
+/// "track:Kick.level_db" is "Kick's loudness".
 fn kept_words(path: &str) -> String {
     let Some((kind, rest)) = path.split_once(':') else { return path.to_string() };
     let mut it = rest.split('/');
@@ -260,12 +332,75 @@ fn kept_words(path: &str) -> String {
     let (name, field) = head.split_once('.').map(|(a, b)| (a, Some(b))).unwrap_or((head, None));
     match kind {
         "track" => match it.next() {
-            Some(sec) => format!("{name} in {}", crate::builder::part_title(sec)),
-            None => field.map(|f| format!("{name}'s {}", f.replace('_', " "))).unwrap_or_else(|| name.to_string()),
+            Some(sec) => format!("{name}'s notes in {}", crate::builder::part_title(sec)),
+            None => field.map(|f| format!("{name}'s {}", field_word(f))).unwrap_or_else(|| name.to_string()),
         },
-        "section" => field.map(|f| format!("{}'s {f}", crate::builder::part_title(name))).unwrap_or_else(|| crate::builder::part_title(name)),
-        "bus" => format!("the {name} echo"),
+        "section" => field.map(|f| format!("{}'s {}", crate::builder::part_title(name), field_word(f))).unwrap_or_else(|| crate::builder::part_title(name)),
+        "bus" => field.map(|f| format!("the {name} echo's {}", field_word(f))).unwrap_or_else(|| format!("the {name} echo")),
         _ => path.to_string(),
+    }
+}
+
+/// A field of a track, part or echo in the words the window uses.
+fn field_word(f: &str) -> String {
+    match f {
+        "fx" | "effects" => "effects",
+        "level_db" | "level" | "gain_db" => "loudness",
+        "pan" => "pan",
+        "sends" => "sends",
+        "mute" => "mute",
+        "solo" => "solo",
+        "duck" => "dipping",
+        "sound" | "instrument" | "patch" => "sound",
+        "notes" | "parts" | "clips" => "notes",
+        "chords" => "chords",
+        "key" => "key",
+        "bars" | "length" => "length",
+        "bpm" | "tempo" => "tempo",
+        other => return other.replace('_', " "),
+    }
+    .to_string()
+}
+
+/// "Your agent sent Violins again; you left it out before, so it stays as you had it." for the paths of the
+/// agent's latest change that stayed out because the person had left them out (grouped by track, no field words).
+fn left_out_line(who: &str, paths: &[String]) -> Option<String> {
+    let mut names: Vec<String> = vec![];
+    for p in paths {
+        let name = match p.split_once(':') {
+            Some(("track", rest)) => rest.split(['/', '.']).next().unwrap_or(rest).to_string(),
+            Some(("bus", rest)) => format!("the {} echo", rest.split(['/', '.']).next().unwrap_or(rest)),
+            Some(("section", rest)) => crate::builder::part_title(rest.split(['/', '.']).next().unwrap_or(rest)),
+            _ => kept_words(p),
+        };
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let more = names.len().saturating_sub(4);
+    names.truncate(4);
+    let list = match names.as_slice() {
+        [] => return None,
+        [one] => one.clone(),
+        [rest @ .., last] if more == 0 => format!("{} and {last}", rest.join(", ")),
+        all => format!("{} and {more} more", all.join(", ")),
+    };
+    let many = names.len() > 1 || more > 0;
+    let (it, stays) = if many { ("them", "they stay as you had them") } else { ("it", "it stays as you had it") };
+    Some(format!("{who} sent {list} again; you left {it} out before, so {stays}."))
+}
+
+/// Whether a draft changes notes, chords or keys (not only levels, pan, sends or effects): the review list's lines
+/// inside a part, new tracks and parts; without a list, the draft's own change lines.
+fn touches_notes(changes: &[String], review: Option<&[super::review::ReviewNode]>) -> bool {
+    match review {
+        Some(nodes) if !nodes.is_empty() => nodes.iter().any(|n| {
+            n.path.starts_with("section:") || (n.path.starts_with("track:") && (n.path.contains('/') || n.adds || n.text.contains("sound") || n.text.contains("note")))
+        }),
+        _ => changes.iter().any(|c| {
+            let c = c.to_lowercase();
+            ["note", "chord", "key", "added", "new", "melody", "bass line", "part", "order"].iter().any(|w| c.contains(w))
+        }),
     }
 }
 
@@ -308,5 +443,35 @@ mod fold_tests {
             })
             .collect();
         assert_eq!(shown, ["kept", "made Kick", "made Bass", "set the order", "The same 3 steps again, 3 more times", "first"]);
+    }
+
+    #[test]
+    fn slider_moves_on_different_blocks_fold_into_one_line() {
+        let line = |t: &str| crate::builder::LogLine { t_ms: 0, by: "agent".into(), text: t.into(), bad: false };
+        let mut all = vec![line("kept the draft \"Mix Glue\"")];
+        for _ in 0..4 {
+            all.extend(["moved the slider of \"Mix Glue\"", "moved the slider of \"Keys Spread\"", "moved the slider of \"Drum Smash\""].map(line));
+        }
+        all.push(line("exported a sound file"));
+        let shown: Vec<String> = fold_kinds(all.iter()).into_iter().map(|l| l.text).collect();
+        assert_eq!(shown, ["kept the draft \"Mix Glue\"", "moved the slider of Mix Glue, Keys Spread and Drum Smash, 12 times", "exported a sound file"]);
+        let two: Vec<String> = fold_kinds([line("made \"Kick\""), line("made \"Bass\"")].iter()).into_iter().map(|l| l.text).collect();
+        assert_eq!(two, ["made \"Kick\"", "made \"Bass\""]);
+    }
+
+    #[test]
+    fn left_out_parts_are_named_once_in_plain_words() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            left_out_line("Your agent", &p(&["track:Violins", "track:Violins.level_db", "track:Violins/drop-1"])).unwrap(),
+            "Your agent sent Violins again; you left it out before, so it stays as you had it."
+        );
+        assert_eq!(
+            left_out_line("helper", &p(&["track:Violins.fx", "track:Cellos/verse-1"])).unwrap(),
+            "helper sent Violins and Cellos again; you left them out before, so they stay as you had them."
+        );
+        assert!(left_out_line("x", &[]).is_none());
+        assert_eq!(kept_words("track:Cellos.fx"), "Cellos's effects");
+        assert_eq!(kept_words("track:Cellos.level_db"), "Cellos's loudness");
     }
 }

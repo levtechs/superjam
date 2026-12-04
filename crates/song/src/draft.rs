@@ -87,7 +87,8 @@ pub struct KeptTheirs {
     pub left_out: Vec<String>,
 }
 
-fn kept_path(dir: &Path) -> PathBuf {
+/// Where the notes of what the guard kept from an agent's re-send are (the window watches it).
+pub fn kept_path(dir: &Path) -> PathBuf {
     dir.join("kept-theirs.json")
 }
 

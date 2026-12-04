@@ -34,6 +34,11 @@ const SHOWN: f64 = 40.0;
 const CARD_W: f32 = 384.0;
 
 pub struct JamSt {
+    /// Play was on last frame (to see it being pressed), and the "Listen is off" hint was said this time.
+    pub(super) was_playing: bool,
+    pub(super) listen_hint_said: bool,
+    /// When the Jam panel was last drawn (it is in sight, not only a tab behind another).
+    pub(super) shown_at: Option<Instant>,
     /// The part open in "Play a part myself": what is kept goes on it.
     pub learning: Option<String>,
     /// "Record it again" on a take: (part, take id). The next keep on that part replaces it.
@@ -100,6 +105,9 @@ pub struct JamSt {
 impl Default for JamSt {
     fn default() -> Self {
         Self {
+            was_playing: false,
+            listen_hint_said: false,
+            shown_at: None,
             focus: None,
             loop_seen: None,
             strip_right: None,
@@ -190,6 +198,15 @@ impl St {
 
     /// Once per frame: follow the tape.
     pub(super) fn jam_tick(&mut self) {
+        // Play pressed with the Jam in sight while Listen is off (it is off after a project is reopened with it
+        // off): playing along would go unheard and uncaught. Said once.
+        let started = self.playing && !self.jam.was_playing;
+        self.jam.was_playing = self.playing;
+        // Not over "Your agent pressed Play.": that line says who started it, and the hint waits for the person's own Play.
+        if started && !self.listening() && !self.jam.listen_hint_said && !self.status.starts_with("Your agent") && self.jam.shown_at.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            self.jam.listen_hint_said = true;
+            self.say("Play is on but Listen is off, so your guitar is not heard. Press Listen at the top to hear yourself and catch what you play.", false);
+        }
         let tape = self.remote.tape.clone();
         let (lo, hi) = tape.available();
         if self.jam.binned_to < lo || self.jam.binned_to > hi {
@@ -521,6 +538,7 @@ impl St {
     }
 
     pub(super) fn jam_panel(&mut self, ui: &mut Ui) {
+        self.jam.shown_at = Some(Instant::now());
         let Some(view) = self.view.clone() else {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(self.opening()).weak());
@@ -1009,7 +1027,8 @@ impl St {
             if take.tightened {
                 notes.push(if take.moved_ms.0 < 15.0 { "timing tidied a little" } else { "timing tidied" });
             }
-            if take.key_sure < 0.5 {
+            // When the chords leave the key unclear, the card says so already.
+            if take.key_sure < 0.5 && key_settles(&iv.chords, &crate::builder::idea_key(&iv.chords, &take.key)) {
                 notes.push("key is a guess");
             }
             notes.join(" · ")
@@ -1286,6 +1305,12 @@ impl St {
                         Some(k) => {
                             ui.label(RichText::new(&my_key).color(DRAFT)).on_hover_text(format!(
                                 "Your other ideas are in {k}. They can still go in one song (the band follows each idea's own chords), but going from one to the other will change key."
+                            ));
+                        }
+                        None if !key_settles(&iv.chords, &my_key) => {
+                            ui.label("key unclear").on_hover_text(format!(
+                                "The chords ({}) do not settle in one key: some of them belong to another. {my_key} is the closest guess.",
+                                iv.chords.split('|').map(str::trim).filter(|c| !c.is_empty()).collect::<Vec<_>>().join(", ")
                             ));
                         }
                         None => {
@@ -1721,5 +1746,32 @@ mod said_tests {
         let other = super::super::tape_dir(&dir).join("1700000099000.wav");
         assert!(super::first_time_back(&dir, &other));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Whether `key` is a fair name for these chords: every chord sits in it, or the chords start or end on its
+/// home chord. "E | A | D | G" read as D major is neither (E major is not in D, and it neither starts nor ends on
+/// D), so the card says the key is unclear and not something the chords contradict.
+pub(crate) fn key_settles(chords: &str, key: &str) -> bool {
+    let Some(sig) = crate::builder::key_sig(key) else { return true };
+    let minor = key.split_whitespace().nth(1).is_some_and(|m| m.starts_with("min"));
+    let tonic = if minor { (sig + 9) % 12 } else { sig };
+    let list: Vec<song::theory::Chord> = chords.split(|c: char| c.is_whitespace() || c == '|').filter(|w| !matches!(*w, "" | "%" | "." | "-" | "/")).filter_map(|w| song::theory::parse_chord(w).ok()).collect();
+    let (Some(first), Some(last)) = (list.first(), list.last()) else { return true };
+    let inside = |c: &song::theory::Chord| c.pcs().iter().all(|p| [0u8, 2, 4, 5, 7, 9, 11].contains(&((p % 12 + 12 - sig) % 12)));
+    list.iter().all(inside) || first.root % 12 == tonic || last.root % 12 == tonic
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::key_settles;
+
+    #[test]
+    fn chords_that_contradict_the_key_make_it_unclear() {
+        assert!(!key_settles("E | A | D | G", "D major"));
+        assert!(key_settles("Am | F | C | G", "C major"));
+        assert!(key_settles("Em | C | G | D", "E minor"));
+        // A borrowed chord is fine when the chords come home.
+        assert!(key_settles("C | Bb | F | C", "C major"));
     }
 }

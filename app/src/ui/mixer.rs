@@ -233,11 +233,8 @@ fn buttons_w(items: &[f32]) -> f32 {
 }
 
 /// The width the extras take in a row when they sit inline: every echo's send button, then one Effects menu
-/// (the same on every track and echo, so the rows line up). 0 when there are no tracks.
+/// (the same on every row, so the rows line up). Never 0: band parts and Everything always have an Effects menu.
 fn inline_need(ui: &Ui, tv: &TracksView) -> f32 {
-    if tv.tracks.is_empty() && tv.buses.is_empty() {
-        return 0.0;
-    }
     let sends: Vec<f32> = tv.buses.iter().map(|b| send_w(ui, &b.name)).collect();
     let mut w = button_w(ui, "Effects");
     if !sends.is_empty() {
@@ -252,7 +249,7 @@ impl St {
     pub(super) fn mixer_panel(&mut self, ui: &mut Ui) {
         let Some(view) = self.view.clone() else { return };
         let tv = view.tracks.clone();
-        let need = tv.as_ref().map(|tv| inline_need(ui, tv)).unwrap_or(0.0);
+        let need = tv.as_ref().map(|tv| inline_need(ui, tv)).unwrap_or_else(|| button_w(ui, "Effects"));
         // Room for the scroll bar, so the rows that scroll line up with the ones above them.
         let name_w = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), egui::TextStyle::Body.resolve(ui.style()), Color32::WHITE).size().x);
         let mut names = name_w("Everything");
@@ -272,8 +269,14 @@ impl St {
             cell(ui, c.name, |ui| ui.add(egui::Label::new(RichText::new("Everything").strong()).truncate()));
             blank(ui, BTN);
             blank(ui, BTN);
-            cell(ui, c.fader, |ui| self.group_fader(ui, &view, 1, "master", c.fader, "How loud everything together is. Turn it down when the top bar says it is too loud."));
-            let room = c.pan + c.extra + 2.0 * GAP;
+            // Everything has blocks too (the whole mix's chain): its Effects sits at the row's end like every other
+            // row's. Balance (or Hear all) goes between; when that leaves too little room, the fader gives way.
+            let soloing = view.solo.as_ref().is_some_and(|s| !s.is_empty()) || tv.as_ref().is_some_and(|tv| tv.tracks.iter().any(|t| t.solo));
+            let least = button_w(ui, if soloing { "Hear all" } else { "Balance" });
+            // Balance takes the pan column (Everything has no pan), widened into the fader when it needs more.
+            let fader = (c.fader - (least - c.pan).max(0.0)).max(60.0);
+            cell(ui, fader, |ui| self.group_fader(ui, &view, 1, "master", fader, "How loud everything together is. Turn it down when the top bar says it is too loud."));
+            let room = c.pan + (c.fader - fader);
             // While something is soloed, this cell says what can be heard (so the rows below never move).
             let soloed: Vec<(String, String)> = tv.as_ref().map(|tv| tv.tracks.iter().filter(|t| t.solo).map(|t| (t.id.clone(), t.name.clone())).collect()).unwrap_or_default();
             let band_solo = view.solo.clone().filter(|s| !s.is_empty());
@@ -288,7 +291,7 @@ impl St {
                     [] => String::new(),
                 };
                 let said = format!("Only {list} can be heard.");
-                cell(ui, room.max(64.0), |ui| {
+                cell(ui, room, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let word = if room >= 150.0 { format!("{} soloed: hear all", names.len()) } else { "Hear all".to_string() };
                         let hear = egui::Button::new(RichText::new(word).small().color(Color32::from_gray(20))).fill(DRAFT);
@@ -305,10 +308,11 @@ impl St {
                         }
                     });
                 });
+                self.band_fx_cell(ui, c, &view, "master");
                 return;
             }
-            let word = if room >= 120.0 { "Balance it for me" } else { "Balance" };
-            cell(ui, room.max(64.0), |ui| {
+            let word = if room >= button_w(ui, "Balance it for me") { "Balance it for me" } else { "Balance" };
+            cell(ui, room, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let busy = self.busy();
                     if ui.add_enabled(!busy, egui::Button::new(word).small()).on_hover_text("Balance it for me: sets each instrument's level the way a band is usually mixed: bass just under the drums, guitar close to them, keys further back, a lead or a voice on top. Your own recorded playing always ends up on top. The numbers are how far each part is turned from how it came in, not how loud it sounds. Undo puts the levels back.").clicked() && self.builder.jobs.send(crate::builder::Job::Balance).is_ok() {
@@ -316,6 +320,7 @@ impl St {
                     }
                 });
             });
+            self.band_fx_cell(ui, c, &view, "master");
         });
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -898,11 +903,30 @@ impl St {
             }
             None => blank(ui, c.pan),
         }
+        self.band_fx_cell(ui, c, view, target);
+    }
+
+    /// The extras cell of a band part or Everything: its Effects menu where every track row has its own.
+    fn band_fx_cell(&mut self, ui: &mut Ui, c: Cols, view: &View, target: &str) {
         if c.extra <= 0.0 {
             return;
         }
+        cell(ui, c.extra, |ui| {
+            if !c.one {
+                // An empty cell still takes a gap after it: skip only when there are sends to line up under.
+                let skip = if c.inline { c.extra - button_w(ui, "Effects") - GAP } else { button_w(ui, "Sends") };
+                if skip > 0.5 {
+                    blank(ui, skip);
+                }
+            }
+            self.band_effects(ui, c.one, view, target);
+        });
+    }
+
+    /// The Effects menu (More when `one`) of a band part or Everything: the blocks on its chain, each with an
+    /// on/off tick like its card's On button, and a way to open Blocks.
+    fn band_effects(&mut self, ui: &mut Ui, one: bool, view: &View, target: &str) {
         let Some(ci) = view.chains.iter().position(|ch| ch.target == target) else {
-            blank(ui, c.extra);
             return;
         };
         let blocks = view.chains[ci].blocks.clone();
@@ -933,17 +957,9 @@ impl St {
                 ui.close();
             }
         };
-        cell(ui, c.extra, |ui| {
-            let bypassed = self.bypassed.clone();
-            let dry = self.dry;
-            if c.one {
-                menu_lit(ui, "More", lit, |ui| menu(ui, &mut flip, &mut open_blocks, &bypassed, dry)).on_hover_text(tip);
-            } else {
-                let skip = if c.inline { c.extra - button_w(ui, "Effects") - GAP } else { button_w(ui, "Sends") };
-                blank(ui, skip);
-                menu_lit(ui, "Effects", lit, |ui| menu(ui, &mut flip, &mut open_blocks, &bypassed, dry)).on_hover_text(tip);
-            }
-        });
+        let bypassed = self.bypassed.clone();
+        let dry = self.dry;
+        menu_lit(ui, if one { "More" } else { "Effects" }, lit, |ui| menu(ui, &mut flip, &mut open_blocks, &bypassed, dry)).on_hover_text(tip);
         if let Some((bi, on)) = flip {
             let b = blocks[bi].clone();
             self.set_block_on(ci, bi, &b, on);
