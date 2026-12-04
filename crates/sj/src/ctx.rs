@@ -145,7 +145,7 @@ impl Ctx {
 
     /// The mixer setup that the state describes.
     pub fn setup(&mut self, st: &State) -> Result<Setup> {
-        let mut s = Setup { gains_db: st.gains_db.clone(), mute: st.mute.clone(), solo: st.solo.clone(), ..Default::default() };
+        let mut s = Setup { gains_db: st.gains_db.clone(), mute: st.mute.clone(), solo: st.solo.clone(), pans: st.pans.clone(), ..Default::default() };
         for (t, slots) in &st.chains {
             let mut v = Vec::new();
             for sl in slots {

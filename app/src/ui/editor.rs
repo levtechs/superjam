@@ -1220,37 +1220,60 @@ fn note_words(n: &Note, sec: &SecInfo) -> String {
     let at = n.at.max(0);
     let beat = at % bar;
     // "beat 4 of bar 1", "beat 2 and a half of bar 3": the bar.beat numbers mean nothing to a guitarist.
+    // Off the sixteenths it is "just after" or "just before" the nearest beat.
+    let beats = (bar / TPQ).max(1);
     let (b, part) = (beat / TPQ + 1, beat % TPQ);
-    let frac = match part * 4 {
-        0 => "",
-        x if x == TPQ => " and a quarter",
-        x if x == 2 * TPQ => " and a half",
-        x if x == 3 * TPQ => " and three quarters",
-        _ => " and a bit",
+    let pos = match part * 4 {
+        0 => format!("at beat {b} of bar {}", at / bar + 1),
+        x if x == TPQ => format!("at beat {b} and a quarter of bar {}", at / bar + 1),
+        x if x == 2 * TPQ => format!("at beat {b} and a half of bar {}", at / bar + 1),
+        x if x == 3 * TPQ => format!("at beat {b} and three quarters of bar {}", at / bar + 1),
+        _ if part * 2 < TPQ => format!("just after beat {b} of bar {}", at / bar + 1),
+        _ if b < beats => format!("just before beat {} of bar {}", b + 1, at / bar + 1),
+        _ => format!("just before bar {}", at / bar + 2),
     };
-    let pos = format!("beat {b}{frac} of bar {}", at / bar + 1);
     let what = match &n.key {
         Key::Pitch(k) => song::theory::key_name(*k),
         Key::Row(r) => r.clone(),
     };
-    format!("{what} at {pos}")
+    format!("{what} {pos}")
 }
 
 /// A note's length in beats: "1 beat", "2 beats", "1/2 beat", "3/4 beat".
 fn len_words(len: i64) -> String {
     let len = len.max(1);
-    if len % TPQ == 0 {
-        let b = len / TPQ;
-        return if b == 1 { "1 beat".into() } else { format!("{b} beats") };
+    // The note values a musician names, shortest first.
+    let named: [(i64, &str); 14] = [
+        (TPQ / 8, "a thirty-second note"),
+        (TPQ / 6, "a triplet sixteenth"),
+        (TPQ / 4, "a sixteenth note"),
+        (TPQ / 3, "a triplet eighth"),
+        (3 * TPQ / 8, "a dotted sixteenth"),
+        (TPQ / 2, "an eighth note"),
+        (2 * TPQ / 3, "a triplet quarter"),
+        (3 * TPQ / 4, "a dotted eighth"),
+        (TPQ, "a quarter note (one beat)"),
+        (3 * TPQ / 2, "a dotted quarter"),
+        (2 * TPQ, "a half note (two beats)"),
+        (3 * TPQ, "a dotted half (three beats)"),
+        (4 * TPQ, "a whole note (four beats)"),
+        (6 * TPQ, "six beats"),
+    ];
+    if let Some((_, w)) = named.iter().find(|(t, _)| *t == len) {
+        return w.to_string();
     }
-    let g = gcd(len, TPQ);
-    let (a, b) = (len / g, TPQ / g);
-    if a > b { format!("{}/{} beats", a, b) } else { format!("{a}/{b} beat") }
+    if len % TPQ == 0 {
+        return format!("{} beats", len / TPQ);
+    }
+    if len > 4 * TPQ {
+        return format!("a bit {} than {} beats", if len % TPQ * 2 < TPQ { "more" } else { "less" }, if len % TPQ * 2 < TPQ { len / TPQ } else { len / TPQ + 1 });
+    }
+    // Not one of them: near which, and which side.
+    let (t, w) = named.iter().min_by_key(|(t, _)| (t - len).abs()).copied().unwrap_or((TPQ, "a beat"));
+    let w = w.split(" (").next().unwrap_or(w);
+    format!("a bit {} than {w}", if len < t { "less" } else { "more" })
 }
 
-fn gcd(a: i64, b: i64) -> i64 {
-    if b == 0 { a.abs().max(1) } else { gcd(b, a % b) }
-}
 
 pub fn notes_args(track: &str, section: &str, clip: &str, notes: &[Note]) -> Value {
     json!({ "track": track, "section": section, "clip": clip, "notes": notes })
@@ -1363,6 +1386,22 @@ mod tests {
         let mut fresh = vec![];
         let (shown, _) = kit_rows(&all, &mut fresh, &[n("ride")], false);
         assert_eq!(shown, vec!["ride"]);
+    }
+
+    #[test]
+    fn lengths_and_places_in_words() {
+        assert_eq!(len_words(TPQ / 4), "a sixteenth note");
+        assert_eq!(len_words(3 * TPQ / 4), "a dotted eighth");
+        assert_eq!(len_words(TPQ / 3), "a triplet eighth");
+        assert_eq!(len_words(TPQ), "a quarter note (one beat)");
+        assert_eq!(len_words(19 * TPQ / 24), "a bit more than a dotted eighth");
+        assert_eq!(len_words(5 * TPQ), "5 beats");
+        let sec = SecInfo { bars: 4, bar_q: 4.0, tempo: 120.0 };
+        let at = |t: i64| note_words(&Note { at: t, len: TPQ, key: Key::Row("hat".into()), vel: 100, glide: 0 }, &sec);
+        assert_eq!(at(0), "hat at beat 1 of bar 1");
+        assert_eq!(at(TPQ / 2), "hat at beat 1 and a half of bar 1");
+        assert_eq!(at(TPQ / 12), "hat just after beat 1 of bar 1");
+        assert_eq!(at(4 * TPQ - TPQ / 12), "hat just before bar 2");
     }
 
     #[test]

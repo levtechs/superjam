@@ -161,6 +161,65 @@ pub fn count_title(nodes: &[ReviewNode]) -> Option<String> {
     Some(format!("{list} changed"))
 }
 
+/// What "Keep these" does, in full: "Keeps Drums and Bass; the other 19 tracks stay as they were." Names the
+/// groups with something ticked, and counts the top lines with nothing ticked under them.
+pub fn keep_words(nodes: &[ReviewNode], group: &[usize], ticks: &BTreeMap<String, bool>) -> String {
+    let on = |p: &str| ticks.get(p).copied().unwrap_or(true);
+    let mut kept_groups: Vec<usize> = vec![];
+    let (mut tracks, mut echoes, mut parts, mut song) = (0, 0, 0, false);
+    for (i, n) in nodes.iter().enumerate().filter(|(_, n)| n.depth == 0) {
+        let any = on(&n.path) || nodes.iter().any(|c| is_under(&c.path, &n.path) && on(&c.path));
+        if any {
+            if !kept_groups.contains(&group[i]) {
+                kept_groups.push(group[i]);
+            }
+            continue;
+        }
+        match n.path.split(':').next().unwrap_or("") {
+            "track" => tracks += 1,
+            "bus" => echoes += 1,
+            "section" => parts += 1,
+            _ => song = true,
+        }
+    }
+    if tracks + echoes + parts == 0 && !song {
+        return "Keeps every change in the list.".to_string();
+    }
+    kept_groups.sort();
+    let names: Vec<String> = kept_groups.iter().map(|&g| GROUPS[g].to_string()).collect();
+    let kept = if names.is_empty() { "nothing from the list".to_string() } else { and_words(&names) };
+    let word = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut rest = vec![];
+    if tracks > 0 {
+        rest.push(word(tracks, "track", "tracks"));
+    }
+    if parts > 0 {
+        rest.push(word(parts, "part", "parts"));
+    }
+    if echoes > 0 {
+        rest.push(word(echoes, "echo or group", "echoes and groups"));
+    }
+    if song {
+        rest.push("the song's order".to_string());
+    }
+    let many = tracks + echoes + parts + usize::from(song) > 1;
+    if many {
+        format!("Keeps {kept}; the other {} stay as they were.", and_words(&rest))
+    } else {
+        // "the other 1 track" reads oddly: name the one thing left alone.
+        let one = rest.first().map(|w| w.trim_start_matches("1 ").to_string()).unwrap_or_default();
+        format!("Keeps {kept}; the other {one} stays as it was.")
+    }
+}
+
+fn and_words(v: &[String]) -> String {
+    match v {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// One shown row: its node index, or a group header.
 enum RowKind {
     Group(usize),
@@ -212,18 +271,24 @@ impl St {
             self.tracks_ui.ticks = nodes.iter().map(|n| (n.path.clone(), !n.undoes)).collect();
         }
         let old = self.kept_song(ui, tv.rev);
+        // Each top line's group.
+        let track_of = |name: &str| tv.tracks.iter().find(|t| t.name == name).or_else(|| old.as_ref().and_then(|o| o.tracks.iter().find(|t| t.name == name)));
+        let group: Vec<usize> = nodes
+            .iter()
+            .map(|n| {
+                let head = n.path.split('/').next().unwrap_or(&n.path);
+                group_of(head, head.strip_prefix("track:").and_then(|x| track_of(x)))
+            })
+            .collect();
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
+            let full = keep_words(&nodes, &group, &self.tracks_ui.ticks);
             let picked = chosen(&nodes, &self.tracks_ui.ticks);
             let none = picked.as_ref().is_some_and(|p| p.is_empty());
             let out = takes_out(&nodes, &self.tracks_ui.ticks);
-            let title = if out.is_empty() { "Keep these".to_string() } else { format!("Keep these (takes {out} out)") };
+            let title = "Keep these";
             let keep = egui::Button::new(RichText::new(title).strong().color(Color32::from_gray(20))).fill(DRAFT);
-            let tip = if out.is_empty() {
-                "Keeps the ticked changes and puts the rest back the way they were.".to_string()
-            } else {
-                format!("Keeps the ticked changes. What you unticked goes back the way it was, so {out} come out of the song.")
-            };
+            let tip = if out.is_empty() { full.clone() } else { format!("{full} So {out} come out of the song.") };
             let r = ui.add_enabled(!none && !self.busy(), keep).on_hover_text(tip);
             if none {
                 r.on_disabled_hover_text("Nothing is ticked. To keep none of it, use \"Don't keep\".");
@@ -234,8 +299,8 @@ impl St {
                 };
                 let say = match (&picked, out.is_empty()) {
                     (None, _) => "Kept all of your agent's changes.".to_string(),
-                    (Some(_), true) => "Kept the ticked changes; the rest is back the way it was.".to_string(),
-                    (Some(_), false) => format!("Kept the ticked changes; {out} came out of the song."),
+                    (Some(_), true) => full.replacen("Keeps", "Kept", 1).replace(" stay as ", " stayed as ").replace(" stays as ", " stayed as "),
+                    (Some(_), false) => format!("{} So {out} came out of the song.", full.replacen("Keeps", "Kept", 1).replace(" stay as ", " stayed as ").replace(" stays as ", " stayed as ")),
                 };
                 self.call_with("keep_draft", args, super::Pending { say: Some(say), undo: Some(("keeping some of the changes".into(), None)) });
                 self.tracks_ui.review_open = false;
@@ -249,17 +314,8 @@ impl St {
             }
         });
         if nodes.iter().any(|n| n.undoes) {
-            ui.add(egui::Label::new(RichText::new("Lines without a tick would undo something you changed yourself; tick them to take your agent's version anyway.").color(DRAFT).small()).wrap());
+            ui.add(egui::Label::new(RichText::new("Some lines start without a tick: keeping them would undo a change you made yourself. Tick one to take your agent's version instead.").color(DRAFT).small()).wrap());
         }
-        // Each top line's group.
-        let track_of = |name: &str| tv.tracks.iter().find(|t| t.name == name).or_else(|| old.as_ref().and_then(|o| o.tracks.iter().find(|t| t.name == name)));
-        let group: Vec<usize> = nodes
-            .iter()
-            .map(|n| {
-                let head = n.path.split('/').next().unwrap_or(&n.path);
-                group_of(head, head.strip_prefix("track:").and_then(|x| track_of(x)))
-            })
-            .collect();
         // The rows shown: everything, each group, then its lines (folded to the top line unless opened).
         let rev = tv.rev;
         let open_id = |key: &str| egui::Id::new(("review-open", rev, key.to_string()));
@@ -602,6 +658,23 @@ mod tests {
 
     fn n(path: &str, undoes: bool) -> ReviewNode {
         ReviewNode { path: path.into(), text: String::new(), depth: path_depth(path), undoes, adds: false }
+    }
+
+    #[test]
+    fn keep_these_says_what_it_keeps_in_full() {
+        let nodes = vec![n("track:Kick", false), n("track:Kick/drop-1", false), n("track:Sub", false), n("track:Pad", false), n("track:Lead", false), n("bus:Verb", false)];
+        let group = vec![0, 0, 1, 2, 3, 6];
+        let mut ticks: BTreeMap<String, bool> = nodes.iter().map(|x| (x.path.clone(), true)).collect();
+        assert_eq!(keep_words(&nodes, &group, &ticks), "Keeps every change in the list.");
+        for p in ["track:Pad", "track:Lead", "bus:Verb"] {
+            ticks.insert(p.into(), false);
+        }
+        assert_eq!(keep_words(&nodes, &group, &ticks), "Keeps Drums and Bass; the other 2 tracks and 1 echo or group stay as they were.");
+        // Only the drum's line under Kick ticked still keeps Drums.
+        ticks.insert("track:Kick".into(), false);
+        ticks.insert("bus:Verb".into(), true);
+        ticks.insert("track:Sub".into(), false);
+        assert_eq!(keep_words(&nodes, &group, &ticks), "Keeps Drums and Echoes and groups; the other 3 tracks stay as they were.");
     }
 
     #[test]

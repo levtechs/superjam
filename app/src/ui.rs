@@ -264,6 +264,8 @@ pub struct App {
     /// How wide the Blocks column was before the note editor came to the front and narrowed it, to give back
     /// when the editor goes behind or closes.
     blocks_was: Option<f32>,
+    /// The split above the Agents panel before choosing what to keep made it taller, to put back after.
+    review_was: Option<f32>,
 }
 
 impl App {
@@ -409,6 +411,7 @@ impl App {
             visited: false,
             home_lists: None,
             blocks_was: None,
+            review_was: None,
             st: St {
                 project,
                 want_project: None,
@@ -600,6 +603,43 @@ impl App {
         }
     }
 
+    /// While the person chooses what to keep, the Agents panel takes most of the height (the list is long and a
+    /// short window leaves it two lines); the split goes back when the list closes.
+    fn fit_review(&mut self) {
+        const SHARE: f32 = 0.7;
+        let open = self.st.tracks_ui.review_open && self.st.view.as_ref().is_some_and(|v| v.song_draft.is_some());
+        let Some(at) = self.dock.find_tab(&Tab::Agents) else {
+            self.review_was = None;
+            return;
+        };
+        // The nearest split above the Agents panel that stacks things on top of each other.
+        let tree = &mut self.dock[at.surface];
+        let mut node = at.node;
+        let (parent, bottom) = loop {
+            let Some(p) = node.parent() else { return };
+            if matches!(tree[p], Node::Vertical(_)) {
+                break (p, node.is_right());
+            }
+            node = p;
+        };
+        let Node::Vertical(split) = &mut tree[parent] else { return };
+        let taller = if bottom { 1.0 - SHARE } else { SHARE };
+        match (open, self.review_was) {
+            (true, None) => {
+                let was = split.fraction;
+                if (bottom && taller < was) || (!bottom && taller > was) {
+                    self.review_was = Some(was);
+                    split.fraction = taller;
+                }
+            }
+            (false, Some(was)) => {
+                split.fraction = was;
+                self.review_was = None;
+            }
+            _ => {}
+        }
+    }
+
     /// Opens or closes a panel that shows something only while it is open.
     fn follow(&mut self, tab: Tab, open: bool) {
         match (open, self.dock.find_tab(&tab)) {
@@ -783,6 +823,7 @@ impl App {
         self.follow(Tab::Take, takes::is_open(&ctx));
         self.follow(Tab::PlayIt, playit::is_open(&ctx));
         self.fit_blocks();
+        self.fit_review();
         egui::CentralPanel::default().show(ui, |ui| {
             DockArea::new(&mut self.dock)
                 .style({
@@ -1820,7 +1861,8 @@ impl St {
         }
         let group = |i: usize, name: &str| pedal::db_to_lin(self.edits.get(&key_gain(name)).map(|e| e.value).unwrap_or(view.group_db[i]));
         let (drums, master) = (group(0, "drums"), group(1, "master"));
-        let _ = self.remote.send(Msg::Levels { gain, audible, drums, master });
+        let (pan, drums_pan) = view.pan_gains();
+        let _ = self.remote.send(Msg::Levels { gain, audible, drums, master, pan, drums_pan });
         self.push_free();
     }
 

@@ -28,7 +28,10 @@ impl St {
                 ui.label(RichText::new(what).strong());
             });
             let listing = self.tracks_ui.review_open;
-            let shown: Vec<String> = if listing { vec![] } else { d.changes.iter().take(6).map(|s| crate::ui::song::cap_first(s)).collect() };
+            // The counted title already says what changed; the agent's own summary ("Small changes to the song")
+            // only shows when there is no list to count.
+            let counted = self.view.as_ref().and_then(|v| v.tracks.as_ref()).and_then(|t| t.review.as_ref()).is_some_and(|n| super::review::count_title(n).is_some());
+            let shown: Vec<String> = if listing || counted { vec![] } else { d.changes.iter().take(6).map(|s| crate::ui::song::cap_first(s)).collect() };
             if !shown.is_empty() {
                 let more = d.changes.len().saturating_sub(shown.len());
                 let mut text = shown.join(" · ");
@@ -180,7 +183,15 @@ impl St {
             }
             // One line each, newest first: who, what (cut to fit; all of it on hover), when.
             let who_w = (ui.available_width() * 0.14).clamp(36.0, 80.0);
-            for l in self.activity.iter().filter(|l| show || !l.bad) {
+            let lines: Vec<&crate::builder::LogLine> = self.activity.iter().filter(|l| show || !l.bad).collect();
+            for item in fold_repeats(&lines) {
+                let l = match item {
+                    Fold::Line(l) => l,
+                    Fold::Again(note) => {
+                        ui.add(egui::Label::new(RichText::new(note).small().weak().italics()).truncate()).on_hover_text("Your agent did the same steps again (for example, it ran its script more than once). Each is shown once.");
+                        continue;
+                    }
+                };
                 let who = if l.by == "human" { "you" } else { l.by.as_str() };
                 let ago = widgets::ago(l.t_ms);
                 let r = ui.allocate_ui_with_layout(vec2(ui.available_width(), 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -202,6 +213,43 @@ impl St {
             }
         });
     }
+}
+
+enum Fold<'a> {
+    Line(&'a crate::builder::LogLine),
+    Again(String),
+}
+
+/// The activity list with repeated runs shown once: when the same N lines (same who, same words) come again right
+/// after themselves, the copies become one line "The same 17 steps again, 3 more times".
+fn fold_repeats<'a>(lines: &[&'a crate::builder::LogLine]) -> Vec<Fold<'a>> {
+    let same = |a: &crate::builder::LogLine, b: &crate::builder::LogLine| a.by == b.by && a.text == b.text;
+    let mut out = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        // The shortest run starting here that repeats right after itself.
+        let mut found = None;
+        for p in 1..=((lines.len() - i) / 2).min(60) {
+            let reps = (1..).take_while(|k| i + (k + 1) * p <= lines.len() && (0..p).all(|j| same(lines[i + j], lines[i + k * p + j]))).count();
+            if reps > 0 {
+                found = Some((p, reps));
+                break;
+            }
+        }
+        match found {
+            Some((p, reps)) => {
+                out.extend(lines[i..i + p].iter().map(|l| Fold::Line(l)));
+                let what = if p == 1 { "The same again".to_string() } else { format!("The same {p} steps again") };
+                out.push(Fold::Again(if reps == 1 { format!("{what}, once more") } else { format!("{what}, {reps} more times") }));
+                i += p * (reps + 1);
+            }
+            None => {
+                out.push(Fold::Line(lines[i]));
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// A path from the edit ledger in plain words: "track:Kick/drop-1" is "Kick in Drop 1".
@@ -237,4 +285,28 @@ fn draft_keys(view: &View) -> Option<String> {
         list.push_str(&format!(" and {more} more"));
     }
     Some(format!("Its parts are in different keys: most are in {main}; {list}."))
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    #[test]
+    fn a_script_run_four_times_shows_once() {
+        let line = |t: &str| crate::builder::LogLine { t_ms: 0, by: "remixer".into(), text: t.into(), bad: false };
+        let mut all = vec![line("kept")];
+        for _ in 0..4 {
+            all.extend(["made Kick", "made Bass", "set the order"].map(line));
+        }
+        all.push(line("first"));
+        let refs: Vec<&crate::builder::LogLine> = all.iter().collect();
+        let shown: Vec<String> = fold_repeats(&refs)
+            .into_iter()
+            .map(|f| match f {
+                Fold::Line(l) => l.text.clone(),
+                Fold::Again(s) => s,
+            })
+            .collect();
+        assert_eq!(shown, ["kept", "made Kick", "made Bass", "set the order", "The same 3 steps again, 3 more times", "first"]);
+    }
 }

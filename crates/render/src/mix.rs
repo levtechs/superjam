@@ -19,8 +19,11 @@ pub struct Setup {
     /// Level per source in dB. Missing entries use the default.
     pub gains_db: BTreeMap<String, f32>,
     pub mute: BTreeSet<String>,
-    /// Hear only this target.
+    /// Hear only this target (or several, joined by commas: see `solo_list`).
     pub solo: Option<String>,
+    /// Pan per target (-1 left .. 1 right; missing is the middle), after its blocks: a band part, a drum bus or
+    /// the whole kit ("drums").
+    pub pans: BTreeMap<String, f32>,
 }
 
 impl Setup {
@@ -30,7 +33,7 @@ impl Setup {
 
     /// The same levels with every chain empty.
     pub fn dry(&self) -> Setup {
-        Setup { chains: BTreeMap::new(), gains_db: self.gains_db.clone(), mute: BTreeSet::new(), solo: None }
+        Setup { chains: BTreeMap::new(), gains_db: self.gains_db.clone(), mute: BTreeSet::new(), solo: None, pans: self.pans.clone() }
     }
 }
 
@@ -48,6 +51,9 @@ pub struct Mix {
     master: Chain,
     gain: [f32; SOURCES.len()],
     audible: [bool; SOURCES.len()],
+    /// Left and right gain per source from its pan ((1, 1) in the middle).
+    pan: [(f32, f32); SOURCES.len()],
+    drums_pan: (f32, f32),
     /// The whole kit's level, after the drums chain.
     pub drums_gain: f32,
     /// The whole mix's level, after the master chain and before the safety limiter.
@@ -93,6 +99,34 @@ pub struct Mix {
     dr: Vec<f32>,
 }
 
+/// The soloed targets: `solo` holds one target or several joined by commas ("bass,keys"); empty when nothing is
+/// soloed. "master" soloed means everything plays.
+pub fn solo_list(solo: &Option<String>) -> Vec<&str> {
+    solo.as_deref().map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty()).collect()).unwrap_or_default()
+}
+
+/// Whether source `src` plays under the solo (true when nothing, or the master, is soloed).
+pub fn solo_lets(solo: &Option<String>, src: &str) -> bool {
+    let l = solo_list(solo);
+    l.is_empty() || l.contains(&"master") || l.iter().any(|t| *t == src || (*t == "drums" && is_drum_bus(src)))
+}
+
+/// Whether the song's own tracks and buses play under the band solo (nothing soloed, or the master).
+pub fn solo_lets_tracks(solo: &Option<String>) -> bool {
+    let l = solo_list(solo);
+    l.is_empty() || l.contains(&"master")
+}
+
+/// Each source's left and right gain from its pan, and the whole kit's.
+pub fn pans(setup: &Setup) -> ([(f32, f32); SOURCES.len()], (f32, f32)) {
+    let lr = |t: &str| setup.pans.get(t).filter(|p| p.abs() > 1e-4).map(|p| pan_gains(*p)).unwrap_or((1.0, 1.0));
+    let mut out = [(1.0, 1.0); SOURCES.len()];
+    for (i, s) in SOURCES.iter().enumerate() {
+        out[i] = lr(s);
+    }
+    (out, lr("drums"))
+}
+
 /// How loud each source plays and whether it is heard, from the levels,
 /// mutes and solo.
 pub fn levels(setup: &Setup) -> ([f32; SOURCES.len()], [bool; SOURCES.len()]) {
@@ -100,11 +134,7 @@ pub fn levels(setup: &Setup) -> ([f32; SOURCES.len()], [bool; SOURCES.len()]) {
     let mut audible = [true; SOURCES.len()];
     for (i, s) in SOURCES.iter().enumerate() {
         gain[i] = pedal::db_to_lin(setup.gain_db(s));
-        let soloed = match setup.solo.as_deref() {
-            None | Some("master") => true,
-            Some("drums") => is_drum_bus(s),
-            Some(t) => t == *s,
-        };
+        let soloed = solo_lets(&setup.solo, s);
         audible[i] = soloed && !setup.mute.contains(*s) && !(is_drum_bus(s) && setup.mute.contains("drums"));
     }
     (gain, audible)
@@ -141,6 +171,7 @@ impl Mix {
         }
         let drums = Chain::build(slots("drums"), rate, false)?;
         let master = Chain::build(slots("master"), rate, false)?;
+        let (pan, drums_pan) = pans(setup);
         let (gain, audible) = levels(setup);
         let (drums_gain, master_gain) = group_levels(setup);
         Ok(Self {
@@ -150,6 +181,8 @@ impl Mix {
             master,
             gain,
             audible,
+            pan,
+            drums_pan,
             drums_gain,
             master_gain,
             pos: 0,
@@ -164,7 +197,7 @@ impl Mix {
             loop_step: 1.0 / (rate as f32 * 0.008),
             limiter: Limiter::default(),
             limit: true,
-            free_audible: matches!(setup.solo.as_deref(), None | Some("master")),
+            free_audible: solo_lets_tracks(&setup.solo),
             free: Arc::new(Vec::new()),
             free_now: Vec::new(),
             free_cur: Vec::new(),
@@ -194,6 +227,12 @@ impl Mix {
         for (d, s) in self.free_now.iter_mut().zip(g) {
             *d = *s;
         }
+    }
+
+    /// Changes each source's pan and the whole kit's while playing (from `pans`). Safe on the audio thread.
+    pub fn set_pans(&mut self, pan: [(f32, f32); SOURCES.len()], drums: (f32, f32)) {
+        self.pan = pan;
+        self.drums_pan = drums;
     }
 
     /// Changes the whole kit's and the whole mix's level while playing. Safe on the audio thread.
@@ -368,25 +407,27 @@ impl Mix {
                 if !self.audible[i] {
                     continue;
                 }
-                if DRUM_BUSES.contains(&name) {
+                let (pl, pr) = self.pan[i];
+                let (sl, sr) = if DRUM_BUSES.contains(&name) { (&mut self.dl[..len], &mut self.dr[..len]) } else { (&mut ol[..], &mut or[..]) };
+                if pl == 1.0 && pr == 1.0 {
                     for k in 0..len {
-                        self.dl[k] += bl[k];
-                        self.dr[k] += br[k];
+                        sl[k] += bl[k];
+                        sr[k] += br[k];
                     }
                 } else {
                     for k in 0..len {
-                        ol[k] += bl[k];
-                        or[k] += br[k];
+                        sl[k] += bl[k] * pl;
+                        sr[k] += br[k] * pr;
                     }
                 }
             }
             let (dl, dr) = (&mut self.dl[..len], &mut self.dr[..len]);
             self.drums.process(dl, dr);
-            if self.drums_gain != 1.0 {
-                let g = self.drums_gain;
+            let (gl, gr) = (self.drums_gain * self.drums_pan.0, self.drums_gain * self.drums_pan.1);
+            if gl != 1.0 || gr != 1.0 {
                 for k in 0..len {
-                    dl[k] *= g;
-                    dr[k] *= g;
+                    dl[k] *= gl;
+                    dr[k] *= gr;
                 }
             }
             if let Some(t) = tap.as_mut().filter(|t| t.target == "drums") {

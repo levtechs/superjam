@@ -494,6 +494,22 @@ pub fn refuse(dir: &Path, draft: &Song, saved: &Song) -> Result<usize> {
     Ok(keys.len())
 }
 
+/// The person kept only some of a draft: every path the draft changed from the kept song before it (`base`) and that
+/// the saved song (`saved`) has as the draft had it is marked as kept, so the agent is told what it was given.
+pub fn kept(dir: &Path, base: &Song, draft: &Song, saved: &Song) -> Result<usize> {
+    let (o, d, s) = (flat(base), flat(draft), flat(saved));
+    let keys: Vec<Key> = changed(&o, &d).into_iter().filter(|k| d.get(&k.path()).map(|e| vhash(Some(&e.1))) == s.get(&k.path()).map(|e| vhash(Some(&e.1)))).collect();
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let mut l = Ledger::load(dir);
+    for k in &keys {
+        l.paths.insert(k.path(), Mark { by: HUMAN.into(), rev: saved.rev, decision: true, over_theirs: false, before: None, refused: false });
+    }
+    l.save(dir)?;
+    Ok(keys.len())
+}
+
 /// Remembers that `who` has seen version `rev` (the start of its next news).
 pub fn mark_seen(dir: &Path, who: &str, rev: u64) {
     if is_person(who) {
@@ -541,7 +557,15 @@ pub fn news(dir: &Path, who: &str, now: &Song) -> Option<String> {
     }
     let mut by_author: BTreeMap<String, Said> = BTreeMap::new();
     let mut theirs = false;
-    for k in changed(&a, &b) {
+    let moved = changed(&a, &b);
+    let moved_paths: std::collections::BTreeSet<String> = moved.iter().map(|k| k.path()).collect();
+    // What the person kept of a draft is the same in the draft and now, so it is found in the ledger, not the diff.
+    for (p, m) in &l.paths {
+        if m.decision && !m.refused && m.by == HUMAN && m.rev > seen && m.rev <= now.rev && !moved_paths.contains(p) {
+            *by_author.entry(HUMAN.to_string()).or_default().kept.entry(owner_of(p)).or_default() += 1;
+        }
+    }
+    for k in moved {
         let p = k.path();
         let m = l.paths.get(&p);
         let by = m.map(|m| m.by.clone()).unwrap_or_else(|| "someone".into());
@@ -676,7 +700,11 @@ pub fn filter(dir: &Path, song: Song) -> Result<Song> {
         }
         let have = describe(&k, None, theirs).replace(" (was nothing)", "");
         let want = describe(&k, None, yours).replace(" (was nothing)", "");
-        lines.push(format!("- {p}: kept theirs ({}); yours ({}) was not written", if theirs.is_none() { "they removed it".into() } else { have }, if yours.is_none() { "removing it".into() } else { want }));
+        if m.refused {
+            lines.push(format!("- {p}: kept theirs (they left your change out of an earlier draft); yours was not written again"));
+        } else {
+            lines.push(format!("- {p}: kept theirs ({}); yours ({}) was not written", if theirs.is_none() { "they removed it".into() } else { have }, if yours.is_none() { "removing it".into() } else { want }));
+        }
         keys.push(k);
     }
     if keys.is_empty() {

@@ -171,13 +171,7 @@ impl St {
                         ui.toggle_value(&mut on, if off { "Off" } else { "On" }).on_hover_text("Switch this block off to hear the difference. This is not saved.")
                     };
                     if toggle.changed() {
-                        if on {
-                            self.bypassed.remove(&block.id);
-                        } else {
-                            self.bypassed.insert(block.id.clone());
-                        }
-                        let v = if on && !self.dry { self.slider_value(block) } else { 0.0 };
-                        let _ = self.remote.send(Msg::Slider { chain: c as u8, block: b as u8, value: v });
+                        self.set_block_on(c, b, block, on);
                     }
                 });
             });
@@ -325,5 +319,18 @@ fn suits(recipe: &str, target: &str) -> bool {
         "room" => !matches!(target, "master" | "bass"),
         "air" => !matches!(target, "kick" | "bass"),
         _ => true,
+    }
+}
+
+impl St {
+    /// Switches block `b` of chain `c` on or off for listening (not saved), as its card's On button does.
+    pub(super) fn set_block_on(&mut self, c: usize, b: usize, block: &crate::builder::BlockView, on: bool) {
+        if on {
+            self.bypassed.remove(&block.id);
+        } else {
+            self.bypassed.insert(block.id.clone());
+        }
+        let v = if on && !self.dry { self.slider_value(block) } else { 0.0 };
+        let _ = self.remote.send(Msg::Slider { chain: c as u8, block: b as u8, value: v });
     }
 }

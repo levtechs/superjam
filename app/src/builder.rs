@@ -243,10 +243,21 @@ struct MixSnap {
     gains_db: std::collections::BTreeMap<String, f32>,
     mute: std::collections::BTreeSet<String>,
     solo: Option<String>,
+    #[serde(default)]
+    pans: std::collections::BTreeMap<String, f32>,
 }
 
 fn mix_snap(st: &State) -> MixSnap {
-    MixSnap { gains_db: st.gains_db.clone(), mute: st.mute.clone(), solo: st.solo.clone() }
+    MixSnap { gains_db: st.gains_db.clone(), mute: st.mute.clone(), solo: st.solo.clone(), pans: st.pans.clone() }
+}
+
+/// The draft version and the accepted one from the note `song::draft::reject` gives the version it saves
+/// ("rejected the draft (version 12), back to the accepted version 9").
+fn rejected_draft(note: &str) -> Option<(u64, u64)> {
+    let rest = note.strip_prefix("rejected the draft (version ")?;
+    let (draft, rest) = rest.split_once(')')?;
+    let accepted = rest.strip_prefix(", back to the accepted version ")?;
+    Some((draft.trim().parse().ok()?, accepted.trim().parse().ok()?))
 }
 
 /// One thing Undo can take back.
@@ -505,6 +516,8 @@ pub struct DraftView {
     pub can_compare: bool,
     /// The person's own edits the agent's latest change left alone (paths like "track:Kick/drop-1").
     pub kept_theirs: Vec<String>,
+    /// Paths of this agent's change that stayed out because the person had left them out of its earlier draft.
+    pub left_out_again: Vec<String>,
     /// The first part whose chords changed under something the person recorded: (part, take id, lane).
     pub clash: Option<(String, String, String)>,
 }
@@ -522,7 +535,11 @@ pub struct View {
     /// The whole kit's and the whole mix's level in dB.
     pub group_db: [f32; 2],
     pub mute: Vec<bool>,
+    /// What is soloed: one target or several joined by commas (`render::mix::solo_list` splits it).
     pub solo: Option<String>,
+    /// Pan per source (-1 left .. 1 right), in `SOURCES` order, and the whole kit's.
+    pub pans: Vec<f32>,
+    pub drums_pan: f32,
     pub bpm: f64,
     pub beats: f64,
     pub frames: usize,
@@ -577,6 +594,16 @@ impl View {
         s.solo = self.solo.clone();
         levels(&s)
     }
+
+    /// Left and right gains per source and for the whole kit, from the pans, for `Msg::Levels`.
+    pub fn pan_gains(&self) -> ([(f32, f32); SOURCES.len()], (f32, f32)) {
+        let mut s = render::mix::Setup::default();
+        for (i, name) in SOURCES.iter().enumerate() {
+            s.pans.insert(name.to_string(), self.pans.get(i).copied().unwrap_or(0.0));
+        }
+        s.pans.insert("drums".into(), self.drums_pan);
+        render::mix::pans(&s)
+    }
 }
 
 #[derive(Clone)]
@@ -621,7 +648,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: Vec::new(), prebuild: None, prebuilt_for: None, before: false, before_song: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: Vec::new(), prebuild: None, prebuilt_for: None, want_before: None, before: false, before_song: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.load_history();
         b.run(job_rx);
     })?;
@@ -701,6 +728,8 @@ struct Builder {
     whole_loops: Vec<Whole>,
     /// The version before an agent's waiting draft, being made on its own thread: (its whole_key, the answer).
     prebuild: Option<(u64, Receiver<anyhow::Result<Whole>>)>,
+    /// "Before the changes" was pressed before that version was ready: it plays once this prebuild arrives.
+    want_before: Option<u64>,
     /// The last version a prebuild was started for, so a failed one is not tried again and again.
     prebuilt_for: Option<u64>,
     /// Playing the accepted song instead of the agent's waiting change.
@@ -735,6 +764,22 @@ impl Builder {
                 // Each answer is sent after the window has the new picture, so
                 // the message and what is on screen never disagree.
                 Ok(Job::HearBefore(on)) => {
+                    // Not ready yet (pressed soon after opening, while it is still being made): say so and switch
+                    // once it is, so the window never waits on it.
+                    self.want_before = None;
+                    if on && self.whole {
+                        if let Some(old) = self.earlier_song() {
+                            let wk = whole_key(&old);
+                            if !self.whole_loops.iter().any(|w| w.0 == wk) {
+                                if self.prebuild.as_ref().map(|p| p.0) != Some(wk) {
+                                    self.start_prebuild(old, wk);
+                                }
+                                self.want_before = Some(wk);
+                                self.send(Event::Called { name: "before".into(), text: "Getting the song as it was before your agent's changes ready. It starts in a few seconds, from where the song is then; until then you hear the agent's version.".into(), is_error: false });
+                                continue;
+                            }
+                        }
+                    }
                     self.before = on;
                     self.rev = None;
                     self.look();
@@ -1144,6 +1189,7 @@ impl Builder {
             st.gains_db = m.gains_db.clone();
             st.mute = m.mute.clone();
             st.solo = m.solo.clone();
+            st.pans = m.pans.clone();
             Ok(())
         })
     }
@@ -1477,7 +1523,15 @@ impl Builder {
                     Some(then) => crate::ui::undo_words(&then, now),
                     None => "the last change to the song (from before you opened it)".to_string(),
                 };
-                self.record(label, None, Step::Song { before: parent, draft: None });
+                // The last change was "Don't keep" of an agent's draft: taking it back makes that draft wait for a
+                // decision again (it does not quietly keep the agent's version).
+                match rejected_draft(&now.note).filter(|&(draft, _)| draft == parent) {
+                    Some((_, accepted)) => {
+                        let rec = serde_json::to_string(&song::draft::Accepted { rev: accepted, by: None }).ok();
+                        self.record("your \"Don't keep\" (from before you opened it): the agent's changes wait for you to choose again".to_string(), None, Step::Song { before: parent, draft: Some(rec) });
+                    }
+                    None => self.record(label, None, Step::Song { before: parent, draft: None }),
+                }
             }
         }
         let earlier: Option<song::Song> = if self.before && self.whole {
@@ -1830,12 +1884,29 @@ impl Builder {
         if let Some((k, rx)) = self.prebuild.take() {
             match rx.try_recv() {
                 Ok(Ok(w)) => {
-                    if self.whole_keep() > 1 && !self.whole_loops.iter().any(|x| x.0 == k) {
+                    if self.want_before == Some(k) {
+                        // The person asked for it while it was being made: play it now.
+                        self.want_before = None;
+                        if !self.whole_loops.iter().any(|x| x.0 == k) {
+                            self.whole_loops.insert(0, w);
+                            self.whole_loops.truncate(self.whole_keep().max(1));
+                        }
+                        self.before = true;
+                        self.rev = None;
+                        self.look();
+                        let (text, is_error) = if self.before { ("Now playing the song as it was before your agent's changes.", false) } else { ("There is no earlier version to compare with: the song as it is now is the only one.", true) };
+                        self.send(Event::Called { name: "before".into(), text: text.into(), is_error });
+                    } else if self.whole_keep() > 1 && !self.whole_loops.iter().any(|x| x.0 == k) {
                         self.whole_loops.truncate(1);
                         self.whole_loops.push(w);
                     }
                 }
-                Ok(Err(e)) => eprintln!("the version before the agent's changes could not be made ahead: {e:#}"),
+                Ok(Err(e)) => {
+                    eprintln!("the version before the agent's changes could not be made ahead: {e:#}");
+                    if self.want_before.take() == Some(k) {
+                        self.send(Event::Called { name: "before".into(), text: format!("The song as it was before your agent's changes could not be made: {e:#}"), is_error: true });
+                    }
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.prebuild = Some((k, rx)),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
@@ -1844,17 +1915,29 @@ impl Builder {
         if !self.whole || self.before || self.whole_keep() < 2 {
             return;
         }
-        let dir = self.ctx.session.dir.clone();
-        let Ok(Some((_, Some(mut old)))) = song::draft::pending(&dir) else { return };
-        if old.order.is_empty() {
-            return;
-        }
-        old.dir = Some(dir.clone());
-        old.fill_played_bpm();
+        let Some(old) = self.earlier_song() else { return };
         let wk = whole_key(&old);
         if self.prebuilt_for == Some(wk) || self.whole_loops.iter().any(|w| w.0 == wk) {
             return;
         }
+        self.start_prebuild(old, wk);
+    }
+
+    /// The song as it was before the agent's waiting draft, ready to play, when there is one with parts in order.
+    fn earlier_song(&self) -> Option<song::Song> {
+        let dir = self.ctx.session.dir.clone();
+        let Ok(Some((_, Some(mut old)))) = song::draft::pending(&dir) else { return None };
+        if old.order.is_empty() {
+            return None;
+        }
+        old.dir = Some(dir);
+        old.fill_played_bpm();
+        Some(old)
+    }
+
+    /// Makes `old`'s whole-song sound on its own thread (with its own stem cache); `prepare_before` collects it.
+    fn start_prebuild(&mut self, old: song::Song, wk: u64) {
+        let dir = self.ctx.session.dir.clone();
         self.prebuilt_for = Some(wk);
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new().name("before-the-changes".into()).spawn(move || {
@@ -2419,6 +2502,7 @@ impl Builder {
                 can_go_back: d["accepted_rev"].as_u64().unwrap_or(0) != 0,
                 can_compare: old.as_ref().is_some_and(|o| !o.order.is_empty()),
                 kept_theirs: song::draft::kept_notes(&self.ctx.session.dir).filter(|k| k.rev == cur.rev).map(|k| k.paths).unwrap_or_default(),
+                left_out_again: song::draft::kept_notes(&self.ctx.session.dir).filter(|k| k.rev == cur.rev).map(|k| k.left_out).unwrap_or_default(),
                 clash: old.as_ref().and_then(|o| {
                     cur.sections.iter().find_map(|s| {
                         let before = o.sections.iter().find(|x| x.id == s.id)?;
@@ -2439,6 +2523,8 @@ impl Builder {
             group_db: [st.gains_db.get("drums").copied().unwrap_or(0.0), st.gains_db.get("master").copied().unwrap_or(0.0)],
             mute: SOURCES.iter().map(|s| st.mute.contains(*s)).collect(),
             solo: st.solo.clone(),
+            pans: SOURCES.iter().map(|s| st.pans.get(*s).copied().unwrap_or(0.0)).collect(),
+            drums_pan: st.pans.get("drums").copied().unwrap_or(0.0),
             bpm: sel.as_ref().map(|s| s.tempo).unwrap_or(loops.bpm),
             beats: loops.beats,
             frames: loops.frames,
@@ -2938,7 +3024,16 @@ pub fn part_title(id: &str) -> String {
     if id.chars().count() == 1 && id.chars().all(|c| c.is_ascii_lowercase()) {
         return format!("Idea {}", id.to_uppercase());
     }
-    let words = id.replace(['-', '_'], " ");
+    let mut words = id.replace(['-', '_'], " ");
+    // Ids written as one word by whoever made the song ("drumsin", "bassout"): an instrument followed by "in" or
+    // "out" reads as two words.
+    for inst in ["drums", "drum", "bass", "keys", "guitar", "guitars", "lead", "voice", "vocals", "vox", "horns", "strings", "synth", "piano", "pad", "beat", "kick", "band"] {
+        for end in ["in", "out"] {
+            if words == format!("{inst}{end}") {
+                words = format!("{inst} {end}");
+            }
+        }
+    }
     let mut c = words.chars();
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
@@ -3144,5 +3239,25 @@ fn whole_key(song: &song::Song) -> u64 {
             (song.rev, stamp).hash(&mut h);
             h.finish()
         }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn glued_instrument_ids_read_as_two_words() {
+        assert_eq!(part_title("drumsin"), "Drums in");
+        assert_eq!(part_title("bassout"), "Bass out");
+        assert_eq!(part_title("breakdown"), "Breakdown");
+        assert_eq!(part_title("verse-2"), "Verse 2");
+        assert_eq!(part_title("b"), "Idea B");
+    }
+
+    #[test]
+    fn the_note_of_a_dont_keep_gives_both_versions() {
+        assert_eq!(rejected_draft("rejected the draft (version 12), back to the accepted version 9"), Some((12, 9)));
+        assert_eq!(rejected_draft("set the tempo"), None);
     }
 }

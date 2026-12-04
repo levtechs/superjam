@@ -80,7 +80,11 @@ pub fn adopt(dir: &Path) -> Result<bool> {
 pub struct KeptTheirs {
     pub rev: u64,
     pub by: String,
+    /// Paths the person had edited themselves.
     pub paths: Vec<String>,
+    /// Paths the person had left out of this agent's earlier draft (not edits of theirs).
+    #[serde(default)]
+    pub left_out: Vec<String>,
 }
 
 fn kept_path(dir: &Path) -> PathBuf {

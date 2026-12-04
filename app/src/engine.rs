@@ -33,7 +33,7 @@ pub enum Msg {
     Swap(Box<Mix>),
     Slider { chain: u8, block: u8, value: f32 },
     Opt { chain: u8, block: u8, option: u8, value: f32 },
-    Levels { gain: [f32; N], audible: [bool; N], drums: f32, master: f32 },
+    Levels { gain: [f32; N], audible: [bool; N], drums: f32, master: f32, pan: [(f32, f32); N], drums_pan: (f32, f32) },
     /// The gain of each of the song's own tracks and buses now, in the order of the newest mixer's `free`
     /// (see `render::mix::FreeStem::gain`). Heard within one buffer.
     FreeGains([[f32; 2]; MAX_FREE]),
@@ -333,10 +333,11 @@ impl Core {
                         b.set_option_at(option as usize, value);
                     }
                 }
-                Msg::Levels { gain, audible, drums, master } => {
+                Msg::Levels { gain, audible, drums, master, pan, drums_pan } => {
                     if let Some(m) = self.newest() {
                         m.set_levels(gain, audible);
                         m.set_group_levels(drums, master);
+                        m.set_pans(pan, drums_pan);
                     }
                 }
                 Msg::FreeGains(g) => {

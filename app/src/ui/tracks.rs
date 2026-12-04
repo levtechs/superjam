@@ -305,6 +305,16 @@ pub enum FileTo {
     Zone(Option<u8>),
 }
 
+/// The name a sound file is shown by: "sounds/drums-1d9502c0.wav" -> "drums". Files copied into a project
+/// get "-" and eight hex digits added to keep them apart; that and the folder and extension are not his.
+pub fn sound_name(file: &str) -> String {
+    let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    match stem.rsplit_once('-') {
+        Some((head, tail)) if !head.is_empty() && tail.len() == 8 && tail.chars().all(|c| c.is_ascii_hexdigit()) => head.to_string(),
+        _ => stem,
+    }
+}
+
 /// "Kick 01.wav" -> "kick-01", not one of `taken`.
 pub fn row_name(path: &std::path::Path, taken: &[String]) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("sound");
@@ -509,7 +519,7 @@ impl St {
                         cp.rect_filled(r, 2.0, dim(colour, 0.35 * alpha));
                         cp.rect_stroke(r, 2.0, Stroke::new(1.0, dim(colour, 0.7 * alpha)), egui::StrokeKind::Inside);
                         if r.width() > 40.0 {
-                            let stem = std::path::Path::new(&a.file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                            let stem = sound_name(&a.file);
                             cp.with_clip_rect(r.intersect(cell)).text(r.left_top() + vec2(3.0, 0.0), egui::Align2::LEFT_TOP, stem, egui::FontId::proportional(9.0), v.text_color());
                         }
                     }
@@ -722,6 +732,15 @@ pub fn summary(t: &Track, sec: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_files_are_shown_by_their_own_name() {
+        assert_eq!(sound_name("sounds/drums-1d9502c0.wav"), "drums");
+        assert_eq!(sound_name("vocals_up-8c20039c.flac"), "vocals_up");
+        assert_eq!(sound_name("takes/riff-take.wav"), "riff-take");
+        assert_eq!(sound_name("kick-01.wav"), "kick-01");
+        assert_eq!(sound_name("-8c20039c.wav"), "-8c20039c");
+    }
 
     #[test]
     fn a_track_made_from_a_band_row_knows_its_row() {

@@ -280,6 +280,10 @@ fn a_song_nothing_was_kept_of_reviews_only_the_new_changes_and_refusals_stay() {
     // The person keeps only the kick change: the rest of the song (and their own track) stays.
     let o = sj::tools::call(&mut ctx_h, "keep_draft", &json!({"paths": ["track:Kick/drop"]}), Some("human".into()));
     assert!(!o.is_error, "{}", o.text);
+    // The agent is told what was kept, not only what was left out.
+    let g = call(&mut ctx, "get_tracks", json!({"as": "tester"}));
+    assert!(g.text.contains("kept this much of your draft: track:Kick"), "{}", g.text);
+    assert!(g.text.contains("They left out: track:Bass"), "{}", g.text);
     let t = tracks(&mut ctx);
     let names: Vec<&str> = t["tracks"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"Kick") && names.contains(&"Bass") && names.contains(&"My line"), "{names:?}");
@@ -289,6 +293,6 @@ fn a_song_nothing_was_kept_of_reviews_only_the_new_changes_and_refusals_stay() {
     // The agent re-runs the same script: the Bass intro it was refused does not come back.
     let o = call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": c}));
     assert_eq!(hits(&mut ctx, "Bass", "intro"), 0, "{}", o.text);
-    assert!(o.text.contains("kept theirs"), "{}", o.text);
+    assert!(o.text.contains("left your change out of an earlier draft"), "{}", o.text);
     let _ = std::fs::remove_dir_all(&dir);
 }

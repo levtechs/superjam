@@ -284,7 +284,9 @@ How the band locks together:
 Levels: `level_db` on `set_drums`, `set_bass` and `set_part` sets that part's level in this section only
 (-40 to +12 dB; written notes included). `vel` changes how hard it is played (the tone more than the level);
 on written notes it scales them by vel/90. `set_mix` sets a part's level for the whole song; `drums` as the
-target mutes or unmutes the whole kit.
+target mutes or unmutes the whole kit. `set_mix` `pan` (-1 left .. 1 right) places a band part, a drum bus or
+the whole kit (`drums`); the song's own tracks pan with `set_track`. `solo` takes one target, a list
+(`["bass", "keys"]`) or `""` to clear.
 
 Seeing it without rendering: `get_song` with `section` and `grid: true` (and `bars: '1-4'`) prints a
 sixteenth grid per bar, one row per lane: check a riff sits with the kick and the backbeat is on 2 and 4.

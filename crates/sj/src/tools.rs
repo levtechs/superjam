@@ -127,8 +127,8 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "set_mix",
-            description: "Sets a level in dB, mutes a source, or solos one target (solo: \"\" clears it). level_db on a source (kick, snare, bass, guitar ...) is that part's level going into its blocks, -60 to 12. level_db on 'drums' is the whole kit after its blocks, and on 'master' the whole mix just before the safety limiter (both -24 to 12, 0 is unchanged): turn 'master' down when a render says the limiter is catching many peaks.",
-            schema: schema(json!({"target": target, "level_db": {"type": "number"}, "mute": {"type": "boolean"}, "solo": {"type": "string"}}), &[]),
+            description: "Sets a level in dB, mutes a source, pans a band part or the kit (pan -1..1), or solos one or more targets (solo: \"bass\" or [\"bass\",\"keys\"]; \"\" clears it). level_db on a source (kick, snare, bass, guitar ...) is that part's level going into its blocks, -60 to 12. level_db on 'drums' is the whole kit after its blocks, and on 'master' the whole mix just before the safety limiter (both -24 to 12, 0 is unchanged): turn 'master' down when a render says the limiter is catching many peaks.",
+            schema: schema(json!({"target": target, "level_db": {"type": "number"}, "mute": {"type": "boolean"}, "pan": {"type": "number", "description": "-1 left .. 1 right, 0 the middle; a band part, a drum bus or 'drums'"}, "solo": {"description": "one target, a list of targets to solo together, or \"\" / [] to clear"}}), &[]),
         },
         ToolDef {
             name: "set_loop",
@@ -307,8 +307,14 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value, default_as: Option<String>)
     }
     if !kept.is_empty() {
         // For the window: which of the person's edits stayed (lines read "- <path>: kept theirs ...").
-        let paths: Vec<String> = kept.iter().filter_map(|l| l.strip_prefix("- ").and_then(|x| x.split_once(": kept theirs")).map(|(p, _)| p.to_string())).collect();
-        song::draft::note_kept(&dir, &song::draft::KeptTheirs { rev: after.as_ref().map(|a| a.rev).unwrap_or(0), by: who.clone(), paths });
+        let split = |l: &String| l.strip_prefix("- ").and_then(|x| x.split_once(": kept theirs")).map(|(p, rest)| (p.to_string(), rest.contains("left your change out")));
+        let (left, own): (Vec<_>, Vec<_>) = kept.iter().filter_map(split).partition(|(_, left)| *left);
+        song::draft::note_kept(&dir, &song::draft::KeptTheirs {
+            rev: after.as_ref().map(|a| a.rev).unwrap_or(0),
+            by: who.clone(),
+            paths: own.into_iter().map(|x| x.0).collect(),
+            left_out: left.into_iter().map(|x| x.0).collect(),
+        });
         out.text.push_str(&format!("\nThe person edited these themselves, so their version stays:\n{}\nPass `over` with a path (or [\"all\"]) only when they ask you to redo it.", kept.join("\n")));
         if let Some(d) = out.data.as_mut().and_then(|d| d.as_object_mut()) {
             d.insert("kept_theirs".into(), json!(kept));
@@ -435,9 +441,15 @@ pub fn diff(old: &State, new: &State) -> Vec<String> {
             out.push(format!("{} {t}", if new.mute.contains(*t) { "muted" } else { "unmuted" }));
         }
     }
+    for t in old.pans.keys().chain(new.pans.keys()).collect::<std::collections::BTreeSet<_>>() {
+        let (a, b) = (old.pans.get(t).copied().unwrap_or(0.0), new.pans.get(t).copied().unwrap_or(0.0));
+        if (a - b).abs() > 0.005 {
+            out.push(format!("panned {t} {}", pan_words(b as f64)));
+        }
+    }
     if old.solo != new.solo {
         out.push(match &new.solo {
-            Some(t) => format!("soloed {t}"),
+            Some(t) => format!("soloed {}", t.replace(",", " and ")),
             None => "cleared the solo".to_string(),
         });
     }
@@ -1299,10 +1311,35 @@ fn remove_block(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     Ok(Out::ok(format!("Removed {id} from {t}.")))
 }
 
+/// "30% left", "in the middle", "all the way right".
+fn pan_words(p: f64) -> String {
+    let side = if p < 0.0 { "left" } else { "right" };
+    match (p.abs() * 100.0).round() as i64 {
+        0 => "in the middle".into(),
+        100 => format!("all the way {side}"),
+        n => format!("{n}% {side}"),
+    }
+}
+
 fn set_mix(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     let target = s(a, "target");
     let mut said = Vec::new();
     ctx.session.update(|st| {
+        if let Some(p) = f(a, "pan") {
+            let t = target.clone().ok_or_else(|| anyhow!("give `target` with `pan`"))?;
+            if t == "master" || (t != "drums" && render::sources::source_index(&t).is_none()) {
+                bail!("pan belongs to a source ({}) or to 'drums' (the whole kit); the song's own tracks are panned with set_track", render::sources::SOURCES.join(", "));
+            }
+            if !(-1.0..=1.0).contains(&p) {
+                bail!("pan runs from -1 (left) to 1 (right); 0 is the middle");
+            }
+            if p.abs() < 0.005 {
+                st.pans.remove(&t);
+            } else {
+                st.pans.insert(t.clone(), p);
+            }
+            said.push(format!("{t} is panned {}", pan_words(p as f64)));
+        }
         if let Some(db) = f(a, "level_db") {
             let t = target.clone().ok_or_else(|| anyhow!("give `target` with `level_db`"))?;
             if t == "drums" || t == "master" {
@@ -1341,20 +1378,26 @@ fn set_mix(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             }
             said.push(format!("{t} is {}", if m { "muted" } else { "unmuted" }));
         }
-        if let Some(so) = s(a, "solo") {
+        // One target, several (a list, or names joined by commas), or "" / [] to clear.
+        let solo: Option<Vec<String>> = match a.get("solo") {
+            Some(Value::String(t)) => Some(t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()),
+            Some(Value::Array(v)) => Some(v.iter().filter_map(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()),
+            _ => None,
+        };
+        if let Some(so) = solo {
             if so.is_empty() {
                 st.solo = None;
                 said.push("solo cleared".to_string());
             } else {
-                if !is_target(&so) {
-                    bail!("'{so}' is not a target");
+                if let Some(bad) = so.iter().find(|t| !is_target(t)) {
+                    bail!("'{bad}' is not a target");
                 }
-                st.solo = Some(so.clone());
-                said.push(format!("{so} is soloed"));
+                st.solo = Some(so.join(","));
+                said.push(format!("{} {} soloed", so.join(" and "), if so.len() == 1 { "is" } else { "are" }));
             }
         }
         if said.is_empty() {
-            bail!("give level_db, mute or solo");
+            bail!("give level_db, pan, mute or solo");
         }
         Ok(())
     })?;

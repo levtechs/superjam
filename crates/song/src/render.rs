@@ -939,14 +939,14 @@ impl Heard<'_> {
 pub fn heard<'a>(loops: &'a Arc<Loops>, setup: &Setup) -> Result<Heard<'a>> {
     let mut parts = Vec::with_capacity(SOURCES.len());
     for (i, src) in SOURCES.iter().enumerate() {
-        let muted = setup.mute.contains(*src) || (DRUM_BUSES.contains(src) && setup.mute.contains("drums")) || setup.solo.as_deref().is_some_and(|s| s != *src && !(s == "drums" && DRUM_BUSES.contains(src)));
+        let muted = setup.mute.contains(*src) || (DRUM_BUSES.contains(src) && setup.mute.contains("drums")) || !render::mix::solo_lets(&setup.solo, src);
         let silent = loops.tracks.get(i).is_none_or(|t| !t.l.iter().chain(&t.r).any(|v| *v != 0.0));
         parts.push(if muted || silent {
             HeardPart::Silent
         } else {
             match setup.chains.get(*src).filter(|c| !c.is_empty()) {
                 Some(chain) => {
-                    let one = Setup { chains: [(src.to_string(), chain.clone())].into_iter().collect(), gains_db: setup.gains_db.clone(), mute: Default::default(), solo: None };
+                    let one = Setup { chains: [(src.to_string(), chain.clone())].into_iter().collect(), gains_db: setup.gains_db.clone(), mute: Default::default(), solo: None, pans: Default::default() };
                     HeardPart::Own(render::mix::render(loops, &one, Some(src), 1, false)?.audio)
                 }
                 None => HeardPart::Same(setup.gain_db(src)),

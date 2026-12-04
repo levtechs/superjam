@@ -274,6 +274,39 @@ impl St {
             blank(ui, BTN);
             cell(ui, c.fader, |ui| self.group_fader(ui, &view, 1, "master", c.fader, "How loud everything together is. Turn it down when the top bar says it is too loud."));
             let room = c.pan + c.extra + 2.0 * GAP;
+            // While something is soloed, this cell says what can be heard (so the rows below never move).
+            let soloed: Vec<(String, String)> = tv.as_ref().map(|tv| tv.tracks.iter().filter(|t| t.solo).map(|t| (t.id.clone(), t.name.clone())).collect()).unwrap_or_default();
+            let band_solo = view.solo.clone().filter(|s| !s.is_empty());
+            if band_solo.is_some() || !soloed.is_empty() {
+                let mut names: Vec<String> = soloed.iter().map(|(_, n)| n.clone()).collect();
+                for (k, solo) in render::mix::solo_list(&band_solo).into_iter().enumerate() {
+                    names.insert(k, the_lane(&view, solo));
+                }
+                let list = match names.as_slice() {
+                    [one] => one.clone(),
+                    [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                    [] => String::new(),
+                };
+                let said = format!("Only {list} can be heard.");
+                cell(ui, room.max(64.0), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let word = if room >= 150.0 { format!("{} soloed: hear all", names.len()) } else { "Hear all".to_string() };
+                        let hear = egui::Button::new(RichText::new(word).small().color(Color32::from_gray(20))).fill(DRAFT);
+                        if ui.add(hear).on_hover_text(format!("{said}\nClick to end every solo: everything can be heard again (except what is muted).")).clicked() {
+                            if band_solo.is_some() {
+                                self.set_solo("");
+                            }
+                            for (id, name) in &soloed {
+                                self.track_call("set_track", json!({ "track": id, "solo": false }), "Everything can be heard again (except what is muted).".to_string(), format!("soloing {name}"));
+                            }
+                            if soloed.is_empty() {
+                                self.say("Everything can be heard again (except what is muted).", false);
+                            }
+                        }
+                    });
+                });
+                return;
+            }
             let word = if room >= 120.0 { "Balance it for me" } else { "Balance" };
             cell(ui, room.max(64.0), |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -284,29 +317,6 @@ impl St {
                 });
             });
         });
-        let soloed: Vec<String> = tv.as_ref().map(|tv| tv.tracks.iter().filter(|t| t.solo).map(|t| t.name.clone()).collect()).unwrap_or_default();
-        let band_solo = view.solo.clone().filter(|s| !s.is_empty());
-        if band_solo.is_some() || !soloed.is_empty() {
-            ui.horizontal(|ui| {
-                let mut names = soloed.clone();
-                if let Some(solo) = &band_solo {
-                    names.insert(0, the_lane(&view, solo));
-                }
-                let list = match names.as_slice() {
-                    [one] => one.clone(),
-                    [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-                    [] => String::new(),
-                };
-                ui.add(egui::Label::new(RichText::new(format!("Only {list} can be heard.")).color(DRAFT).small()).truncate());
-                if let Some(_) = &band_solo {
-                    if ui.small_button("Hear everything").clicked() {
-                        self.set_solo("");
-                        let t = after_solo_text(&view);
-                        self.say(t, false);
-                    }
-                }
-            });
-        }
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // The rows in the Song tab's order: each band part that plays (or that the person brought back), with a
@@ -419,7 +429,7 @@ impl St {
 
     /// The whole kit as one row; says whether its single drums are open (they are drawn at the end).
     fn drums_strip(&mut self, ui: &mut Ui, c: Cols, view: &View) -> bool {
-        let drums_solo = view.solo.as_deref() == Some("drums");
+        let drums_solo = render::mix::solo_list(&view.solo).contains(&"drums");
         // The kit is one row; its six drums open below on a click (most of the time the drums are one thing).
         let open_id = egui::Id::new("mixer-drums-open");
         let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
@@ -444,12 +454,14 @@ impl St {
                     }
                 });
                 cell(ui, BTN, |ui| {
-                    if ui.selectable_label(drums_solo, "S").on_hover_text("Solo: hear only the drums. Click again to hear everything.").clicked() {
-                        self.set_solo(if drums_solo { "" } else { "drums" });
-                        self.say(if drums_solo { after_solo_text(view) } else { format!("Only {} can be heard. Click S again to hear everything.", the_lane(view, "drums")) }, false);
+                    if ui.selectable_label(drums_solo, "S").on_hover_text("Solo: hear only the drums, with anything else you soloed. Click again to take them out of the solo.").clicked() {
+                        let (list, said) = band_solo_after(view, "drums", !drums_solo);
+                        self.set_solo(&list);
+                        self.say(said, false);
                     }
                 });
                 cell(ui, c.fader, |ui| self.group_fader(ui, view, 0, "drums", c.fader, "All the drums together, after their blocks. 0 means as the single drums set them."));
+                self.band_extras(ui, c, view, "drums");
             });
             ui.data_mut(|d| d.insert_temp(open_id, open));
         }
@@ -502,15 +514,9 @@ impl St {
         let mut db = self.edits.get(&key).map(|e| e.value).unwrap_or(view.gains_db[i]);
         let before = db;
         let muted = view.mute[i];
-        let solo = view.solo.as_deref() == Some(s);
+        let solo = render::mix::solo_list(&view.solo).contains(&s);
         // Silent right now: muted, or something else is soloed.
-        let quiet = muted
-            || view.silent[i]
-            || match view.solo.as_deref() {
-                None | Some("") => false,
-                Some("drums") => !DRUM_BUSES.contains(&s),
-                Some(x) => x != s,
-            };
+        let quiet = muted || view.silent[i] || !render::mix::solo_lets(&view.solo, s);
         let (one, played) = song::lane_label(view.song.as_deref(), s);
         let title = given_name(view, s).or(one).unwrap_or_else(|| target_title(s).to_string());
         let mut hint = if played.is_empty() { row_hint(s, view.silent[i]) } else { format!("{} {played}", row_hint(s, view.silent[i])) };
@@ -531,9 +537,10 @@ impl St {
                 }
             });
             cell(ui, BTN, |ui| {
-                if ui.selectable_label(solo, "S").on_hover_text("Solo: hear only this. Click again to hear everything.").clicked() {
-                    self.set_solo(if solo { "" } else { s });
-                    self.say(if solo { after_solo_text(view) } else { format!("Only {name} can be heard. Click S again to hear everything.") }, false);
+                if ui.selectable_label(solo, "S").on_hover_text("Solo: hear only this, with anything else you soloed. Click again to take it out of the solo.").clicked() {
+                    let (list, said) = band_solo_after(view, s, !solo);
+                    self.set_solo(&list);
+                    self.say(said, false);
                 }
             });
             cell(ui, c.fader, |ui| {
@@ -550,6 +557,7 @@ impl St {
                     }
                 }
             });
+            self.band_extras(ui, c, view, s);
         });
         if db != before {
             self.edits.insert(key, Edit { value: db, at: Instant::now() });
@@ -858,4 +866,108 @@ fn solo_words(tv: &TracksView, id: &str, on: bool) -> String {
         [one] => format!("Only {one} can be heard. Click S again to hear everything."),
         [rest @ .., last] => format!("Only {} and {last} can be heard.", rest.join(", ")),
     }
+}
+
+impl St {
+    /// A band row's pan and Effects, in the same columns as a track's: the Effects menu lists the blocks on that
+    /// part (its chain in Blocks), each with an on/off tick like its card's On button. Band parts send nowhere, so
+    /// the sends' room stays empty and Effects lines up under the tracks' Effects.
+    fn band_extras(&mut self, ui: &mut Ui, c: Cols, view: &View, target: &str) {
+        // Pan, as on a track's row: drag sideways, double-click for the middle.
+        let now = if target == "drums" { Some(view.drums_pan) } else { SOURCES.iter().position(|x| *x == target).and_then(|i| view.pans.get(i).copied()) };
+        match now {
+            Some(now) => {
+                let mut moved = None;
+                cell(ui, c.pan, |ui| moved = held_pan(ui, c.pan, &format!("lane-{target}-pan"), now));
+                if let Some(p) = moved.filter(|p| (p - now).abs() > 0.001) {
+                    let name = the_lane(view, target);
+                    let t = target.to_string();
+                    self.mix_change(format!("where {name} sits"), move |me| {
+                        if let Some(v) = me.view.as_mut() {
+                            if t == "drums" {
+                                v.drums_pan = p;
+                            } else if let Some(i) = SOURCES.iter().position(|x| *x == t) {
+                                v.pans[i] = p;
+                            }
+                        }
+                        me.push_levels();
+                        me.call_quiet("set_mix", json!({ "target": t, "pan": p }));
+                    });
+                    self.say(format!("{} sits {} now. Undo puts it back.", song::cap_first(&name), pan_words(p)), false);
+                }
+            }
+            None => blank(ui, c.pan),
+        }
+        if c.extra <= 0.0 {
+            return;
+        }
+        let Some(ci) = view.chains.iter().position(|ch| ch.target == target) else {
+            blank(ui, c.extra);
+            return;
+        };
+        let blocks = view.chains[ci].blocks.clone();
+        let name = the_lane(view, target);
+        let lit = blocks.iter().any(|b| !self.bypassed.contains(&b.id)) && !self.dry;
+        let tip = if blocks.is_empty() {
+            format!("No blocks on {name} yet.")
+        } else {
+            blocks.iter().map(|b| format!("{}: {}", b.name, if self.bypassed.contains(&b.id) || self.dry { "off" } else { "on" })).collect::<Vec<_>>().join("\n")
+        };
+        let mut flip: Option<(usize, bool)> = None;
+        let mut open_blocks = false;
+        let menu = |ui: &mut Ui, flip: &mut Option<(usize, bool)>, open_blocks: &mut bool, bypassed: &std::collections::BTreeSet<String>, dry: bool| {
+            ui.label(RichText::new("Effects").small().weak());
+            if blocks.is_empty() {
+                ui.label(RichText::new(format!("No blocks on {name} yet.")).weak());
+            }
+            for (bi, b) in blocks.iter().enumerate() {
+                let mut on = !bypassed.contains(&b.id);
+                let r = ui.add_enabled(!dry, egui::Checkbox::new(&mut on, &b.name)).on_hover_text(format!("Switches {} off to hear the difference. Not saved.", b.name));
+                if r.changed() {
+                    *flip = Some((bi, on));
+                }
+            }
+            ui.separator();
+            if ui.button(if blocks.is_empty() { "Add one in Blocks" } else { "Open in Blocks" }).clicked() {
+                *open_blocks = true;
+                ui.close();
+            }
+        };
+        cell(ui, c.extra, |ui| {
+            let bypassed = self.bypassed.clone();
+            let dry = self.dry;
+            if c.one {
+                menu_lit(ui, "More", lit, |ui| menu(ui, &mut flip, &mut open_blocks, &bypassed, dry)).on_hover_text(tip);
+            } else {
+                let skip = if c.inline { c.extra - button_w(ui, "Effects") - GAP } else { button_w(ui, "Sends") };
+                blank(ui, skip);
+                menu_lit(ui, "Effects", lit, |ui| menu(ui, &mut flip, &mut open_blocks, &bypassed, dry)).on_hover_text(tip);
+            }
+        });
+        if let Some((bi, on)) = flip {
+            let b = blocks[bi].clone();
+            self.set_block_on(ci, bi, &b, on);
+            self.say(format!("{} on {name} is {} (just to listen; not saved).", b.name, if on { "on" } else { "off" }), false);
+        }
+        if open_blocks {
+            self.want_panel = Some(Tab::Blocks);
+        }
+    }
+}
+
+/// The band solo after part `s` goes in (`on`) or out, as the comma list `set_mix` takes, and what can be heard then
+/// ("Only Drums and Low end can be heard."), free tracks soloed included.
+fn band_solo_after(view: &View, s: &str, on: bool) -> (String, String) {
+    let mut list: Vec<String> = render::mix::solo_list(&view.solo).into_iter().map(String::from).filter(|x| x != s).collect();
+    if on {
+        list.push(s.to_string());
+    }
+    let mut names: Vec<String> = list.iter().map(|x| the_lane(view, x)).collect();
+    names.extend(view.tracks.as_ref().map(|t| t.tracks.iter().filter(|t| t.solo).map(|t| t.name.clone()).collect::<Vec<_>>()).unwrap_or_default());
+    let said = match names.as_slice() {
+        [] => after_solo_text(view),
+        [one] => format!("Only {one} can be heard. Click S again to hear everything."),
+        [rest @ .., last] => format!("Only {} and {last} can be heard.", rest.join(", ")),
+    };
+    (list.join(","), said)
 }

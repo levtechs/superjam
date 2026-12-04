@@ -410,6 +410,23 @@ fn band_to_track(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
         }
     }
     let fx_names: Vec<String> = track.fx.iter().map(|f| f.block.clone()).collect();
+    // The names the person sees in Blocks and the Mixer (the block's own name, else its id).
+    let fx_titles: Vec<String> = {
+        let st = ctx.session.load().ok();
+        track
+            .fx
+            .iter()
+            .map(|f| {
+                st.as_ref()
+                    .and_then(|st| st.blocks.get(&f.block))
+                    .and_then(|e| std::fs::read_to_string(ctx.session.block_dir(&f.block, e.versions).join("manifest.json")).ok())
+                    .and_then(|t| serde_json::from_str::<pedal::manifest::Manifest>(&t).ok())
+                    .map(|m| m.name)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| f.block.clone())
+            })
+            .collect()
+    };
     song.tracks.push(track);
     let note = format!("{} turned the {lane} lane into track {name}", by(who));
     let saved = store::save(&dir, song, &note)?;
@@ -439,11 +456,14 @@ fn band_to_track(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
     if !not_carried.is_empty() {
         text.push_str(&format!(" These blocks did not come along: {}; put them back with set_track fx if you want them.", not_carried.join(", ")));
     }
+    if !fx_titles.is_empty() {
+        text.push_str(&format!(" In the window, {} now {} on the track \"{name}\" (Mixer: its Effects menu).", fx_titles.join(", "), if fx_titles.len() == 1 { "sits" } else { "sit" }));
+    }
     text.push_str(&format!(" Song version {} (undo_song brings the lane back).", saved.rev));
     let data = json!({
         "track": name, "sound": sound, "level_db": level_db, "mute": mute, "notes": total_notes,
         "sections": per_sec.iter().map(|(s, w)| json!({"section": s, "what": w})).collect::<Vec<_>>(),
-        "varied": varied, "not_in_order": left, "blocks_left_behind": not_carried, "rev": saved.rev
+        "varied": varied, "not_in_order": left, "blocks_left_behind": not_carried, "blocks_moved": fx_titles, "rev": saved.rev
     });
     Ok(Out { text, data: Some(data), ..Default::default() })
 }

@@ -803,6 +803,9 @@ fn keep_draft(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
         if let Err(e) = song::edits::refuse(dir, &cur, &saved) {
             eprintln!("superjam: could not record the parts left out: {e:#}");
         }
+        if let Err(e) = song::edits::kept(dir, &kept, &cur, &saved) {
+            eprintln!("superjam: could not record the parts kept: {e:#}");
+        }
     }
     let mut text = format!("Kept {}: {}. The rest of the draft is dropped; version {} plays{by}. undo_song brings the draft back.", if n == 1 { "1 part".to_string() } else { format!("{n} parts") }, paths.join(", "), saved.rev);
     if !notes.is_empty() {

@@ -83,6 +83,9 @@ pub struct State {
     pub mute: BTreeSet<String>,
     #[serde(default)]
     pub solo: Option<String>,
+    /// Pan per target (-1 left .. 1 right), set with set_mix pan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pans: BTreeMap<String, f32>,
     #[serde(default)]
     pub chains: BTreeMap<String, Vec<Slot>>,
     #[serde(default)]

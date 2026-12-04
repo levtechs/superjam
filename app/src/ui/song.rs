@@ -135,13 +135,13 @@ impl St {
 
     fn set_mute_now(&mut self, sources: &[&'static str], on: bool) {
         // Muting the part that is soloed ends the solo: the two together would mean silence.
-        let solo = self.view.as_ref().and_then(|v| v.solo.clone()).filter(|x| !x.is_empty());
+        // (With several soloed, only the muted ones leave the solo.)
         if on {
-            if let Some(x) = solo {
-                let covered = if x == "drums" { render::sources::DRUM_BUSES.iter().all(|d| sources.contains(d)) } else { sources.contains(&x.as_str()) };
-                if covered {
-                    self.set_solo("");
-                }
+            let solo: Vec<String> = self.view.as_ref().map(|v| render::mix::solo_list(&v.solo).into_iter().map(String::from).collect()).unwrap_or_default();
+            let covered = |x: &str| if x == "drums" { render::sources::DRUM_BUSES.iter().all(|d| sources.contains(d)) } else { sources.contains(&x) };
+            if solo.iter().any(|x| covered(x)) {
+                let left: Vec<String> = solo.into_iter().filter(|x| !covered(x)).collect();
+                self.set_solo(&left.join(","));
             }
         }
         if let Some(v) = self.view.as_mut() {
@@ -157,17 +157,25 @@ impl St {
         }
     }
 
-    /// Hears only this, or everything again with "" (instant; remembered in the project).
+    /// Hears only these (a comma list: "bass,drums"), or everything again with "" (instant; remembered in
+    /// the project).
     pub(crate) fn set_solo(&mut self, target: &str) {
-        let label = if target.is_empty() { "hearing everything again".to_string() } else { format!("the solo on the {}", crate::widgets::target_title(target).to_lowercase()) };
+        let names: Vec<String> = render::mix::solo_list(&Some(target.to_string())).into_iter().map(|t| crate::widgets::target_title(t).to_lowercase()).collect();
+        let label = match names.as_slice() {
+            [] => "hearing everything again".to_string(),
+            [one] => format!("the solo on the {one}"),
+            [rest @ .., last] => format!("the solo on the {} and {last}", rest.join(", ")),
+        };
         let t = target.to_string();
         self.mix_change(label, move |me| me.set_solo_now(&t));
     }
 
     fn set_solo_now(&mut self, target: &str) {
         // Soloing a muted part brings it back: solo means "hear this".
-        if !target.is_empty() {
-            let srcs: Vec<&'static str> = if target == "drums" { render::sources::DRUM_BUSES.to_vec() } else { render::sources::SOURCES.iter().copied().filter(|s| *s == target).collect() };
+        let given = Some(target.to_string());
+        let list = render::mix::solo_list(&given);
+        if !list.is_empty() {
+            let srcs: Vec<&'static str> = render::sources::SOURCES.iter().copied().filter(|s| list.iter().any(|t| t == s || (*t == "drums" && render::sources::DRUM_BUSES.contains(s)))).collect();
             let muted: Vec<&'static str> = srcs.into_iter().filter(|s| self.view.as_ref().and_then(|v| render::sources::SOURCES.iter().position(|x| x == s).map(|i| v.mute[i])).unwrap_or(false)).collect();
             if !muted.is_empty() {
                 if let Some(v) = self.view.as_mut() {
@@ -223,6 +231,30 @@ impl St {
         let odd_key: Vec<(String, String)> = match &main_key {
             Some((_, mk)) if judge => keyed.iter().filter(|k| !sits(k, mk) && !clashes.iter().any(|c| c.id == k.0)).map(|k| (k.0.clone(), k.1.clone())).collect(),
             _ => Vec::new(),
+        };
+        // Moving parts to another key is offered only right after he picked a key himself. Otherwise (an
+        // agent's song, a guessed key) he never asked about keys: the difference is a note on the Key button.
+        let chosen = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new(KEY_CHOSEN)));
+        let odd_key = if song.key_set && chosen.as_deref() == Some(song.key.as_str()) {
+            ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new(KEY_NOTE)));
+            odd_key
+        } else {
+            let note = match (&main_key, odd_key.first()) {
+                (Some((_, m)), Some((id, k))) => {
+                    let more = if odd_key.len() > 1 { format!(" ({} more parts too)", odd_key.len() - 1) } else { String::new() };
+                    Some(format!("{} sounds in {k}, the rest of the song in {m}{more}.", self.part_name(id)))
+                }
+                _ => None,
+            };
+            ui.ctx().data_mut(|d| match note {
+                Some(n) => {
+                    d.insert_temp(egui::Id::new(KEY_NOTE), n);
+                }
+                None => {
+                    d.remove::<String>(egui::Id::new(KEY_NOTE));
+                }
+            });
+            Vec::new()
         };
         if odd.is_empty() && odd_key.is_empty() {
             return;
@@ -289,7 +321,7 @@ impl St {
                         self.call_undo("set_key", json!({ "key": to }), said, None);
                     }
                     if ui.add_enabled(!busy, egui::Button::new(format!("Make {k} the song's key")).small()).on_hover_text("Keeps the song as it is and calls its key what it really is.").clicked() {
-                        self.choose_key(&k, song);
+                        self.choose_key(ui.ctx(), &k, song);
                     }
                 });
                 return;
@@ -585,12 +617,7 @@ impl St {
                 continue;
             }
             let drum = render::sources::DRUM_BUSES.contains(s);
-            let quiet = v.mute.get(i).copied().unwrap_or(false)
-                || match solo.as_deref() {
-                    None => false,
-                    Some("drums") => !drum,
-                    Some(x) => x != *s,
-                };
+            let quiet = v.mute.get(i).copied().unwrap_or(false) || !render::mix::solo_lets(&solo, s);
             if quiet {
                 let name = if drum { "drums".to_string() } else { crate::widgets::target_title(s).to_lowercase() };
                 if !out.contains(&name) {
@@ -1210,8 +1237,10 @@ impl St {
         let colour = target_colour(label);
         let idx: Vec<usize> = row_sources(label).iter().filter_map(|s| render::sources::SOURCES.iter().position(|x| x == s)).collect();
         let muted = !idx.is_empty() && idx.iter().all(|&k| view.mute.get(k).copied().unwrap_or(false));
-        let soloed = view.solo.as_deref() == Some(label);
-        let quiet = muted || view.solo.as_deref().is_some_and(|s| !s.is_empty() && s != label);
+        // Several can be soloed at once ("bass,drums"): a row is soloed when it is in the list.
+        let solo_list = render::mix::solo_list(&view.solo);
+        let soloed = solo_list.contains(&label);
+        let quiet = muted || (!solo_list.is_empty() && !soloed && !solo_list.contains(&"master"));
         let (one, hint) = if matches!(label, "guitar" | "keys" | "lead") { lane_label(Some(song), label) } else { (None, String::new()) };
         let part_inst = only.and_then(|id| song.sections.iter().find(|x| x.id == id)).and_then(|x| x.parts.iter().find(|(l, _)| l == label).map(|(_, inst)| inst_title(inst).to_lowercase()));
         let named = lane_named(view, label);
@@ -1235,7 +1264,7 @@ impl St {
         if ui.put(mr, egui::Button::selectable(muted, RichText::new("M").small())).on_hover_text(format!("Mute: silence the {label}. Click again to bring it back.")).clicked() {
             row_hit = Some(true);
         }
-        if ui.put(sr, egui::Button::selectable(soloed, RichText::new("S").small())).on_hover_text(format!("Solo: hear only the {label}. Click again to hear everything.")).clicked() {
+        if ui.put(sr, egui::Button::selectable(soloed, RichText::new("S").small())).on_hover_text(format!("Solo: hear only the {label}, with anything else you soloed. Click again to take it out of the solo.")).clicked() {
             row_hit = Some(false);
         }
         // Each part's own stripe, so the parts line up with their tabs above.
@@ -1405,10 +1434,22 @@ impl St {
                 self.set_mute(&srcs, on);
                 self.say(if on { format!("Muted: {label}.") } else { format!("Back: {label}.") }, false);
             } else {
+                // In or out of the solo, the others soloed stay soloed.
                 let on = !soloed;
-                self.set_solo(if on { label } else { "" });
-                let after = super::after_solo_text(view);
-                self.say(if on { format!("Only the {label} can be heard. Click S again to hear everything.") } else { after }, false);
+                let mut list: Vec<String> = render::mix::solo_list(&view.solo).into_iter().map(String::from).filter(|x| x != label).collect();
+                if on {
+                    list.push(label.to_string());
+                }
+                self.set_solo(&list.join(","));
+                let names: Vec<String> = list.iter().map(|x| lane_named(view, x).unwrap_or_else(|| x.clone())).collect();
+                self.say(
+                    match names.as_slice() {
+                        [] => super::after_solo_text(view),
+                        [one] => format!("Only the {one} can be heard. Click S again to hear everything."),
+                        [rest @ .., last] => format!("Only the {} and {last} can be heard. Click S again to take one out.", rest.join(", ")),
+                    },
+                    false,
+                );
             }
             return;
         }
@@ -1472,7 +1513,16 @@ impl St {
         (
             "band_to_track",
             json!({ "lane": label, "name": name }),
-            format!("{name} is a track now: double-click a part on it to change any note. Undo turns it back."),
+            {
+                // Its blocks go with it, out of the Blocks panel: say where they are now.
+                let blocks: Vec<String> = view.chains.iter().filter(|c| c.target == label).flat_map(|c| c.blocks.iter().map(|b| b.name.clone())).collect();
+                let moved = match blocks.len() {
+                    0 => String::new(),
+                    1 => format!(" {} moved with it: Mixer > {name} > Effects.", blocks[0]),
+                    _ => format!(" {} moved with it: Mixer > {name} > Effects.", and_list(&blocks)),
+                };
+                format!("{name} is a track now: double-click a part on it to change any note.{moved} Undo turns it back.")
+            },
             format!("making {title} a track"),
         )
     }
@@ -1773,6 +1823,15 @@ pub(super) fn short_names(title: &str) -> Vec<String> {
     }
     out.dedup();
     out
+}
+
+/// "A", "A and B", "A, B and C".
+fn and_list(x: &[String]) -> String {
+    match x {
+        [] => String::new(),
+        [a] => a.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// The arranging moves on one part of the order.
@@ -2145,6 +2204,10 @@ pub(crate) fn inst_title(name: &str) -> String {
 /// The twelve tonics, as the key menu spells them.
 const TONICS: [&str; 12] = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
 /// Minor keys as guitarists name them (C# minor, G# minor).
+/// The key the person picked from the Key menu in this sitting: only then are parts in other keys offered a move.
+const KEY_CHOSEN: &str = "song-key-chosen";
+/// A part in another key, said on the Key button's hover when no move is offered.
+const KEY_NOTE: &str = "song-key-note";
 const MINOR_TONICS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B"];
 
 impl St {
@@ -2171,7 +2234,7 @@ impl St {
             format!("Key: {}  \u{23f7}", song.key)
         } else {
             match count.first() {
-                Some(c) => format!("Key: {}?  \u{23f7}", c.1),
+                Some(c) => format!("Key: {}  \u{23f7}", c.1),
                 None => "Key  \u{23f7}".to_string(),
             }
         };
@@ -2182,7 +2245,7 @@ impl St {
                 for (_, k, n) in count.iter().take(4) {
                     let text = format!("{k}  ({n} {})", if *n == 1 { "idea" } else { "ideas" });
                     if ui.add(egui::Button::new(text).selected(song.key_set && crate::builder::key_sig(&song.key) == crate::builder::key_sig(k) && song.key == *k)).clicked() {
-                        self.choose_key(k, song);
+                        self.choose_key(ui.ctx(), k, song);
                         ui.close();
                     }
                 }
@@ -2193,21 +2256,27 @@ impl St {
                     for t in if mode == "minor" { MINOR_TONICS } else { TONICS } {
                         let k = format!("{t} {mode}");
                         if cols[c].add(egui::Button::new(&k).selected(song.key_set && song.key == k)).clicked() {
-                            self.choose_key(&k, song);
+                            self.choose_key(cols[c].ctx(), &k, song);
                             cols[c].close();
                         }
                     }
                 }
             });
         });
-        r.response.on_hover_text(if song.key_set {
-            "The key you chose for the song."
+        let base = if song.key_set {
+            "The key the song is in."
         } else {
-            "Not chosen yet: this is the key most of your ideas are in. Pick one to judge every part against it."
+            "A guess: the key most of your ideas are in. Pick one if it sounds wrong."
+        };
+        let note = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new(KEY_NOTE)));
+        r.response.on_hover_text(match note {
+            Some(n) => format!("{base}\n{n}"),
+            None => base.to_string(),
         });
     }
 
-    fn choose_key(&mut self, key: &str, song: &crate::builder::SongView) {
+    fn choose_key(&mut self, ctx: &egui::Context, key: &str, song: &crate::builder::SongView) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(KEY_CHOSEN), key.to_string()));
         if song.key_set && song.key == key {
             return;
         }
