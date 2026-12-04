@@ -234,11 +234,15 @@ struct Decoded {
 }
 
 /// A WAV file, read once while it stays the same.
-fn decoded(path: &Path) -> Result<Arc<Decoded>> {
+fn decoded_cache() -> &'static Mutex<Lru<Arc<Decoded>>> {
     static C: OnceLock<Mutex<Lru<Arc<Decoded>>>> = OnceLock::new();
     // Kept whole even when lean: one long recording is often cut into many clips, and reading it again for each one
     // costs seconds.
-    let c = C.get_or_init(|| Mutex::new(Lru::new(256 << 20)));
+    C.get_or_init(|| Mutex::new(Lru::new(256 << 20)))
+}
+
+fn decoded(path: &Path) -> Result<Arc<Decoded>> {
+    let c = decoded_cache();
     let path = &kit::sound_file::find(path);
     let key = hash_of(&[&path, &stamp(path)]);
     if let Some(d) = c.lock().unwrap().get(key) {
@@ -1237,9 +1241,17 @@ static DISK_LOADS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// Drops every render kept in memory, as a new process starts.
 #[cfg(test)]
 fn forget_memory() {
+    release();
+}
+
+/// Drops every track, piece and decoded file kept in memory. The window calls it when it leaves a project (for
+/// the start page or another project): what it held is that project's, and coming back starts warm from the
+/// piece files on disk.
+pub fn release() {
     *lasts().lock().unwrap() = Lru::new(cap(1024 << 20));
-    *chunks().lock().unwrap() = Lru::new(cap(512 << 20));
+    *chunks().lock().unwrap() = Lru::new(if LEAN.load(std::sync::atomic::Ordering::Relaxed) { 128 << 20 } else { 512 << 20 });
     *fx_pieces().lock().unwrap() = Lru::new(cap(512 << 20));
+    *decoded_cache().lock().unwrap() = Lru::new(256 << 20);
     extents().lock().unwrap().clear();
 }
 

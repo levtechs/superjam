@@ -350,6 +350,8 @@ impl App {
     /// Closes this project and opens another in the same window.
     fn open_project(&mut self, ctx: &egui::Context, dir: PathBuf) {
         self.st.save_tape();
+        // What the last project's renders kept in memory is of no use to this one.
+        ::song::track_render::release();
         let name = sj::session::project_name(&dir);
         match Self::new(ctx, Options { session: Some(dir.clone()), audio: self.audio, input_wav: None, home: false }) {
             Ok(mut new) => {
@@ -712,6 +714,8 @@ impl App {
         if std::mem::take(&mut self.st.want_home) {
             self.st.go_quiet();
             self.home = true;
+            // The project's tracks need not stay in memory while the start page shows.
+            std::thread::spawn(::song::track_render::release);
         }
         if self.home {
             self.home_page(ui);
