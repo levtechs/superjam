@@ -41,9 +41,16 @@ impl St {
             });
             return;
         }
+        // A band part that no longer plays anywhere (its notes became a track) keeps its blocks out of sight,
+        // unless one waits for a Keep or Discard.
+        let rows: Option<Vec<&str>> = view.song.as_ref().map(|song| self.band_rows(&view, song).iter().map(|(l, _)| *l).collect());
+        let gone = |target: &str| match (super::song::row_of_target(target), &rows) {
+            (Some(row), Some(rows)) => !rows.contains(&row),
+            _ => false,
+        };
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             for (c, chain) in view.chains.iter().enumerate() {
-                if chain.blocks.is_empty() {
+                if chain.blocks.is_empty() || (gone(chain.target) && !chain.blocks.iter().any(|b| b.draft)) {
                     continue;
                 }
                 let colour = target_colour(chain.target);

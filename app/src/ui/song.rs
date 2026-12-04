@@ -1818,6 +1818,11 @@ impl St {
     }
 }
 
+/// The band row a block target belongs to ("snare" is the drums' row); None for master and the rest.
+pub(super) fn row_of_target(target: &str) -> Option<&'static str> {
+    ROWS.iter().find(|(l, srcs)| *l == target || srcs.contains(&target)).map(|(l, _)| *l)
+}
+
 /// The band's parts, for "+ Track": (row, its name in the menu).
 pub(super) fn band_parts() -> Vec<&'static str> {
     ROWS.iter().map(|(l, _)| *l).collect()
