@@ -557,7 +557,7 @@ nothing else can hold it, and then say how it was made in `made_by`.
   `{"kind": "audio", "id": "riser", "file": "out/riser.wav", "at": 0, "src_start_s", "len_s", "gain_db",
   "fade_in_s", "fade_out_s", "semitones", "played_bpm", "reverse", "speed", "loop_bars", "made_by"}`.
 - **Kits** (`add_kit`): named rows, each a WAV played as recorded (`gain_db`, `pan`, `semitones`, `choke`,
-  `alt` round robins, `start_s`/`len_s`). Built in: `kit:naked-drums`, `kit:club`, `kit:house`.
+  `alt` round robins, `start_s`/`len_s`). Built in: `kit:naked-drums` (an acoustic kit recorded with six microphones: a track's `mics` sets each one's level, e.g. `{"room": -6}`), `kit:club`, `kit:house`.
   A sound of your own (a zap, a riser, your kick) from a Faust program: `create_sound` (see Making
   instruments), which adds it as a row of a project kit. **Samplers** (`add_sampler`):
   zones of keys, each a WAV moved in pitch from its `root`. Both live in the project library, not in a draft.

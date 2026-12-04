@@ -85,12 +85,16 @@ fn band_to_track_keeps_what_played() {
         perf.notes.iter().filter(|(k, _)| song::perform::lane_of(k) == "bass").map(|(_, (_, ns))| ns.iter().filter(|n| inside(n.start_s)).count()).sum();
     assert!(drum_hits > 10 && bass_notes > 4, "{drum_hits} {bass_notes}");
 
+    // The person turned the snare down in the mixer: the track's microphones keep that balance.
+    call(&mut ctx, "set_mix", json!({"target": "snare", "level_db": -14.0}));
     let t = call(&mut ctx, "band_to_track", json!({"lane": "drums", "as": "bot"}));
     assert!(t.contains("now yours to edit"), "{t}");
     let s = load(&dir);
     assert_eq!(s.parent, song0.rev, "one song version");
     let tr = s.tracks.iter().find(|t| t.name == "Drums").expect("a Drums track");
     assert_eq!(tr.sound, "kit:naked-drums");
+    let mic = |m: &str| tr.mics.get(m).copied().unwrap_or(0.0);
+    assert!(mic("snare") <= mic("kick") - 3.5, "the snare stays down: {:?}", tr.mics);
     let notes: Vec<_> = tr.parts["c"].iter().flat_map(|c| match c {
         Clip::Notes(n) => n.notes.clone(),
         _ => vec![],

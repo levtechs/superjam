@@ -14,7 +14,7 @@ use song::tracks::{Bus, Clip, Curve, KitDef, KitRow, Library, SamplerDef, Track,
 use song::{Song, store};
 use std::collections::BTreeSet;
 
-const TRACK_KEYS: [&str; 11] = ["role", "sound", "out", "level_db", "pan", "mute", "solo", "sends", "fx", "duck", "color"];
+const TRACK_KEYS: [&str; 12] = ["role", "sound", "out", "level_db", "pan", "mute", "solo", "sends", "fx", "duck", "color", "mics"];
 const BUS_KEYS: [&str; 6] = ["fx", "level_db", "pan", "out", "mute", "duck"];
 
 fn str_list(v: &Value) -> Vec<String> {

@@ -507,13 +507,13 @@ class Track(_Owner):
 
     def set(self, **settings):
         """Change settings: sound, role, out, level_db, pan, mute, solo, color, rename; fx=[...] replaces the chain,
-        sends={bus: db} all sends."""
+        sends={bus: db} all sends; mics={"snare": -3, "room": -6} sets kit:naked-drums' microphone levels in dB."""
         for k, v in settings.items():
             if self._chain(k, v):
                 continue
-            if k not in ("sound", "role", "out", "level_db", "pan", "mute", "solo", "color", "rename"):
+            if k not in ("sound", "role", "out", "level_db", "pan", "mute", "solo", "color", "rename", "mics"):
                 raise SuperJamError(f"track '{self.name}': no setting '{k}' (sound, role, out, level_db, pan, mute, "
-                                    "solo, color, rename, fx, sends)")
+                                    "solo, color, rename, mics, fx, sends)")
             self._set[k] = v
         return self
 

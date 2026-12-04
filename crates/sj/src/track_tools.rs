@@ -41,6 +41,7 @@ pub fn defs() -> Vec<ToolDef> {
         "level_db": {"type": "number", "description": "-60 to +12."},
         "pan": {"type": "number", "description": "-1 (left) to 1 (right)."},
         "color": {"type": "string", "description": "#rrggbb."},
+        "mics": {"type": "object", "description": "kit:naked-drums only: each microphone's level in dB, e.g. {\"snare\": -3, \"room\": -6} (kick, snare, hats, toms, overheads, room)."},
     });
     let mut set_props = settings.clone();
     set_props["track"] = track.clone();
@@ -308,7 +309,7 @@ fn edit(ctx: &Ctx, name: &str, a: &Value) -> Result<Out> {
         "set_track" => {
             let i = track_idx(&song, &need_s(a, "track")?)?;
             let old_name = song.tracks[i].name.clone();
-            let mut t: Track = overlay(&song.tracks[i], a, &["name", "sound", "role", "out", "level_db", "pan", "mute", "solo", "sends", "fx", "duck", "color"], &format!("track {old_name}"))?;
+            let mut t: Track = overlay(&song.tracks[i], a, &["name", "sound", "role", "out", "level_db", "pan", "mute", "solo", "sends", "fx", "duck", "color", "mics"], &format!("track {old_name}"))?;
             t.id = song.tracks[i].id.clone();
             if t.name != old_name {
                 if song.tracks.iter().any(|x| x.name == t.name) {

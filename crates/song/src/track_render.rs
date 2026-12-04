@@ -270,8 +270,8 @@ pub fn builtin_kit_dir(id: &str) -> Option<PathBuf> {
 /// What plays a track's notes.
 enum Sound {
     Inst(Arc<dyn inst::Instrument>),
-    /// The multi-microphone acoustic kit.
-    Naked,
+    /// The multi-microphone acoustic kit, with each microphone's level in dB (the track's `mics`).
+    Naked(BTreeMap<String, f32>),
     /// A kit made of files, and the folder its files are named from.
     Kit(KitDef, Option<PathBuf>),
     Sampler(SamplerDef),
@@ -281,7 +281,7 @@ fn sound(name: &str, lib: &Library) -> Result<Sound> {
     let n = name.trim();
     if let Some(id) = n.strip_prefix("kit:") {
         if id == "naked-drums" {
-            return Ok(Sound::Naked);
+            return Ok(Sound::Naked(BTreeMap::new()));
         }
         if let Some(k) = lib.kits.get(id) {
             return Ok(Sound::Kit(k.clone(), None));
@@ -563,7 +563,7 @@ fn render_notes(snd: &Sound, base: Option<&Path>, evs: &[Ev], rate: u32, seed: u
                 i.render_moving(&ns, rate, end + NOTE_TAIL_S, seed, moves)
             }
         }
-        Sound::Naked => {
+        Sound::Naked(mics) => {
             let kit = crate::render::kit()?;
             let mut hits = Vec::new();
             for e in evs {
@@ -587,7 +587,7 @@ fn render_notes(snd: &Sound, base: Option<&Path>, evs: &[Ev], rate: u32, seed: u
             for (bus, s) in stems {
                 // The hi-hat sits a little left, and each drum is trimmed, as in the band's kit.
                 let mut s = if bus == "hats" { crate::render::pan(&s, -0.3) } else { s };
-                crate::render::scale(&mut s, crate::render::trim_db(&bus));
+                crate::render::scale(&mut s, crate::render::trim_db(&bus) + mics.get(bus.as_str()).copied().unwrap_or(0.0));
                 crate::render::add_into(&mut out, &s);
             }
             Ok(out)
@@ -1270,7 +1270,7 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Posted>
                 Clip::Notes(nc) => {
                     let s = if nc.sound.is_empty() { &t.sound } else { &nc.sound };
                     let moving: Vec<&Curve> = t.curves.get(&p.id).map(|v| v.iter().filter(|c| c.param.starts_with("sound:")).collect()).unwrap_or_default();
-                    hash_of(&[&json(c), s, &sound_stamp(s, &ctx.lib, ctx.dir), &p.tempo.to_bits(), &ctx.rate, &ctx.song.seed, &t.id, &json(&moving)])
+                    hash_of(&[&json(c), s, &sound_stamp(s, &ctx.lib, ctx.dir), &p.tempo.to_bits(), &ctx.rate, &ctx.song.seed, &t.id, &json(&moving), &json(&t.mics)])
                 }
                 Clip::Audio(a) => hash_of(&[&json(c), &stamp(&resolve_file(ctx.dir, &a.file)), &p.tempo.to_bits(), &p.meter, &ctx.rate, &ctx.dir]),
             };
@@ -1295,7 +1295,11 @@ fn render_track(t: &Track, ctx: &Ctx, notes: &mut Vec<String>) -> Result<Posted>
                             bail!("the track '{}' has notes but no sound to play them", t.name);
                         }
                         if !sounds.contains_key(&s) {
-                            sounds.insert(s.clone(), sound(&s, &ctx.lib).with_context(|| format!("the track '{}'", t.name))?);
+                            let mut snd = sound(&s, &ctx.lib).with_context(|| format!("the track '{}'", t.name))?;
+                            if let Sound::Naked(m) = &mut snd {
+                                m.clone_from(&t.mics);
+                            }
+                            sounds.insert(s.clone(), snd);
                         }
                         let seed = crate::perform::seed_for(ctx.song.seed, 0, &format!("{}/{}", t.id, nc.id));
                         let curves = t.curves.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -1644,7 +1648,10 @@ fn bus_order(buses: &[Bus]) -> Result<Vec<usize>> {
 /// sound at its level and pan, without its effects. At most `max_s` long, faded at the end.
 pub fn audition(track: &Track, dir: Option<&Path>, key: Key, vel: u8, dur_s: f64, rate: u32, max_s: f64) -> Result<Stem> {
     let lib = dir.map(Library::load).unwrap_or_default();
-    let snd = sound(&track.sound, &lib)?;
+    let mut snd = sound(&track.sound, &lib)?;
+    if let Sound::Naked(m) = &mut snd {
+        m.clone_from(&track.mics);
+    }
     let evs = [Ev { t: 0.0, dur: dur_s.max(0.02), key, vel: vel.clamp(1, 127), glide: false }];
     let mut notes = Vec::new();
     let mut st = render_notes(&snd, dir, &evs, rate, 1, &[], &mut notes)?;

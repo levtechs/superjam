@@ -179,26 +179,19 @@ fn len_ticks(p: &song::perform::Placed, dur_s: f64) -> i64 {
 }
 
 /// The level a lane plays at in the mix (its own level, and the kit's for the drums) and whether it is muted.
-/// The third value says when the drum parts have different levels (the track gets their average).
-/// Returns (level before the lane's blocks, level after them, muted, a note when the drum parts differ).
-fn lane_level(st: &crate::session::State, lane: &str) -> (f32, f32, bool, Option<String>) {
+/// Returns (level before the lane's blocks, level after them, muted, the drum microphones' levels relative to
+/// the loudest one, for the track's `mics`; empty when they are all the same or the lane is not the drums).
+fn lane_level(st: &crate::session::State, lane: &str) -> (f32, f32, bool, std::collections::BTreeMap<String, f32>) {
     let g = |s: &str| st.gains_db.get(s).copied().unwrap_or_else(|| render::sources::default_gain_db(s));
     if lane == "drums" {
         let parts: Vec<(&str, f32)> = render::sources::DRUM_BUSES.iter().map(|b| (*b, g(b))).collect();
-        let lo = parts.iter().map(|p| p.1).fold(f32::MAX, f32::min);
         let hi = parts.iter().map(|p| p.1).fold(f32::MIN, f32::max);
-        let avg = 10.0 * (parts.iter().map(|p| 10f32.powf(p.1 / 10.0)).sum::<f32>() / parts.len() as f32).log10();
         let kit = st.gains_db.get("drums").copied().unwrap_or(0.0);
         let muted = st.mute.contains("drums") || render::sources::DRUM_BUSES.iter().all(|b| st.mute.contains(*b));
-        let uneven = (hi - lo > 0.5).then(|| {
-            format!(
-                "the kit's parts had their own levels ({}); one track has one level, so it takes their average",
-                parts.iter().map(|(b, d)| format!("{b} {d:+.0}")).collect::<Vec<_>>().join(", ")
-            )
-        });
-        return (if uneven.is_some() { avg } else { hi }, kit, muted, uneven);
+        let mics = parts.iter().filter(|p| (p.1 - hi).abs() > 0.05).map(|(b, d)| (b.to_string(), d - hi)).collect();
+        return (hi, kit, muted, mics);
     }
-    (g(lane), 0.0, st.mute.contains(lane), None)
+    (g(lane), 0.0, st.mute.contains(lane), Default::default())
 }
 
 fn band_to_track(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
@@ -364,7 +357,7 @@ fn band_to_track(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
     }
     ensure!(!parts.is_empty(), "\"{lane_name}\" is in no section that plays (sections not in the order cannot be copied: {})", left.join(", "));
 
-    let (pre_db, post_db, mute, uneven) = lane_level(&st, &lane);
+    let (pre_db, post_db, mute, mics) = lane_level(&st, &lane);
     let chain_target = if lane == "drums" { "drums" } else { lane.as_str() };
     let mut fx = vec![];
     let mut not_carried = vec![];
@@ -407,6 +400,7 @@ fn band_to_track(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
         mute,
         fx,
         parts,
+        mics: mics.clone(),
         ..Default::default()
     };
     let done: Vec<String> = per_sec.iter().map(|(s, _)| s.clone()).collect();
@@ -438,8 +432,9 @@ fn band_to_track(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
     if !left.is_empty() {
         text.push_str(&format!(" {} are not in the order, so nothing was played there to copy; they keep their band part.", left.join(", ")));
     }
-    if let Some(u) = uneven {
-        text.push_str(&format!(" Note: {u}."));
+    if !mics.is_empty() {
+        let m: Vec<String> = mics.iter().map(|(b, d)| format!("{b} {d:+.1}")).collect();
+        text.push_str(&format!(" The kit's microphones keep the band's balance (mics: {} dB; set_track mics changes them).", m.join(", ")));
     }
     if !not_carried.is_empty() {
         text.push_str(&format!(" These blocks did not come along: {}; put them back with set_track fx if you want them.", not_carried.join(", ")));

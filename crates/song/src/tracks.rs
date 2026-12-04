@@ -70,6 +70,10 @@ pub struct Track {
     /// "#rrggbb"; empty picks one from the name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub color: String,
+    /// For `kit:naked-drums` only: each microphone's level in dB (kick, snare, hats, toms, overheads, room), on
+    /// top of the kit's own balance. band_to_track copies the band mixer's drum levels here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mics: BTreeMap<String, f32>,
 }
 
 /// A group or a return: tracks `out` into it or send to it.
