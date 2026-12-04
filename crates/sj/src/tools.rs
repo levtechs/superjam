@@ -453,7 +453,9 @@ fn human_news(ctx: &Ctx, who: &str) -> Option<String> {
     if seen.rev == now.rev {
         return None;
     }
-    let lines = diff(&seen, &now);
+    // Blocks this agent put in itself (for example through a song script under the same name) are not news.
+    let own: Vec<String> = slots(&now).into_iter().filter(|(id, (_, _, sl))| sl.by == who && !slots(&seen).contains_key(id)).map(|(id, _)| format!("({id}) on ")).collect();
+    let lines: Vec<String> = diff(&seen, &now).into_iter().filter(|l| !(l.starts_with("added ") && own.iter().any(|o| l.contains(o.as_str())))).collect();
     if lines.is_empty() {
         return None;
     }

@@ -531,7 +531,15 @@ pub fn news(dir: &Path, who: &str, now: &Song) -> Option<String> {
     }
     let old = crate::draft::version(dir, seen)?;
     let (a, b) = (flat(&old), flat(now));
-    let mut by_author: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Per author: what they kept of a draft and what they left out (both summed up per track, part or bus),
+    // and their own edits line by line.
+    #[derive(Default)]
+    struct Said {
+        kept: BTreeMap<String, usize>,
+        left_out: BTreeMap<String, usize>,
+        edits: Vec<String>,
+    }
+    let mut by_author: BTreeMap<String, Said> = BTreeMap::new();
     let mut theirs = false;
     for k in changed(&a, &b) {
         let p = k.path();
@@ -541,35 +549,67 @@ pub fn news(dir: &Path, who: &str, now: &Song) -> Option<String> {
             continue;
         }
         theirs |= m.is_some_and(|m| m.theirs());
-        let line = describe(&k, a.get(&p).map(|e| &e.1), b.get(&p).map(|e| &e.1));
-        let what = if m.is_some_and(|m| m.refused) {
-            format!("{line} (they did not keep your version)")
+        let said = by_author.entry(by).or_default();
+        if m.is_some_and(|m| m.refused) {
+            *said.left_out.entry(owner_of(&p)).or_default() += 1;
         } else if m.is_some_and(|m| m.decision) {
-            format!("{line} (draft decision)")
+            *said.kept.entry(owner_of(&p)).or_default() += 1;
         } else {
-            line
-        };
-        by_author.entry(by).or_default().push(format!("- {p}: {what}"));
+            let line = describe(&k, a.get(&p).map(|e| &e.1), b.get(&p).map(|e| &e.1));
+            said.edits.push(format!("- {p}: {line}"));
+        }
     }
     if by_author.is_empty() {
         return None;
     }
-    let mut text = String::new();
-    for (by, lines) in &by_author {
-        let who_words = if by == "someone" { "someone".to_string() } else { author_words(by) };
-        text.push_str(&format!("Since you last saw the song (version {seen}, now {}), {who_words} changed:\n", now.rev));
-        for x in lines.iter().take(20) {
-            text.push_str(x);
-            text.push('\n');
+    let sum = |m: &BTreeMap<String, usize>| {
+        let mut v: Vec<String> = m.iter().take(12).map(|(o, n)| if *n > 1 { format!("{o} ({n} changes)") } else { o.clone() }).collect();
+        if m.len() > 12 {
+            v.push(format!("and {} more", m.len() - 12));
         }
-        if lines.len() > 20 {
-            text.push_str(&format!("... and {} more (get_tracks shows the song as it is)\n", lines.len() - 20));
+        v.join(", ")
+    };
+    let mut text = String::new();
+    for (by, said) in &by_author {
+        let who_words = if by == "someone" { "someone".to_string() } else { author_words(by) };
+        let mut c = who_words.chars();
+        let who_words = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+        text.push_str(&format!("Since you last saw the song (version {seen}, now {}):\n", now.rev));
+        if !said.kept.is_empty() || !said.left_out.is_empty() {
+            if said.kept.is_empty() {
+                text.push_str(&format!("{who_words} kept none of your draft.\n"));
+            } else {
+                text.push_str(&format!("{who_words} kept this much of your draft: {}.\n", sum(&said.kept)));
+            }
+            if !said.left_out.is_empty() {
+                text.push_str(&format!(
+                    "They left out: {}. Your version of those stays out, also when your script sends it again; leave them be unless they ask.\n",
+                    sum(&said.left_out)
+                ));
+            }
+        }
+        if !said.edits.is_empty() {
+            text.push_str(&format!("{who_words} changed:\n"));
+            for x in said.edits.iter().take(20) {
+                text.push_str(x);
+                text.push('\n');
+            }
+            if said.edits.len() > 20 {
+                text.push_str(&format!("... and {} more (get_tracks shows the song as it is)\n", said.edits.len() - 20));
+            }
         }
     }
     if theirs {
         text.push_str(OVER_HINT);
     }
     Some(text.trim_end().to_string())
+}
+
+/// What a path belongs to, for summing up: "track:Kick/drop-1/curve:level" -> "track:Kick", "section:a.chords" ->
+/// "section:a", "song.key" -> "song".
+fn owner_of(p: &str) -> String {
+    let end = p.find(['/', '.']).unwrap_or(p.len());
+    p[..end].to_string()
 }
 
 // ---- the guard: an agent's saves keep the person's edits ----
