@@ -251,7 +251,7 @@ impl St {
             }
         }
         for s in SOURCES {
-            names = names.max(name_w(target_title(s)));
+            names = names.max(name_w(&lane_title(&view, s)));
         }
         let c = Cols::new(ui.available_width() - 14.0, need, duck, names);
 
@@ -265,7 +265,7 @@ impl St {
         ui.horizontal(|ui| {
             ui.set_min_height(20.0);
             if let Some(solo) = view.solo.clone().filter(|s| !s.is_empty()) {
-                ui.add(egui::Label::new(RichText::new(format!("Only the {} can be heard.", if solo == "drums" { "drums".to_string() } else { target_title(&solo).to_lowercase() })).color(DRAFT).small()).truncate());
+                ui.add(egui::Label::new(RichText::new(format!("Only {} can be heard.", the_lane(&view, &solo))).color(DRAFT).small()).truncate());
                 if ui.small_button("Hear everything").clicked() {
                     self.set_solo("");
                     let t = after_solo_text(&view);
@@ -281,37 +281,61 @@ impl St {
         });
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            // In a song made of free tracks, the tracks and their groups come first; of the band's parts only the
-            // ones that play somewhere are shown.
-            let free = tv.as_ref().is_some_and(|t| !t.tracks.is_empty());
-            let used: Option<Vec<&str>> = if free { view.song.as_ref().map(|song| self.band_rows(&view, song).iter().flat_map(|(_, srcs)| srcs.iter().copied()).collect()) } else { None };
-            if free {
+            // The rows in the Song tab's order: each band part that plays (or that the person brought back), with a
+            // track made from it right after where it was, then the other tracks, then the groups and echoes.
+            // Without a song (a jam), every band part can be heard, so every one has its row.
+            let shown: Vec<&str> = match view.song.as_ref() {
+                Some(song) => self.band_rows(&view, song).iter().map(|(l, _)| *l).collect(),
+                None => super::song::band_parts(),
+            };
+            let lane_of = |t: &Track| super::tracks::from_lane(t);
+            let mut placed: Vec<usize> = vec![];
+            let mut act: Act = None;
+            let mut drums_open = false;
+            for lane in super::song::band_parts() {
+                if shown.contains(&lane) {
+                    if lane == "drums" {
+                        drums_open = self.drums_strip(ui, c, &view);
+                    } else if let Some(i) = SOURCES.iter().position(|s| *s == lane) {
+                        self.mixer_row(ui, c, &view, i, SOURCES[i]);
+                    }
+                }
                 if let Some(tv) = &tv {
-                    self.mixer_tracks(ui, c, tv);
+                    for (i, t) in tv.tracks.iter().enumerate().filter(|(_, t)| lane_of(t) == Some(lane)) {
+                        self.mixer_track(ui, c, tv, t, &mut act);
+                        placed.push(i);
+                    }
                 }
             }
-            let drums = used.as_ref().is_none_or(|u| DRUM_BUSES.iter().any(|d| u.contains(d)));
-            let any_band = drums || used.as_ref().is_none_or(|u| SOURCES.iter().any(|s| !DRUM_BUSES.contains(s) && u.contains(s)));
-            if any_band {
-                if free {
-                    ui.add_space(6.0);
+            if let Some(tv) = &tv {
+                for (_, t) in tv.tracks.iter().enumerate().filter(|(i, _)| !placed.contains(i)) {
+                    self.mixer_track(ui, c, tv, t, &mut act);
                 }
-                self.band_strips(ui, c, &view, used.as_deref(), drums);
             }
-            if !free {
-                if let Some(tv) = &tv {
-                    self.mixer_tracks(ui, c, tv);
+            if let Some((tool, args, say, label)) = act.take() {
+                self.live_free(&tool, &args);
+                self.track_call(&tool, args, say, label);
+            }
+            // The single drums at the end, so opening them never pushes the rows above out from under the mouse.
+            if drums_open {
+                ui.add_space(4.0);
+                ui.label(RichText::new("The single drums").color(target_colour("drums")).small());
+                for (i, s) in SOURCES.iter().enumerate() {
+                    if DRUM_BUSES.contains(s) {
+                        self.mixer_row(ui, c, &view, i, s);
+                    }
                 }
+            }
+            if let Some(tv) = &tv {
+                ui.add_space(6.0);
+                self.mixer_buses(ui, c, tv);
             }
         });
     }
 
-    /// The free tracks, then their groups and echoes, then a line to make a new one.
-    fn mixer_tracks(&mut self, ui: &mut Ui, c: Cols, tv: &TracksView) {
+    /// The groups and echoes, then a line to make a new one.
+    fn mixer_buses(&mut self, ui: &mut Ui, c: Cols, tv: &TracksView) {
         let mut act: Act = None;
-        for t in &tv.tracks {
-            self.mixer_track(ui, c, tv, t, &mut act);
-        }
         for b in &tv.buses {
             bus_row(ui, c, b, &mut act);
         }
@@ -365,19 +389,19 @@ impl St {
         });
     }
 
-    /// The band's rows: the drums as one row (its single drums open at the end), then the instruments in `only`
-    /// (all of them when None).
-    fn band_strips(&mut self, ui: &mut Ui, c: Cols, view: &View, only: Option<&[&str]>, with_drums: bool) {
+    /// The whole kit as one row; says whether its single drums are open (they are drawn at the end).
+    fn drums_strip(&mut self, ui: &mut Ui, c: Cols, view: &View) -> bool {
         let drums_solo = view.solo.as_deref() == Some("drums");
         // The kit is one row; its six drums open below on a click (most of the time the drums are one thing).
         let open_id = egui::Id::new("mixer-drums-open");
         let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
         let drum_buses: Vec<&'static str> = SOURCES.iter().copied().filter(|s| DRUM_BUSES.contains(s)).collect();
         let all_muted = SOURCES.iter().enumerate().filter(|(_, s)| DRUM_BUSES.contains(s)).all(|(i, _)| view.mute.get(i).copied().unwrap_or(false));
-        if with_drums {
+        let kit = lane_title(view, "drums");
+        {
             row(ui, |ui| {
                 cell(ui, c.name, |ui| {
-                    let arrow = if open { "Drums  ⏷" } else { "Drums  ⏵" };
+                    let arrow = if open { format!("{kit}  ⏷") } else { format!("{kit}  ⏵") };
                     if ui.add(egui::Button::new(RichText::new(arrow).strong().color(target_colour("drums"))).frame(false)).on_hover_text(if open { "Hide the single drums." } else { "Show each drum (kick, snare, hi-hat, ...) with its own level." }).clicked() {
                         open = !open;
                         if open {
@@ -388,36 +412,20 @@ impl St {
                 cell(ui, BTN, |ui| {
                     if ui.selectable_label(all_muted, "M").on_hover_text("Mute: silence the whole kit. Click again to bring it back.").clicked() {
                         self.set_mute(&drum_buses, !all_muted);
-                        self.say(if all_muted { "Back: the drums." } else { "Muted: the drums. Click M again to bring them back." }, false);
+                        self.say(if all_muted { format!("Back: {}.", the_lane(view, "drums")) } else { format!("Muted: {}. Click M again to bring them back.", the_lane(view, "drums")) }, false);
                     }
                 });
                 cell(ui, BTN, |ui| {
                     if ui.selectable_label(drums_solo, "S").on_hover_text("Solo: hear only the drums. Click again to hear everything.").clicked() {
                         self.set_solo(if drums_solo { "" } else { "drums" });
-                        self.say(if drums_solo { after_solo_text(view) } else { "Only the drums can be heard. Click S again to hear everything.".to_string() }, false);
+                        self.say(if drums_solo { after_solo_text(view) } else { format!("Only {} can be heard. Click S again to hear everything.", the_lane(view, "drums")) }, false);
                     }
                 });
                 cell(ui, c.fader, |ui| self.group_fader(ui, view, 0, "drums", c.fader, "All the drums together, after their blocks. 0 means as the single drums set them."));
             });
             ui.data_mut(|d| d.insert_temp(open_id, open));
         }
-        // The instruments stay right under the kit whether or not its drums are open, so opening the drums never
-        // pushes them out from under the mouse; the single drums go at the end.
-        for (i, s) in SOURCES.iter().enumerate() {
-            if DRUM_BUSES.contains(s) || !only.is_none_or(|o| o.contains(s)) {
-                continue;
-            }
-            self.mixer_row(ui, c, view, i, s);
-        }
-        if open && with_drums {
-            ui.add_space(4.0);
-            ui.label(RichText::new("The single drums").color(target_colour("drums")).small());
-            for (i, s) in SOURCES.iter().enumerate() {
-                if DRUM_BUSES.contains(s) {
-                    self.mixer_row(ui, c, view, i, s);
-                }
-            }
-        }
+        open
     }
 
     /// The level of the whole kit (0) or of everything (1).
@@ -476,7 +484,7 @@ impl St {
                 Some(x) => x != s,
             };
         let (one, played) = song::lane_label(view.song.as_deref(), s);
-        let title = one.unwrap_or_else(|| target_title(s).to_string());
+        let title = given_name(view, s).or(one).unwrap_or_else(|| target_title(s).to_string());
         let mut hint = if played.is_empty() { row_hint(s, view.silent[i]) } else { format!("{} {played}", row_hint(s, view.silent[i])) };
         if let Some(song) = view.song.as_deref() {
             let sounds = song::lane_sounds(song, s);
@@ -485,7 +493,7 @@ impl St {
                 hint = format!("{hint}\nPlays: {}", names.join(", "));
             }
         }
-        let name = target_title(s).to_lowercase();
+        let name = the_lane(view, s);
         row(ui, |ui| {
             cell(ui, c.name, |ui| ui.add(egui::Label::new(RichText::new(&title).color(if quiet { ui.visuals().weak_text_color() } else { target_colour(s) })).truncate()).on_hover_text(format!("{title}\n{hint}")));
             cell(ui, BTN, |ui| {
@@ -497,7 +505,7 @@ impl St {
             cell(ui, BTN, |ui| {
                 if ui.selectable_label(solo, "S").on_hover_text("Solo: hear only this. Click again to hear everything.").clicked() {
                     self.set_solo(if solo { "" } else { s });
-                    self.say(if solo { after_solo_text(view) } else { format!("Only the {name} can be heard. Click S again to hear everything.") }, false);
+                    self.say(if solo { after_solo_text(view) } else { format!("Only {name} can be heard. Click S again to hear everything.") }, false);
                 }
             });
             cell(ui, c.fader, |ui| {
@@ -506,11 +514,11 @@ impl St {
                 if f.done {
                     let new = db;
                     let old = view.gains_db[i];
-                    self.mix_change(format!("making the {name} {}", if new > old { "louder" } else { "quieter" }), |me| {
+                    self.mix_change(format!("making {name} {}", if new > old { "louder" } else { "quieter" }), |me| {
                         me.call("set_mix", json!({ "target": s, "level_db": new }));
                     });
                     if (new - old).abs() >= 0.05 {
-                        self.say(format!("{} is {} now. Undo puts it back.", target_title(s), if new > old { "louder" } else { "quieter" }), false);
+                        self.say(format!("{} is {} now. Undo puts it back.", song::cap_first(&name), if new > old { "louder" } else { "quieter" }), false);
                     }
                 }
             });
@@ -520,6 +528,21 @@ impl St {
             self.push_levels();
         }
     }
+}
+
+/// The name the person gave a band part ("Low end" for the bass), if any.
+fn given_name(view: &View, lane: &str) -> Option<String> {
+    view.tracks.as_ref().and_then(|t| t.lane_names.get(lane)).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// A band part's name in a heading: the person's name for it, or its usual one ("Bass", "All drums").
+pub(super) fn lane_title(view: &View, lane: &str) -> String {
+    given_name(view, lane).unwrap_or_else(|| target_title(lane).to_string())
+}
+
+/// A band part's name inside a sentence: "Low end" as the person wrote it, or "the bass", "the drums".
+pub(super) fn the_lane(view: &View, lane: &str) -> String {
+    given_name(view, lane).unwrap_or_else(|| if lane == "drums" { "the drums".to_string() } else { format!("the {}", target_title(lane).to_lowercase()) })
 }
 
 /// A group or echo: name (right-click to remove it), M, level, pan, its effects.

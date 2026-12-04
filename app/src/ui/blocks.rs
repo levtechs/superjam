@@ -1,6 +1,7 @@
 //! The Blocks panel: each sound's chain of blocks, top to bottom, with the Add menu and a card per block.
 
 use super::*;
+use super::mixer::{lane_title, the_lane};
 
 impl St {
     pub(super) fn blocks_panel(&mut self, ui: &mut Ui) {
@@ -49,7 +50,7 @@ impl St {
                 // A narrow panel (the column on the right) stacks a chain top to bottom; a wide one
                 // lays it out left to right.
                 if ui.available_width() < 640.0 {
-                    ui.label(RichText::new(target_title(chain.target)).strong().color(colour));
+                    ui.label(RichText::new(lane_title(&view, chain.target)).strong().color(colour));
                     for (b, block) in chain.blocks.iter().enumerate() {
                         if b > 0 {
                             let (r, _) = ui.allocate_exact_size(vec2(60.0, 14.0), egui::Sense::hover());
@@ -65,7 +66,7 @@ impl St {
                     ui.allocate_ui_with_layout(vec2(78.0, 60.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(78.0);
                         ui.add_space(10.0);
-                        ui.label(RichText::new(target_title(chain.target)).strong().color(colour));
+                        ui.label(RichText::new(lane_title(&view, chain.target)).strong().color(colour));
                     });
                     for (b, block) in chain.blocks.iter().enumerate() {
                         if b > 0 {
@@ -90,7 +91,7 @@ impl St {
                 if i < SOURCES.len() && view.silent[i] {
                     continue;
                 }
-                ui.menu_button(RichText::new(target_title(t)).color(target_colour(t)), |ui| {
+                ui.menu_button(RichText::new(lane_title(view, t)).color(target_colour(t)), |ui| {
                     for r in sj::guide::RECIPES.iter().filter(|r| suits(r.id, t)) {
                         let m = r.parsed();
                         ui.set_min_width(300.0);
@@ -112,8 +113,9 @@ impl St {
             if default_target != target {
                 over["id"] = json!(format!("{recipe}-{target}"));
             }
-            self.say(format!("Adding {name} to {}…", target_title(target).to_lowercase()), false);
-            self.call_say("create_block", json!({ "recipe": recipe, "manifest": over }), format!("Added {name} to the {}. Its slider says how much; right-click it to remove it.", target_title(target).to_lowercase()));
+            let to = the_lane(view, target);
+            self.say(format!("Adding {name} to {to}…"), false);
+            self.call_say("create_block", json!({ "recipe": recipe, "manifest": over }), format!("Added {name} to {to}. Its slider says how much; right-click it to remove it."));
         }
     }
 

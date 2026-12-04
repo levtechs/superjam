@@ -2497,7 +2497,7 @@ pub(crate) fn after_solo_text(view: &View) -> String {
         .iter()
         .enumerate()
         .filter(|(i, _)| view.mute.get(*i).copied().unwrap_or(false))
-        .map(|(_, s)| target_title(s).to_lowercase())
+        .map(|(_, s)| view.tracks.as_ref().and_then(|t| t.lane_names.get(*s)).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| target_title(s).to_lowercase()))
         .collect();
     if muted.is_empty() {
         "Everything can be heard again.".to_string()

@@ -2428,7 +2428,15 @@ impl Builder {
         }
         self.log_len = len;
         let Ok(text) = std::fs::read_to_string(&path) else { return };
-        let names: std::collections::BTreeMap<String, String> = self.ctx.session.load().map(|s| s.blocks.iter().map(|(k, e)| (k.clone(), e.name.clone())).collect()).unwrap_or_default();
+        let mut names: std::collections::BTreeMap<String, String> = self.ctx.session.load().map(|s| s.blocks.iter().map(|(k, e)| (k.clone(), e.name.clone())).collect()).unwrap_or_default();
+        // A band lane the person renamed ("Low end") is named that way in the lines too.
+        if let Ok(Some(song)) = song::store::load(&self.ctx.session.dir) {
+            for lane in song::model::BAND_LANES {
+                if song.lane_name(lane) != lane {
+                    names.insert(format!("lane:{lane}"), song.lane_name(lane));
+                }
+            }
+        }
         // Newest first; what an agent did several times in a row is one line.
         let mut lines: Vec<LogLine> = Vec::new();
         let mut counts: Vec<u32> = Vec::new();
@@ -2585,7 +2593,9 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
         let ok = v["ok"].as_bool().unwrap_or(false);
         let what = if tool == "revise_block" { "revised" } else { "made" };
         let text = if ok {
-            format!("{what} \"{block}\" for the {}{}", v["target"].as_str().unwrap_or("?"), if ver > 1 { format!(" (version {ver})") } else { String::new() })
+            let target = v["target"].as_str().unwrap_or("?");
+            let target = names.get(&format!("lane:{target}")).cloned().unwrap_or_else(|| format!("the {target}"));
+            format!("{what} \"{block}\" for {target}{}", if ver > 1 { format!(" (version {ver})") } else { String::new() })
         } else {
             let stage = v["stage"].as_str().unwrap_or("build");
             let why = match stage {
