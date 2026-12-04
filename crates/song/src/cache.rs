@@ -28,8 +28,33 @@ fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
-/// The cache folder of one project (named by the project and its place on disk). Not created.
+/// The cache folder of one project (named by the project and its place on disk). Not created; once it exists it
+/// holds `project.txt`, the project's path, so `prune` can remove the folder when the project is gone.
 pub fn project_dir(project: &Path) -> PathBuf {
+    let d = project_dir_of(project);
+    note_project(&d, project);
+    d
+}
+
+/// The file in a project's cache folder naming the project it belongs to.
+const PROJECT_NOTE: &str = "project.txt";
+
+fn note_project(d: &Path, project: &Path) {
+    static NOTED: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+    if !d.is_dir() {
+        return;
+    }
+    let mut g = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    if g.get_or_insert_with(Default::default).insert(d.to_path_buf()) {
+        let note = d.join(PROJECT_NOTE);
+        if !note.exists() {
+            let full = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+            let _ = std::fs::write(note, full.to_string_lossy().as_bytes());
+        }
+    }
+}
+
+fn project_dir_of(project: &Path) -> PathBuf {
     let full = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     let name: String = full
         .file_stem()
@@ -47,9 +72,41 @@ pub fn renders_dir(project: &Path) -> PathBuf {
     project_dir(project).join("renders")
 }
 
-/// Keeps every cache together under `CAP`.
+/// Keeps every cache together under `CAP`, after removing the caches of projects that are gone.
 pub fn prune() {
-    prune_dir(&root(), CAP);
+    let r = root();
+    drop_orphans(&r, std::time::Duration::from_secs(3600));
+    prune_dir(&r, CAP);
+}
+
+/// Removes the cache folders under `root` whose project no longer exists, and those of projects in the temporary
+/// folder (tests, scratch copies) not used for `stale`. Folders without a `project.txt` (from before it was
+/// written) are left to the cap. Returns how many went.
+pub fn drop_orphans(root: &Path, stale: std::time::Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(root) else { return 0 };
+    let tmp: Vec<PathBuf> = [std::env::temp_dir(), PathBuf::from("/private/tmp"), PathBuf::from("/tmp")]
+        .into_iter()
+        .flat_map(|t| [std::fs::canonicalize(&t).unwrap_or_else(|_| t.clone()), t])
+        .collect();
+    let mut gone = 0;
+    for e in rd.flatten() {
+        let d = e.path();
+        let Ok(text) = std::fs::read_to_string(d.join(PROJECT_NOTE)) else { continue };
+        let project = PathBuf::from(text.trim());
+        let orphan = !project.exists()
+            || tmp.iter().any(|t| project.starts_with(t)) && newest(&d).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > stale);
+        if orphan && std::fs::remove_dir_all(&d).is_ok() {
+            gone += 1;
+        }
+    }
+    gone
+}
+
+/// When anything in `dir` was last changed.
+fn newest(dir: &Path) -> Option<SystemTime> {
+    let (mut files, mut dirs) = (vec![], vec![]);
+    walk(dir, &mut files, &mut dirs);
+    files.iter().map(|f| f.0).max()
 }
 
 /// Keeps the files under `dir` (any depth) under `cap` bytes, removing the ones changed longest
@@ -69,6 +126,8 @@ pub fn prune_dir(dir: &Path, cap: u64) -> u64 {
     let in_renders = |d: Option<&Path>| d.and_then(|d| d.file_name()).is_some_and(|n| n == "renders");
     let render = |p: &Path| in_renders(p.parent()) || in_renders(p.parent().and_then(|d| d.parent()));
     files.sort_by_key(|f| (render(&f.2), f.0));
+    // The note naming a cache folder's project is tiny and must stay while the folder does.
+    files.retain(|f| f.2.file_name().is_none_or(|n| n != PROJECT_NOTE));
     for (_, len, p) in files {
         if total <= cap {
             break;
@@ -148,6 +207,34 @@ pub fn tidy_project(project: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caches_of_projects_that_are_gone_are_removed() {
+        let root = scratch("orphans");
+        let live = scratch("orphans-live-project");
+        for (name, project) in [("gone", root.join("no-such.sj")), ("here", live.clone())] {
+            let d = root.join(name);
+            std::fs::create_dir_all(d.join("pieces")).unwrap();
+            std::fs::write(d.join("pieces/a.bin"), [0u8; 64]).unwrap();
+            std::fs::write(d.join(PROJECT_NOTE), project.to_string_lossy().as_bytes()).unwrap();
+        }
+        // A folder from before the note was written is left to the cap.
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        assert_eq!(drop_orphans(&root, std::time::Duration::from_secs(3600)), 1);
+        assert!(!root.join("gone").exists() && root.join("here").exists() && root.join("old").exists());
+        // A project in the temporary folder whose cache was not used for a while goes too.
+        assert_eq!(drop_orphans(&root, std::time::Duration::ZERO), 1);
+        assert!(!root.join("here").exists());
+        // The cap never takes the note itself.
+        let d = root.join("capped");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(PROJECT_NOTE), live.to_string_lossy().as_bytes()).unwrap();
+        std::fs::write(d.join("big.bin"), vec![0u8; 4096]).unwrap();
+        prune_dir(&root, 10);
+        assert!(d.join(PROJECT_NOTE).exists() && !d.join("big.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&live);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("sj-cache-{name}-{}", std::process::id()));

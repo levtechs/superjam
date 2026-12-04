@@ -32,6 +32,18 @@ macOS killing 70 services. So:
   the pattern text): `while pgrep -f '^(\./)?target/debug/examples/drive ' >/dev/null; do sleep 5; done`.
   An unanchored `pgrep -f "examples/drive|..."` matches itself and waits forever.
 
+## Disk: the Mac has little free space
+
+SuperJam work once added about 15 GB a day. Keep what you leave behind small:
+- Test copies of songs go in `target/tmp/<your job>/` with `SJ_CACHE` pointing inside it. Delete the folder when
+  your job is done, and never leave copies of the big Happy or jazz projects behind after a review round.
+- Tests make their projects in the temporary folder. A project's render cache records its project
+  (`project.txt`), and `song::cache::prune` removes the caches of projects that are gone, or of temporary projects
+  unused for an hour. Don't point tests at the real cache with big songs.
+- `tools/install.py` removes `target/release` after installing (pass `--keep-build` to keep it) and the
+  superseded test and program binaries in `target/debug/deps`.
+- Never `cargo clean` while someone else is building; ask the lead.
+
 ## Never play sound, never open the microphone, in tests or scripts
 
 Tests open the window with `Options { audio: false, .. }`; the window then drives the engine itself and a

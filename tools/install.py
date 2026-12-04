@@ -104,6 +104,36 @@ def info_plist(v, node):
     return info
 
 
+def tidy_target(remove_release):
+    """Keeps the build folder from growing without end: the release build is only needed while installing, and
+    cargo keeps every older test and program binary in target/debug/deps after the code changes (one per
+    change, 25-45 MB each). The newest binary of each name stays; cargo rebuilds any it still wants."""
+    freed = 0
+    release = ROOT / "target" / "release"
+    if remove_release and release.is_dir():
+        freed += sum(f.stat().st_size for f in release.rglob("*") if f.is_file() and not f.is_symlink())
+        shutil.rmtree(release, ignore_errors=True)
+    deps = ROOT / "target" / "debug" / "deps"
+    newest = {}
+    if deps.is_dir():
+        for f in deps.iterdir():
+            name, _, h = f.name.rpartition("-")
+            if not name or len(h) != 16 or "." in h or not f.is_file() or not os.access(f, os.X_OK):
+                continue
+            newest.setdefault(name, []).append(f)
+        for name, fs in newest.items():
+            fs.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+            for old in fs[1:]:
+                try:
+                    size = old.stat().st_size
+                    old.unlink()
+                    freed += size
+                except OSError:
+                    pass
+    if freed:
+        print(f"freed {freed / 2**30:.1f} GB of build files")
+
+
 def build_app(bins, folder, register):
     """Assemble SuperJam.app in a temporary folder beside the target, then swap it into place."""
     icns = ROOT / "app" / "assets" / "SuperJam.icns"
@@ -225,6 +255,7 @@ def main():
     ap.add_argument("--no-launchers", action="store_true")
     ap.add_argument("--force", action="store_true", help="replace superjam/sj commands this installer did not make")
     ap.add_argument("--plugin", action="store_true", help="also install the opencode plugin")
+    ap.add_argument("--keep-build", action="store_true", help="keep target/release after installing (1+ GB; the next install builds faster)")
     a = ap.parse_args()
     if sys.platform != "darwin":
         sys.exit("the installer makes a macOS app")
@@ -248,6 +279,7 @@ def main():
         install_plugin()
     checker = app / "Contents" / "MacOS" / "sj"
     subprocess.run([str(checker), "check"], check=False)
+    tidy_target(remove_release=not a.dev and not a.keep_build and not a.no_build)
     print("open SuperJam from Applications, Spotlight or Launchpad, or run: superjam")
 
 
