@@ -1,6 +1,8 @@
 import type { Context, PanelProps } from "@opencode/plugin/gui";
 import { Bridge } from "./contract";
+import { ProjectsRPC } from "./rpc";
 import { JamUI } from "./panel";
+import type { Mention } from "./activity";
 
 export function JamPanel(props: { context: Context; panel: PanelProps }) {
   const bridge = props.context.main(Bridge);
@@ -11,6 +13,10 @@ export function JamPanel(props: { context: Context; panel: PanelProps }) {
       sessionID: props.panel.session.id, directory: props.panel.session.directory,
     })}
     local={() => props.panel.session.server.builtin}
-    insert={(text) => { props.panel.screen.composer.insert(text); props.panel.screen.composer.focus(); }}
+    mentions={async (scope, signal) => {
+      const client = props.panel.session.server.client.rpc(ProjectsRPC);
+      const value = await client.list({ sessionID: scope.sessionID }, { signal, location: { directory: scope.directory } });
+      return JSON.parse(String(value)) as Mention[];
+    }}
   />;
 }

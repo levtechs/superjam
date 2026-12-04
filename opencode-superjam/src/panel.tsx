@@ -1,334 +1,497 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import type { IpcClient } from "@opencode/plugin/gui";
-import type { Bridge } from "./contract";
-import { icon } from "./logo";
-import { barAt, colour, errorText, feedText, percent, secondsAt } from "./model";
-import type { Draft, JamState, Scope, Settings } from "./model";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
+import { ICON, TOOLBAR_LOGO } from "./logo";
 import { styles } from "./styles";
-import { TimelineView } from "./timeline";
+import { clock, emptyStatus } from "./song";
+import type { Part, Row, SongView, Status } from "./song";
+import type { Mention } from "./activity";
 
-type Client = Pick<IpcClient<typeof Bridge.spec>, "watch" | "release" | "status" | "settings" | "configure" | "decide" | "strength" | "listen" | "heard" | "image" | "on">;
+export interface Scope { key: string; serverID: string; sessionID: string; directory: string }
 
-const Play = () => <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.5v9l7.5-4.5Z" fill="currentColor" /></svg>;
-const Pause = () => <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 1.5h2.5v9H2.5ZM7 1.5h2.5v9H7Z" fill="currentColor" /></svg>;
-const Gear = () => <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 5.2A2.8 2.8 0 1 0 8 10.8 2.8 2.8 0 0 0 8 5.2Zm6.3 3.7.1-.9-.1-.9 1.5-1.2-1.5-2.6-1.8.7a5.7 5.7 0 0 0-1.6-.9L10.6 1H7.6l-.3 2.1c-.6.2-1.1.5-1.6.9l-1.8-.7-1.5 2.6L3.9 7l-.1 1 .1.9-1.5 1.2 1.5 2.6 1.8-.7c.5.4 1 .7 1.6.9l.3 2.1h3l.3-2.1c.6-.2 1.1-.5 1.6-.9l1.8.7 1.5-2.6Z" /></svg>;
+type Call<I, O = void> = (input: I, options?: { signal?: AbortSignal }) => Promise<O>;
+export interface BridgeLike {
+  watch: Call<Scope, string>;
+  release: Call<Scope>;
+  status: Call<Scope, string>;
+  discover: Call<{ scope: Scope; mentions: Mention[] }>;
+  listen: Call<Scope, string>;
+  open: Call<Scope>;
+  on(event: "updated", listener: (event: { key: string }) => void): () => void;
+}
 
-const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
-const ago = (t: number, now: number) => {
-  const s = Math.max(0, Math.round((now - t) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  if (s < 86_400) return `${Math.round(s / 3600)} h ago`;
-  return new Date(t).toLocaleDateString();
-};
-/** The tools' picture captions mention loudness matching; a musician needs only what and where. */
-const plainCaption = (text: string) => text.replace(/,? at matched loudness/i, "").replace(/^./, (c) => c.toUpperCase());
-
-export function JamUI(props: {
-  bridge: Client;
+export interface JamProps {
+  bridge: BridgeLike;
   scope: () => Scope;
+  /** The session runs on this Mac, so its project folders are here. */
   local: () => boolean;
-  insert: (text: string) => void;
-  /** Tests and screenshots keep the audio element muted. */
-  muted?: boolean;
-}) {
-  const [state, setState] = createSignal<JamState>();
-  const [error, setError] = createSignal("");
-  const [notice, setNotice] = createSignal("");
-  const [working, setWorking] = createSignal("");
-  const [loading, setLoading] = createSignal(false);
+  /** Project folders the session's tools named, newest last. */
+  mentions: (scope: Scope, signal: AbortSignal) => Promise<Mention[]>;
+}
+
+interface Sound { url: string; version: string; project: string }
+
+const ROW_H = 26;
+const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).replace(/^Error: /, "");
+
+/** A data URI as a Blob URL, which seeks without holding the whole string in the element. */
+function soundUrl(data: string): string {
+  try {
+    const [head, body] = data.split(",", 2);
+    const mime = head.match(/^data:([^;]+)/)?.[1] ?? "audio/mp4";
+    const bytes = Uint8Array.from(atob(body), (c) => c.charCodeAt(0));
+    return URL.createObjectURL(new Blob([bytes], { type: mime }));
+  } catch {
+    return data;
+  }
+}
+
+/** "bar 5" at a time in the song. */
+function barAt(parts: Part[], t: number): number {
+  for (const part of parts) {
+    if (t < part.start_s + part.dur_s || part === parts[parts.length - 1]) {
+      const bar_s = (part.beats * 60) / part.tempo;
+      return part.start_bar + Math.min(part.bars - 1, Math.max(0, Math.floor((t - part.start_s) / bar_s))) + 1;
+    }
+  }
+  return 1;
+}
+
+function Icon(props: { d: string; size?: number }) {
+  return <svg width={props.size ?? 12} height={props.size ?? 12} viewBox="0 0 12 12" aria-hidden="true"><path d={props.d} /></svg>;
+}
+const PLAY = "M3 1.5v9l7.5-4.5z";
+const PAUSE = "M2.5 1.5h2.6v9H2.5zM6.9 1.5h2.6v9H6.9z";
+const START = "M1.5 1.5h1.8v9H1.5zM10.5 1.5v9L4 6z";
+
+export function JamUI(props: JamProps) {
+  const [status, setStatus] = createSignal<Status>(emptyStatus());
+  const [sound, setSound] = createSignal<Sound | null>(null);
   const [playing, setPlaying] = createSignal(false);
-  const [position, setPosition] = createSignal<number>();
-  const [which, setWhich] = createSignal<"after" | "before">("after");
-  const [strengths, setStrengths] = createSignal<Record<string, number>>({});
-  const [picture, setPicture] = createSignal("");
-  const [lightbox, setLightbox] = createSignal(false);
-  const [showSettings, setShowSettings] = createSignal(false);
-  const [form, setForm] = createSignal<Settings>({ sj: "", session: "" });
+  const [preparing, setPreparing] = createSignal(false);
+  const [position, setPosition] = createSignal(0);
+  const [problem, setProblem] = createSignal("");
+  const [notice, setNotice] = createSignal("");
   const [now, setNow] = createSignal(Date.now());
-  const audio = new Audio();
-  audio.preload = "auto";
-  audio.muted = !!props.muted;
-  if (props.muted) audio.volume = 0;
-  /** What the loaded audio is: the state version it was made from, and before/after. */
-  let loaded = "";
-  let reload: (() => Promise<void>) | undefined;
+  const player = new Audio();
+  player.preload = "auto";
+  let generation = 0;
+  let frame = 0;
 
-  const session = createMemo(() => props.scope());
-  const current = (key: string) => session().key === key;
-  const timeline = () => state()?.timeline ?? null;
-  const drafts = () => state()?.drafts ?? [];
-  const newestDraft = () => state()?.newestIsDraft ? drafts().at(-1) : undefined;
-  const feed = createMemo(() => [...(state()?.feed ?? [])].reverse().slice(0, 14));
-  const audioKey = () => `${state()?.rev}:${state()?.songRev}:${which()}`;
+  const song = () => status().song;
+  const hasMusic = () => !!song() && song()!.parts.some((p) => p.bars > 0);
+  const span = () => Math.max(song()?.total_s ?? 0, song()?.end_s ?? 0, 1);
+  const stale = () => !!sound() && (sound()!.version !== status().version || sound()!.project !== status().project);
 
+  /** Lets go of the sound, and of any sound still being made: it belongs to another song now. */
+  const forget = () => {
+    generation++;
+    setPreparing(false);
+    player.pause();
+    cancelAnimationFrame(frame);
+    setPlaying(false);
+    const old = untrack(sound);
+    if (old) {
+      player.removeAttribute("src");
+      player.load();
+      if (old.url.startsWith("blob:")) URL.revokeObjectURL(old.url);
+    }
+    setSound(null);
+  };
+
+  let session: AbortController | undefined;
+
+  // One session at a time: follow its project, and ask which projects its tools named.
   createEffect(() => {
-    const scope = session();
+    const scope = props.scope();
     const local = props.local();
+    forget();
+    setStatus(emptyStatus());
+    setPosition(0);
+    setProblem("");
+    setNotice("");
+    if (!local) return;
     const controller = new AbortController();
-    let polling = false;
-    let first = true;
-    setState(undefined); setError(""); setNotice(""); setWorking(""); setPicture("");
+    session = controller;
+    let alive = true;
+    let watching = false;
+    let named = "";
     const poll = async () => {
-      if (polling || controller.signal.aborted || !local) return;
-      polling = true;
       try {
-        const json = first
-          ? await props.bridge.watch(scope, { signal: controller.signal })
-          : await props.bridge.status(scope, { signal: controller.signal });
-        if (controller.signal.aborted || !current(scope.key)) return;
-        const next = JSON.parse(json) as JamState;
-        if (first) setForm(JSON.parse(await props.bridge.settings(scope, { signal: controller.signal })) as Settings);
-        first = false;
-        if (next.version !== state()?.version) setState(next);
+        const raw = watching ? await props.bridge.status(scope, { signal: controller.signal }) : await props.bridge.watch(scope, { signal: controller.signal });
+        watching = true;
+        if (!alive) return;
+        const next = JSON.parse(raw) as Status;
+        if (next.project !== status().project) { forget(); setPosition(0); }
+        setStatus(next);
       } catch (cause) {
-        if (!controller.signal.aborted && current(scope.key)) setError(errorText(cause));
-      } finally { polling = false; }
+        if (alive && !controller.signal.aborted) setProblem(errorText(cause));
+      }
     };
-    reload = poll;
+    const look = async () => {
+      try {
+        const mentions = await props.mentions(scope, controller.signal);
+        const key = JSON.stringify(mentions);
+        if (!alive || key === named) return;
+        named = key;
+        await props.bridge.discover({ scope, mentions }, { signal: controller.signal });
+        void poll();
+      } catch {
+        // An older OpenCode server without the plugin's server half: the panel still shows what it follows.
+      }
+    };
+    void poll().then(look);
     const unsubscribe = props.bridge.on("updated", (event) => { if (event.key === scope.key) void poll(); });
-    void poll();
-    const timer = setInterval(() => void poll(), 1_000);
-    const tick = setInterval(() => setNow(Date.now()), 15_000);
+    const timer = setInterval(() => { void poll(); void look(); }, 1_500);
     onCleanup(() => {
+      alive = false;
       controller.abort();
-      clearInterval(timer); clearInterval(tick);
+      if (session === controller) session = undefined;
+      clearInterval(timer);
       unsubscribe();
-      audio.pause();
       void props.bridge.release(scope).catch(() => {});
-      if (reload === poll) reload = undefined;
     });
   });
 
-  // The newest picture a tool made, fetched once per path.
-  createEffect(() => {
-    const path = state()?.picture?.path;
-    const scope = session();
-    if (!path) { setPicture(""); return; }
-    let alive = true;
-    void props.bridge.image({ scope, path }).then((data) => { if (alive) setPicture(data); }).catch(() => { if (alive) setPicture(""); });
-    onCleanup(() => { alive = false; });
+  onMount(() => {
+    const ticker = setInterval(() => setNow(Date.now()), 5_000);
+    const ended = () => { cancelAnimationFrame(frame); setPlaying(false); setPosition(0); };
+    player.addEventListener("ended", ended);
+    onCleanup(() => { clearInterval(ticker); player.removeEventListener("ended", ended); forget(); });
   });
 
-  // Back to "after" when the draft it compared against is gone.
-  createEffect(() => { if (!newestDraft() && which() === "before") setWhich("after"); });
-
-  createEffect(() => {
-    if (!notice()) return;
+  createEffect(on(notice, (text) => {
+    if (!text) return;
     const timer = setTimeout(() => setNotice(""), 6_000);
     onCleanup(() => clearTimeout(timer));
-  });
+  }));
 
-  // Playhead follows the audio.
-  let frame = 0;
   const follow = () => {
-    const t = timeline();
-    if (t && audio.duration) setPosition(barAt(t, audio.currentTime % t.seconds));
-    if (!audio.paused) frame = requestAnimationFrame(follow);
-  };
-  audio.addEventListener("play", () => { setPlaying(true); cancelAnimationFrame(frame); frame = requestAnimationFrame(follow); });
-  audio.addEventListener("pause", () => { setPlaying(false); follow(); });
-  audio.addEventListener("ended", () => { setPlaying(false); setPosition(0); });
-  onCleanup(() => { cancelAnimationFrame(frame); audio.pause(); audio.removeAttribute("src"); });
-
-  const act = async (label: string, action: () => Promise<void>) => {
-    if (working()) return;
-    const key = session().key;
-    setWorking(label); setError(""); setNotice("");
-    try { await action(); }
-    catch (cause) { if (current(key)) setError(errorText(cause)); }
-    finally { if (current(key)) { setWorking(""); await reload?.(); } }
+    setPosition(player.currentTime);
+    frame = requestAnimationFrame(follow);
   };
 
-  /** Make sure the audio element holds what the timeline shows (or the before version), then play. */
-  const play = async (from?: number) => {
-    const t = timeline();
-    if (!t) return;
-    if (!audio.paused && from === undefined) { audio.pause(); return; }
-    const key = audioKey();
-    const scope = session();
-    if (loaded !== key) {
-      setLoading(true); setError("");
+  const pause = () => {
+    player.pause();
+    cancelAnimationFrame(frame);
+    setPosition(player.currentTime);
+    setPlaying(false);
+  };
+
+  const play = async () => {
+    if (playing()) return pause();
+    if (!hasMusic() || preparing()) return;
+    setProblem("");
+    const mine = generation;
+    const signal = session?.signal;
+    let current = sound();
+    if (!current || stale()) {
+      setPreparing(true);
       try {
-        const before = which() === "before" ? newestDraft()?.block ?? "" : "";
-        const result = JSON.parse(await props.bridge.listen({ scope, before })) as { audio: string; seconds: number };
-        if (!current(scope.key)) return;
-        const at = audio.currentTime;
-        audio.src = result.audio;
-        audio.loop = t.kind === "loop";
-        loaded = key;
-        await new Promise<void>((done) => {
-          if (audio.readyState >= 1) return done();
-          audio.addEventListener("loadedmetadata", () => done(), { once: true });
-          audio.addEventListener("error", () => done(), { once: true });
-        });
-        if (from === undefined) audio.currentTime = Math.min(at, Math.max(0, (audio.duration || 0) - 0.05));
+        const answer = JSON.parse(await props.bridge.listen(props.scope(), { signal })) as { audio: string; version: string; project: string };
+        // Another session or another project since: this sound is not the song on screen.
+        if (mine !== generation || answer.project !== status().project) return;
+        if (current?.url.startsWith("blob:")) URL.revokeObjectURL(current.url);
+        current = { url: soundUrl(answer.audio), version: answer.version, project: answer.project };
+        setSound(current);
+        player.src = current.url;
       } catch (cause) {
-        setError(`Could not get the sound: ${errorText(cause)}`);
+        if (mine === generation) setProblem(errorText(cause));
         return;
-      } finally { setLoading(false); }
+      } finally {
+        if (mine === generation) setPreparing(false);
+      }
     }
-    if (from !== undefined) audio.currentTime = Math.max(0, secondsAt(t, from));
     try {
-      await audio.play();
-      await props.bridge.heard(scope);
-      void reload?.();
+      player.currentTime = Math.min(position(), Math.max(0, (player.duration || span()) - 0.05));
+      await player.play();
+      setPlaying(true);
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(follow);
     } catch (cause) {
-      setError(`Could not play: ${errorText(cause)}`);
+      setProblem(`The song could not play here: ${errorText(cause)}`);
     }
   };
-  const seek = (bar: number) => {
-    setPosition(bar);
-    void play(bar);
-  };
-  const choose = (next: "after" | "before") => {
-    if (which() === next) return;
-    setWhich(next);
-    if (!audio.paused) void play(position());
+
+  const seek = (t: number) => {
+    const at = Math.max(0, Math.min(t, span()));
+    setPosition(at);
+    if (sound()) player.currentTime = at;
   };
 
-  const strength = (draft: Draft) => strengths()[draft.block] ?? draft.slider;
-  const commitStrength = (draft: Draft, value: number) => act("strength", async () => {
-    await props.bridge.strength({ scope: session(), block: draft.block, value });
-    setStrengths((all) => { const next = { ...all }; delete next[draft.block]; return next; });
-    if (!audio.paused) void play(position());
-  });
-  const decide = (draft: Draft, action: "accept" | "reject") => act(`${action}:${draft.block}`, async () => {
-    await props.bridge.decide({ scope: session(), action, block: draft.block });
-    setNotice(action === "accept" ? `Kept ${draft.name}.` : `Discarded ${draft.name}.`);
-    if (!audio.paused) void play(position());
-  });
-  const saveSettings = () => act("settings", async () => {
-    const result = JSON.parse(await props.bridge.configure({ scope: session(), settings: form() })) as JamState;
-    setState(result);
-    loaded = "";
-    setShowSettings(false);
+  const open = async () => {
+    try {
+      await props.bridge.open(props.scope());
+      setNotice(`Opened "${status().name}" in SuperJam.`);
+    } catch (cause) {
+      setProblem(errorText(cause));
+    }
+  };
+
+  const line = createMemo((): { text: string; bad?: boolean } => {
+    const s = status();
+    if (!props.local()) return { text: "This panel needs OpenCode running on this Mac, where your songs are." };
+    if (problem()) return { text: problem(), bad: true };
+    if (!s.found) return { text: "SuperJam isn't installed on this Mac, so songs can be seen here but not played.", bad: true };
+    if (preparing()) return { text: "Getting the song ready to play. This takes a few seconds." };
+    if (notice()) return { text: notice() };
+    if (s.problem) return { text: s.problem, bad: true };
+    if (!s.project) return { text: "Waiting for your agent to start a song." };
+    if (stale() && playing()) return { text: "Your agent changed the song. Play it again to hear the new version." };
+    if (s.changed && now() - s.changed < 60_000) return { text: "Your agent changed the song just now." };
+    return { text: `Showing "${s.name}". What your agent changes shows up here.` };
   });
 
-  const askChange = (draft: Draft) => props.insert(`Change ${draft.name} on ${draft.where}: `);
+  const keys = (event: KeyboardEvent) => {
+    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
+    if (event.key === " ") { event.preventDefault(); void play(); }
+    else if (event.key === "Home") { event.preventDefault(); seek(0); }
+  };
 
-  return <section class="sj" aria-label="SuperJam">
-    <style>{styles}</style>
-    <header class="sj-bar">
-      <img src={icon} alt="" />
-      <span class="name">SuperJam</span>
-      <span class="title grow">{timeline()?.title ?? ""}</span>
-      <Show when={timeline()}>
-        <Show when={newestDraft()}>
-          <span class="sj-compare" title={`Compare the music without and with ${newestDraft()!.name}`}>{newestDraft()!.name}:</span>
-          <span class="sj-seg" role="group" aria-label="Compare">
-            <button aria-pressed={which() === "before"} onClick={() => choose("before")} title={`Hear it without ${newestDraft()!.name}`}>Before</button>
-            <button aria-pressed={which() === "after"} onClick={() => choose("after")} title={`Hear it with ${newestDraft()!.name}`}>After</button>
-          </span>
-        </Show>
-        <span class="sj-time">{clock(position() !== undefined ? secondsAt(timeline()!, position()!) : 0)} / {clock(timeline()!.seconds)}</span>
-        <button class="primary play" onClick={() => void play()} disabled={loading()} data-testid="play">
-          {loading() ? <span class="sj-busy" /> : playing() ? <Pause /> : <Play />}
-          {loading() ? "Getting" : playing() ? "Pause" : "Play"}
+  return (
+    <div class="sj" tabindex="0" onKeyDown={keys}>
+      <style>{styles}</style>
+      <div class="top">
+        <img class="logo" src={TOOLBAR_LOGO} alt="SuperJam" />
+        <span class="project" title={status().project}>{status().name}</span>
+        <Show when={status().project}><div class="sep" /></Show>
+        <button class="bare" title="Back to the start (Home)" disabled={!hasMusic()} onClick={() => seek(0)}><Icon d={START} /></button>
+        <button class="bare" title={playing() ? "Stop (space)" : "Play the song (space)"} disabled={!hasMusic() || !status().found || !props.local()} onClick={() => void play()}>
+          <Show when={!preparing()} fallback={<span class="busy" />}><Icon d={playing() ? PAUSE : PLAY} /></Show>
         </button>
-      </Show>
-      <button class="frameless" onClick={() => setShowSettings(!showSettings())} title="Where SuperJam is" aria-label="Settings" aria-pressed={showSettings()}><Gear /></button>
-    </header>
-
-    <Show when={showSettings()}>
-      <div class="sj-settings">
-        <label>Project: a folder ending in .sj (blank: the one open in SuperJam)
-          <input type="text" value={form().session} placeholder={state()?.session || ""} onInput={(e) => setForm({ ...form(), session: e.currentTarget.value })} data-testid="project" />
-        </label>
-        <label>The sj program (leave blank: SuperJam finds it)
-          <input type="text" value={form().sj} placeholder={state()?.sj || "/path/to/sj"} onInput={(e) => setForm({ ...form(), sj: e.currentTarget.value })} />
-        </label>
-        <div class="row"><button onClick={() => setShowSettings(false)}>Cancel</button><button class="primary" onClick={() => void saveSettings()}>Save</button></div>
+        <span class="clock mono">
+          <span class="bar">bar {song() ? barAt(song()!.parts, position()) : 1}</span>
+          <span>{clock(position())}</span>
+        </span>
+        <span class="grow" />
+        <Show when={status().project}>
+          <button title="Open this project in the SuperJam window" onClick={() => void open()}>Open<span class="open-label"> in SuperJam</span></button>
+        </Show>
       </div>
-    </Show>
 
-    <div class="sj-scroll">
-      <Show when={!props.local()}>
-        <div class="sj-empty"><img src={icon} alt="" /><div class="title">SuperJam runs on this computer</div>
-          <div>This chat is on another machine, so the panel cannot reach your music. Open a chat on this computer's own opencode.</div></div>
-      </Show>
-      <Show when={props.local() && !state()}>
-        <div class="sj-empty"><span class="sj-busy" /><div>Opening SuperJam…</div></div>
-      </Show>
-      <Show when={props.local() && state()?.problem}>
-        <div class="sj-empty" data-testid="problem"><img src={icon} alt="" /><div class="title">{state()!.problem}</div>
-          <div>{state()!.fix}</div>
-          <button onClick={() => setShowSettings(true)}>Open settings</button></div>
-      </Show>
-
-      <Show when={props.local() && timeline()}>
-        <div class="sj-timeline">
-          <TimelineView timeline={timeline()!} playhead={position()} playing={playing()} seek={seek} />
-          <div class="sj-legend">
-            <Show when={(state()?.unheard ?? 0) > 0}>
-              <span data-testid="unheard"><span class="mark" />Changed since you last listened: press Play to hear it</span>
-            </Show>
-            <Show when={drafts().length}><span><span class="swatch draft" /> amber: a sound waiting for you to keep or discard</span></Show>
+      <Show when={hasMusic()} fallback={<Nothing status={status()} local={props.local()} />}>
+        <div class="song">
+          <div class="head">
+            <span class="title">{song()!.title || status().name}</span>
+            <span>{clock(song()!.end_s)} · {song()!.parts.length} {song()!.parts.length === 1 ? "part" : "parts"}</span>
+            <Show when={song()!.bpm}><span class="more">{Math.round(song()!.bpm)} bpm</span></Show>
           </div>
-          <Show when={state()?.hint}>
-            <div class="sj-hint" data-testid="hint"><span class="grow">{state()!.hint}</span>
-              <button onClick={() => props.insert("Write a song from this loop: verse, chorus, verse, chorus.")}>Ask the agent</button></div>
-          </Show>
-        </div>
-
-        <div class="sj-cols">
-          <div class="sj-box" data-testid="decide">
-            <h3>Your turn{drafts().length ? <span class="count">{drafts().length}</span> : ""}</h3>
-            <Show when={!drafts().length}>
-              <div class="sj-none">Nothing to decide. When the agent makes or changes a sound, it waits here for you to keep or discard it.</div>
-            </Show>
-            <For each={drafts()}>{(draft) => <div class="sj-draft" data-block={draft.block}>
-              <div class="head">
-                <i class="who" style={{ background: colour(draft.target) }} />
-                <span class="nm grow">{draft.name}</span>
-                <span class="tag">{draft.version > 1 ? "changed" : "new"}</span>
-              </div>
-              <p>{draft.words}</p>
-              <div class="sj-strength">
-                <span class="lab">Strength</span>
-                <input type="range" min={draft.bipolar ? -100 : 0} max={100} step={1} value={Math.round(strength(draft) * 100)}
-                  aria-label={`${draft.name} strength`} disabled={!!working()}
-                  onInput={(e) => setStrengths({ ...strengths(), [draft.block]: Number(e.currentTarget.value) / 100 })}
-                  onChange={(e) => void commitStrength(draft, Number(e.currentTarget.value) / 100)} />
-                <span class="val">{percent(strength(draft))}</span>
-                <span class="v"><span>{draft.bipolar ? draft.less : "off"}</span><span>{draft.more}</span></span>
-              </div>
-              <div class="acts">
-                <button class="primary" onClick={() => void decide(draft, "accept")} disabled={!!working()}>
-                  {working() === `accept:${draft.block}` ? <span class="sj-busy" /> : null}Keep</button>
-                <button onClick={() => void decide(draft, "reject")} disabled={!!working()}>
-                  {working() === `reject:${draft.block}` ? <span class="sj-busy" /> : null}Discard</button>
-                <span class="grow" />
-                <button class="link" onClick={() => askChange(draft)} title="Write to the agent about this sound">Ask for a change</button>
-              </div>
-            </div>}</For>
-          </div>
-
-          <div class="sj-box" data-testid="activity">
-            <h3>What the agent is doing</h3>
-            <Show when={!feed().length}><div class="sj-none">Nothing yet. What the agent does to your music shows up here.</div></Show>
-            <ul class="sj-feed">
-              <For each={feed()}>{(item, i) => <li class={`${item.who === "human" ? "you" : ""}${item.failed ? " bad" : ""}${i() === 0 ? " first" : ""}`}>
-                <span class="t" title={new Date(item.t).toLocaleString()}>{ago(item.t, now())}</span>
-                <span class="x">{feedText(item)}</span>
-              </li>}</For>
-            </ul>
-            <Show when={picture() && state()?.picture}>
-              <div class="sj-pic" data-testid="picture">
-                <img src={picture()} alt={state()!.picture!.caption} onClick={() => setLightbox(true)} />
-                <div class="cap">{plainCaption(state()!.picture!.caption)}</div>
-              </div>
-            </Show>
+          <div class="scroll">
+            <Timeline song={song()!} span={span()} position={position()} onSeek={seek} />
           </div>
         </div>
       </Show>
+
+      <div class={`status${line().bad ? " bad" : ""}`} title={line().text}><span>{line().text}</span></div>
     </div>
+  );
+}
 
-    <Show when={lightbox() && picture()}>
-      <div class="sj-lightbox" onClick={() => setLightbox(false)}><img src={picture()} alt="" />
-        <div class="weak">{plainCaption(state()?.picture?.caption ?? "")} · click to close</div></div>
-    </Show>
-    <Show when={error()}><div class="sj-toast err" role="alert"><span class="grow">{error()}</span><button class="frameless" onClick={() => setError("")}>Close</button></div></Show>
-    <Show when={!error() && notice()}><div class="sj-toast" role="status">{notice()}</div></Show>
-  </section>;
+function Nothing(props: { status: Status; local: boolean }) {
+  return (
+    <div class="nothing">
+      <img class="icon" src={ICON} alt="" />
+      <h2>No song yet</h2>
+      <p>
+        <Show when={props.status.project} fallback="Ask your agent for a song. It shows up here as soon as your agent starts it, and you can play it from here.">
+          Your agent hasn't put any music in "{props.status.name}" yet. It shows up here as soon as it does.
+        </Show>
+      </p>
+    </div>
+  );
+}
+
+const FAMILY = `"Ubuntu","Ubuntu Light",-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif`;
+const NAME_FONT = `13px ${FAMILY}`;
+const SMALL_FONT = `10.5px ${FAMILY}`;
+let measurer: CanvasRenderingContext2D | null | undefined;
+function textWidth(text: string, font: string): number {
+  if (measurer === undefined) measurer = document.createElement("canvas").getContext("2d");
+  if (!measurer) return text.length * 7;
+  measurer.font = font;
+  return measurer.measureText(text).width;
+}
+
+function Timeline(props: { song: SongView; span: number; position: number; onSeek: (t: number) => void }) {
+  let box!: HTMLDivElement;
+  let canvas!: HTMLCanvasElement;
+  const [width, setWidth] = createSignal(0);
+  onMount(() => {
+    const observer = new ResizeObserver(() => setWidth(canvas.clientWidth));
+    observer.observe(canvas);
+    setWidth(canvas.clientWidth);
+    onCleanup(() => observer.disconnect());
+  });
+
+  const x = (t: number) => (t / props.span) * width();
+
+  // Part names: with the bar count when there is room, the name alone when not, and clipped
+  // (not "In...") when even that does not fit.
+  const labels = createMemo(() => props.song.parts.map((part) => {
+    const room = x(part.dur_s) - 12;
+    const count = `${part.bars} ${part.bars === 1 ? "bar" : "bars"}`;
+    const name = textWidth(part.name, NAME_FONT);
+    return { part, count: name + 6 + textWidth(count, SMALL_FONT) <= room ? count : "" };
+  }));
+
+  // Bar numbers and chords, each only where it fits before the next one.
+  const ticks = createMemo(() => {
+    const w = width();
+    const bars: { left: number; num: number; chord: string; showNum: boolean }[] = [];
+    if (!w) return bars;
+    const total = props.song.parts.reduce((n, p) => n + p.bars, 0) || 1;
+    const perBar = w / total;
+    const widest = textWidth(String(total), SMALL_FONT) + 10;
+    let every = 1;
+    while (every * perBar < widest) every *= 2;
+    const all: { left: number; num: number; chord: string }[] = [];
+    for (const part of props.song.parts) {
+      const bar_s = (part.beats * 60) / part.tempo;
+      for (let i = 0; i < part.bars; i++) {
+        all.push({ left: x(part.start_s + i * bar_s), num: part.start_bar + i + 1, chord: part.chords[i] ?? "" });
+      }
+    }
+    // A part shows its chords only when every change in it fits: a row with some chords
+    // missing would read as bars with no chord.
+    let i = 0;
+    let last = "";
+    for (const part of props.song.parts) {
+      const mine = all.slice(i, i + part.bars);
+      const shown: string[] = [];
+      let fits = true;
+      mine.forEach((bar, j) => {
+        const fresh = bar.chord !== "" && (bar.chord !== last || j === 0);
+        last = bar.chord;
+        shown.push(fresh ? bar.chord : "");
+        if (!fresh) return;
+        let next = j + 1;
+        while (next < mine.length && mine[next].chord === bar.chord) next++;
+        const end = next < mine.length ? mine[next].left : x(part.start_s + part.dur_s);
+        if (bar.left + textWidth(bar.chord, SMALL_FONT) + 6 > end) fits = false;
+      });
+      mine.forEach((bar, j) => bars.push({ ...bar, chord: fits ? shown[j] : "", showNum: (bar.num - 1) % every === 0 }));
+      i += part.bars;
+    }
+    return bars;
+  });
+  const chordRow = () => ticks().some((tick) => tick.chord);
+
+  createEffect(() => {
+    const w = width();
+    const rows = props.song.rows;
+    const h = rows.length * ROW_H;
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(w * ratio));
+    canvas.height = Math.max(1, Math.round(h * ratio));
+    canvas.style.height = `${h}px`;
+    const g = canvas.getContext("2d");
+    if (!g || !w) return;
+    g.setTransform(ratio, 0, 0, ratio, 0, 0);
+    draw(g, w, props.song, props.span, rows);
+  });
+
+  const seekAt = (event: MouseEvent) => {
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    props.onSeek(((event.clientX - rect.left) / Math.max(1, rect.width)) * props.span);
+  };
+  const drag = (event: PointerEvent) => {
+    if (event.button !== 0) return;
+    const target = event.currentTarget as HTMLElement;
+    target.setPointerCapture(event.pointerId);
+    seekAt(event);
+    const move = (e: PointerEvent) => seekAt(e);
+    const up = () => { target.removeEventListener("pointermove", move); target.removeEventListener("pointerup", up); };
+    target.addEventListener("pointermove", move);
+    target.addEventListener("pointerup", up);
+  };
+
+  return (
+    <div class="timeline" classList={{ chords: chordRow() }} ref={box}>
+      <div class="strip">
+        <span class="bars-label">bars</span>
+        <div class="ruler">
+          <For each={labels()}>{({ part, count }) => (
+            <div class="part" style={{ left: `${x(part.start_s)}px`, width: `${x(part.dur_s)}px` }} title={`${part.name}: ${part.bars} ${part.bars === 1 ? "bar" : "bars"}`}>
+              <div class="name">{part.name}<Show when={count}><i>{count}</i></Show></div>
+            </div>
+          )}</For>
+          <For each={ticks()}>{(tick) => <>
+            <Show when={tick.chord}><span class="tick chord" style={{ left: `${tick.left}px` }}>{tick.chord}</span></Show>
+            <Show when={tick.showNum}><span class="tick num" style={{ left: `${tick.left}px` }}>{tick.num}</span></Show>
+          </>}</For>
+        </div>
+      </div>
+      <div class="rows">
+        <div class="names">
+          <For each={props.song.rows}>{(row) => (
+            <div class={`row-name${row.quiet ? " quiet" : ""}`} title={row.quiet ? `${row.name} (left out)` : row.name}>
+              <span class="swatch" style={{ background: row.colour }} />
+              <span style={{ color: row.colour }}>{row.name}</span>
+            </div>
+          )}</For>
+        </div>
+        <canvas class="lanes" ref={canvas} />
+      </div>
+      <div class="hit" onPointerDown={drag} title="Click to play from here" />
+      <div class="playhead" style={{ left: `calc(var(--names) + ${x(props.position)}px)` }} />
+    </div>
+  );
+}
+
+function alpha(hex: string, a: number): string {
+  const n = Number.parseInt(hex.slice(1), 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
+/** The rows as the window draws them: dark stripes, a lighter wash on every other part, notes in the row's colour. */
+function draw(g: CanvasRenderingContext2D, w: number, song: SongView, span: number, rows: Row[]): void {
+  const x = (t: number) => (t / span) * w;
+  const h = rows.length * ROW_H;
+  g.clearRect(0, 0, w, h);
+  rows.forEach((_, i) => {
+    g.fillStyle = i % 2 ? "#0d0d0d" : "#111111";
+    g.fillRect(0, i * ROW_H, w, ROW_H);
+  });
+  song.parts.forEach((part, i) => {
+    if (i % 2) {
+      g.fillStyle = "rgba(255,255,255,0.025)";
+      g.fillRect(x(part.start_s), 0, x(part.dur_s), h);
+    }
+    const bar_s = (part.beats * 60) / part.tempo;
+    if (x(bar_s) >= 6) {
+      g.fillStyle = "rgba(255,255,255,0.035)";
+      for (let b = 1; b < part.bars; b++) g.fillRect(Math.round(x(part.start_s + b * bar_s)), 0, 1, h);
+    }
+    g.fillStyle = "#3c3c3c";
+    g.fillRect(Math.round(x(part.start_s)), 0, 1, h);
+  });
+  rows.forEach((row, i) => {
+    const top = i * ROW_H;
+    g.globalAlpha = row.quiet ? 0.3 : 1;
+    // Recordings: a tinted block, as the window shows a take.
+    for (let k = 0; k + 1 < row.clips.length; k += 2) {
+      const x0 = x(row.clips[k]);
+      const x1 = Math.max(x0 + 2, x(row.clips[k + 1]));
+      g.fillStyle = alpha(row.colour, 0.28);
+      g.fillRect(x0, top + 3, x1 - x0, ROW_H - 6);
+      g.fillStyle = alpha(row.colour, 0.8);
+      g.fillRect(x0, top + 3, x1 - x0, 1);
+      g.fillRect(x0, top + 3, 1, ROW_H - 6);
+    }
+    const n = row.notes;
+    if (row.kind === "hits") {
+      const lanes = Math.max(1, row.lanes ?? 1);
+      const slot = (ROW_H - 4) / lanes;
+      for (let k = 0; k + 3 < n.length; k += 4) {
+        const len = Math.max(1.5, slot * (0.45 + 0.55 * n[k + 3]));
+        g.fillStyle = alpha(row.colour, 0.55 + 0.45 * n[k + 3]);
+        g.fillRect(x(n[k]), top + 2 + n[k + 2] * (ROW_H - 4) + (slot - len), 1.5, len);
+      }
+    } else {
+      for (let k = 0; k + 3 < n.length; k += 4) {
+        const y = top + 3 + n[k + 2] * (ROW_H - 8);
+        g.fillStyle = alpha(row.colour, 0.6 + 0.4 * n[k + 3]);
+        g.fillRect(x(n[k]), y, Math.max(1.5, x(n[k + 1]) - 0.5), 2);
+      }
+    }
+    g.globalAlpha = 1;
+  });
 }

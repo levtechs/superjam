@@ -1,34 +1,28 @@
 import { spawn } from "node:child_process";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { locateSj } from "../src/backend/jam";
-import { run } from "../src/backend/process";
+import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { locateSj } from "../src/backend/sj";
 import { Browser, sleep } from "../test/browser";
 
-// Takes the screenshots in docs/images from real session folders made with `sj call`.
-// Chrome runs headless with its audio muted, and nothing presses Play.
-//   npx tsx dev/shoot.ts [song-session-folder]
-// Without a song folder, a short song is written with the song tools.
+// Takes the screenshots in docs/images from copies of real SuperJam projects. Chrome runs headless and muted, and
+// nothing presses Play.
+//   npx tsx dev/shoot.ts [Song.sj ...]
+// Without arguments it uses SuperJam's demo songs "Rise" and "Last Tram to Lapa".
 const sj = locateSj(process.env.SUPERJAM_PLUGIN_SJ ?? "");
 if (!sj) throw new Error("sj was not found");
 const here = join(import.meta.dirname, "..");
-const out = join(here, "docs", "images");
+const out = process.env.SHOOT_OUT || join(here, "docs", "images");
 await mkdir(out, { recursive: true });
 const work = await mkdtemp(join(tmpdir(), "superjam-shots-"));
+const demos = join(homedir(), "Library", "Application Support", "superjam", "projects");
 
-const call = async (session: string, tool: string, args: object = {}, as = "agent") => {
-  const text = await run(sj, ["call", "--json", "--as", as, tool, JSON.stringify(args)], { env: { ...process.env, SJ_SESSION: session }, timeout: 120_000, okOutput: true });
-  const answer = JSON.parse(text);
-  if (!answer.ok) throw new Error(`${tool}: ${answer.text}`);
-  return answer;
-};
-
-const shoot = async (name: string, session: string, opts: { sj?: string; width?: number; height?: number; prepare?: (b: Browser) => Promise<void> } = {}) => {
+const shoot = async (name: string, project: string, opts: { width?: number; height?: number; seek?: number } = {}) => {
   const port = 4800 + Math.floor(Math.random() * 300);
   const server = spawn(join(here, "node_modules", ".bin", "tsx"), ["dev/server.ts"], {
     cwd: here,
-    env: { ...process.env, SUPERJAM_DEMO_SESSION: session, SUPERJAM_PLUGIN_SJ: opts.sj ?? sj, PORT: String(port) },
+    // sj's own cache goes in the scratch folder too, so the copies leave nothing behind.
+    env: { ...process.env, SUPERJAM_DEMO_PROJECT: project, SUPERJAM_PLUGIN_SJ: sj, SUPERJAM_DEMO_CACHE: join(work, "cache"), SJ_CACHE: join(work, "sj-cache"), PORT: String(port) },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let log = "";
@@ -36,12 +30,22 @@ const shoot = async (name: string, session: string, opts: { sj?: string; width?:
   server.stderr!.on("data", (d) => { log += d; });
   let browser: Browser | undefined;
   try {
-    for (let i = 0; i < 150 && !log.includes("SuperJam UI demo"); i++) await sleep(100);
-    browser = await Browser.open(`http://127.0.0.1:${port}/`, opts.width ?? 760, opts.height ?? 900);
-    await browser.until(`document.querySelector(".sj-bar")`, "the panel");
-    await sleep(1500);
-    await opts.prepare?.(browser);
-    await writeFile(join(out, `${name}.png`), await browser.screenshot(true));
+    for (let i = 0; i < 150 && !log.includes("panel preview"); i++) await sleep(100);
+    browser = await Browser.open(`http://127.0.0.1:${port}/`, opts.width ?? 760, opts.height ?? 520);
+    // A song's shot waits for that song's rows; the empty panel shows first while it loads.
+    await browser.until(project ? `document.querySelector(".sj .row-name") && document.querySelector(".sj .hit")` : `document.querySelector(".sj .nothing")`, "the panel", 30_000);
+    await sleep(600);
+    if (opts.seek) {
+      await browser.eval(`(() => {
+        const hit = document.querySelector(".sj .hit"); const r = hit.getBoundingClientRect();
+        const at = { clientX: r.left + r.width * ${opts.seek}, clientY: r.top + 70, button: 0, pointerId: 1, bubbles: true };
+        hit.setPointerCapture = () => {};
+        hit.dispatchEvent(new PointerEvent("pointerdown", at));
+        hit.dispatchEvent(new PointerEvent("pointerup", at));
+      })()`);
+      await sleep(200);
+    }
+    await writeFile(join(out, `${name}.png`), await browser.screenshot(false));
     console.log(`wrote ${name}.png`);
   } finally {
     await browser?.close();
@@ -49,42 +53,22 @@ const shoot = async (name: string, session: string, opts: { sj?: string; width?:
   }
 };
 
+const copy = async (from: string) => {
+  const to = join(work, basename(from).replace(/^Demo - /, ""));
+  await cp(from, to, { recursive: true });
+  return to;
+};
+
 try {
-  // 1. A brand-new session: nothing made yet.
-  const empty = join(work, "empty");
-  await mkdir(empty);
-  await shoot("empty", empty);
-
-  // 2. The loop, with two sounds waiting for a decision and one already kept.
-  const loop = join(work, "loop");
-  await mkdir(loop);
-  const air = await call(loop, "create_block", { recipe: "air", target: "master" });
-  await call(loop, "accept", { block: air.data?.block ?? air.data?.id }, "human").catch(() => undefined);
-  await call(loop, "create_block", { recipe: "amp-crunch", target: "guitar" });
-  await call(loop, "create_block", { recipe: "transient-shaper" });
-  await shoot("loop-drafts", loop);
-
-  // 3. A song.
-  const given = process.argv[2];
-  const song = join(work, "song");
-  if (given) await cp(given, song, { recursive: true });
-  else {
-    await mkdir(song);
-    await call(song, "set_song", { title: "Late Bus", key: "E minor", style: "rock" });
+  const given = process.argv.slice(2);
+  const songs = given.length ? given : (await readdir(demos)).filter((n) => /^Demo - (Rise|Last Tram)/.test(n)).map((n) => join(demos, n));
+  await shoot("empty", "");
+  for (const [i, song] of songs.entries()) {
+    const project = await copy(song);
+    const name = basename(project, ".sj").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    await shoot(name, project, { seek: 0.3 });
+    if (i === 0) await shoot(`${name}-narrow`, project, { width: 400, height: 520, seek: 0.3 });
   }
-  // The agent changes the bridge's bass while the panel is open, so the change is marked.
-  await shoot("song", song, {
-    height: 1000,
-    prepare: async (b) => {
-      if (!given) return;
-      await call(song, "set_bass", { section: "bridge", style: "halftime" });
-      await b.until(`document.querySelector('[data-testid="unheard"]')`, "the change to be marked");
-      await sleep(500);
-    },
-  });
-
-  // 4. sj cannot be found.
-  await shoot("no-sj", empty, { sj: "/nowhere/sj", height: 500 });
 } finally {
   await rm(work, { recursive: true, force: true });
 }

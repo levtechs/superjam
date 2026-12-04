@@ -1,7 +1,7 @@
 import { render } from "solid-js/web";
-import { JamUI } from "../src/panel";
+import { JamUI, type BridgeLike, type Scope } from "../src/panel";
+import type { Mention } from "../src/activity";
 
-type Client = Parameters<typeof JamUI>[0]["bridge"];
 async function call<T = string>(method: string, data: unknown = {}, signal?: AbortSignal): Promise<T> {
   const down = "The preview server isn't running. Start it with `npm run preview`.";
   const response = await fetch(`/api/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), signal })
@@ -11,24 +11,21 @@ async function call<T = string>(method: string, data: unknown = {}, signal?: Abo
   if (!response.ok) throw new Error(result.error || `Preview server error ${response.status}`);
   return result.value as T;
 }
-const bridge: Client = {
-  watch: (_scope, options) => call("state", {}, options?.signal),
+
+const bridge: BridgeLike = {
+  watch: (_scope, options) => call("watch", {}, options?.signal),
   release: async () => {},
-  status: (_scope, options) => call("state", {}, options?.signal),
-  settings: (_scope, options) => call("settings", {}, options?.signal),
-  configure: (input, options) => call("configure", input, options?.signal),
-  decide: (input, options) => call("decide", input, options?.signal),
-  strength: (input, options) => call("strength", input, options?.signal),
-  listen: (input, options) => call("listen", input, options?.signal),
-  heard: (_scope, options) => call<void>("heard", {}, options?.signal),
-  image: (input, options) => call("image", input, options?.signal),
+  status: (_scope, options) => call("status", {}, options?.signal),
+  discover: (input, options) => call<void>("discover", { mentions: input.mentions }, options?.signal),
+  listen: (_scope, options) => call("listen", {}, options?.signal),
+  open: (_scope, options) => call<void>("open", {}, options?.signal),
   on: () => () => {},
 };
-// Always muted: this harness is for looking, and the machine it runs on may need to stay silent.
+const scope: Scope = { key: "demo\ndemo", sessionID: "demo", serverID: "demo", directory: "/" };
+
 render(() => <JamUI
   bridge={bridge}
-  scope={() => ({ key: "demo\ndemo", sessionID: "demo", serverID: "demo", directory: "/" })}
+  scope={() => scope}
   local={() => true}
-  insert={(text) => console.info("Composer text (demo only):", text)}
-  muted
+  mentions={(_scope, signal) => call<Mention[]>("mentions", {}, signal)}
 />, document.getElementById("app")!);

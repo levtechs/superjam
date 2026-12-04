@@ -37,7 +37,8 @@ export class Browser {
     if (!chrome) throw new Error("Chrome was not found (set CHROME_PATH)");
     const profile = await mkdtemp(join(tmpdir(), "superjam-chrome-"));
     const child = spawn(chrome, [
-      "--headless=new", "--mute-audio", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars",
+      "--headless=new", "--mute-audio", "--autoplay-policy=no-user-gesture-required",
+      "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars",
       "--remote-debugging-port=0", `--user-data-dir=${profile}`, `--window-size=${width},${height}`, "about:blank",
     ], { stdio: "ignore" });
     let port = "";
@@ -52,6 +53,10 @@ export class Browser {
     const browser = new Browser(child, ws, profile);
     await browser.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: false });
     await browser.send("Page.enable");
+    // Every sound the page makes is muted before it starts, on top of Chrome's own --mute-audio.
+    await browser.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `{ const play = HTMLMediaElement.prototype.play; HTMLMediaElement.prototype.play = function () { this.muted = true; this.volume = 0; return play.call(this); }; }`,
+    });
     await browser.send("Page.navigate", { url });
     return browser;
   }
@@ -96,9 +101,11 @@ export class Browser {
 
   async close() {
     try { this.ws.close(); } catch { /* gone */ }
+    const gone = new Promise((done) => this.chrome.once("exit", done));
     this.chrome.kill();
-    await sleep(200);
-    await rm(this.profile, { recursive: true, force: true });
+    await Promise.race([gone, sleep(3000)]);
+    // Chrome's helpers can still be writing the profile for a moment after it quits.
+    await rm(this.profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   }
 }
 

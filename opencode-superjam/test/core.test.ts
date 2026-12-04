@@ -1,192 +1,167 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile, chmod, mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import {
-  barAt, draftsOf, feedOf, feedText, fingerprint, loopTimeline, markChanges, percent, secondsAt, songEvents, songTimeline,
-  triedTo, type LogLine, type Song, type StateData,
-} from "../src/model";
-import { exportedPath, locateSj, tidySettings } from "../src/backend/jam";
-import { previewWav, readWav } from "../src/backend/wav";
+import { pathsInText, projectPaths, ProjectLog, worksOnOpenProject } from "../src/activity";
+import { chordsOf, clock, partTitle, placeParts, songView, takeClips, trackColour, type RawSong, type Status } from "../src/song";
+import { Follow, resolvePath } from "../src/backend/follow";
 
-const LOOP_TEXT = "Loop: 4 bars at 117 bpm (8.2 s).\nDrums: a real drummer's rock groove (52 hits) played on a sampled kit, one bus per drum. Guitar: a dry direct-input riff in E minor, not yet through any amp. Keys: electric piano chords, Em7 Cmaj7 G D.";
-
-const STATE: StateData = {
-  bpm: 117, beats: 16, seconds: 8.2, rev: 3,
-  chains: {
-    kick: [{ block: "punch", by: "agent", draft: true, name: "Punch", slider: 0.5, version: 1,
-      manifest: { name: "Punch", description: "Makes the kick hit harder.", target: "kick",
-        slider: { bipolar: true, default: 0.5, label: "Punch", neg_label: "softer", pos_label: "harder" } } } as any],
-    guitar: [{ block: "crunch", by: "human", draft: false, name: "Crunch", slider: 0.3, version: 2, manifest: { name: "Crunch" } } as any],
-  },
-};
-
-const SONG: Song = {
-  title: "Late Bus", key: "E minor", style: "rock", rev: 4,
-  sections: [
-    { id: "verse", bars: 8, tempo: 120, meter: [4, 4], chords: "Em | C | G | D", bass: { style: "root8" } as any },
-    { id: "bridge", bars: 4, tempo: 90, meter: [6, 8], chords: "Am | Em" },
-  ],
-  order: ["verse", "bridge", "verse"],
-};
-
-test("the loop timeline speaks plainly and carries the drafts", () => {
-  const timeline = loopTimeline(LOOP_TEXT, STATE);
-  assert.equal(timeline.kind, "loop");
-  assert.equal(timeline.bars, 4);
-  const lanes = Object.fromEntries(timeline.lanes.map((l) => [l.id, l]));
-  assert.ok(lanes.drums && lanes.guitar && lanes.keys);
-  const all = timeline.lanes.flatMap((l) => l.spans.map((s) => s.text)).join(" | ");
-  assert.doesNotMatch(all, /direct-input|bus|hits\)|sampled/);
-  assert.deepEqual(lanes.drums.sounds.map((s) => [s.name, s.draft]), [["Punch", true]]);
-  assert.deepEqual(lanes.guitar.sounds.map((s) => [s.name, s.draft]), [["Crunch", false]]);
-  assert.deepEqual(timeline.chords.map((c) => c.name), ["Em7", "Cmaj7", "G", "D"]);
-});
-
-test("drafts: only the agent's undecided blocks, with strength in words", () => {
-  const drafts = draftsOf(STATE);
-  assert.equal(drafts.length, 1);
-  assert.equal(drafts[0].block, "punch");
-  assert.equal(percent(0.5), "+50%");
-  assert.equal(percent(-0.25), "−25%");
-});
-
-test("the song timeline places sections with their own tempo and metre", () => {
-  const timeline = songTimeline(SONG, []);
-  assert.equal(timeline.kind, "song");
-  assert.deepEqual(timeline.sections.map((s) => [s.label, s.start, s.bars]), [["Verse 1", 0, 8], ["Bridge", 8, 4], ["Verse 2", 12, 8]]);
-  // 8 bars of 4/4 at 120 = 16 s; 4 bars of 6/8 at 90 (quarter-note beats) = 4 * 3 * 60/90 = 8 s.
-  assert.ok(Math.abs(timeline.sections[1].startS - 16) < 1e-6);
-  assert.ok(Math.abs(timeline.sections[2].startS - 24) < 1e-6);
-  assert.ok(Math.abs(barAt(timeline, 20) - 10) < 1e-6, "halfway through the bridge is bar 10");
-  assert.ok(Math.abs(secondsAt(timeline, 10) - 20) < 1e-6);
-  const bass = timeline.lanes.find((l) => l.id === "bass")!;
-  assert.equal(bass.spans[0].text, "steady root notes");
-});
-
-test("sj's performed events land on the right bars and lanes", () => {
-  const placed = songEvents({
-    rev: 4, sections: [
-      { id: "verse", nth: 0, start_s: 0, dur_s: 16, start_bar: 0, bars: 8, tempo: 120, meter: [4, 4] },
-      { id: "bridge", nth: 0, start_s: 16, dur_s: 8, start_bar: 8, bars: 4, tempo: 90, meter: [6, 8] },
-    ],
-    lanes: { kick: [{ t_s: 2, dur_s: 0.1, key: 36, vel: 100 }], bass: [{ t_s: 20, dur_s: 0.5, key: 40, vel: 90 }] },
-  } as any);
-  const kick = placed.find((p) => p.lane === "drums")!;
-  assert.equal(kick.hits[0].drum, "kick");
-  assert.ok(Math.abs(kick.hits[0].at - 1) < 1e-6, "2 s at 120 bpm 4/4 is the start of bar 2");
-  const bass = placed.find((p) => p.lane === "bass")!;
-  assert.ok(Math.abs(bass.hits[0].at - 10) < 1e-6);
-});
-
-test("changes since the person last listened are marked, and cleared after", () => {
-  const before = fingerprint(SONG, STATE);
-  const changed: Song = { ...SONG, rev: 5, sections: [{ ...SONG.sections[0], chords: "Em | C | G | B7" }, SONG.sections[1]] };
-  const newState: StateData = { ...STATE, chains: { ...STATE.chains, bass: [{ block: "warm", by: "agent", draft: true, name: "Warm", slider: 0.5, version: 1, manifest: {} } as any] } };
-  const timeline = songTimeline(changed, []);
-  const count = markChanges(timeline, fingerprint(changed, newState), before);
-  assert.ok(count >= 2);
-  assert.ok(timeline.sections.filter((s) => s.changed).length === 2, "both verses changed, the bridge did not");
-  assert.ok(!timeline.sections[1].changed);
-  const again = songTimeline(changed, []);
-  assert.equal(markChanges(again, fingerprint(changed, newState), fingerprint(changed, newState)), 0);
-});
-
-test("the feed: plain words, the panel's own reads hidden, retries counted", () => {
-  const lines: LogLine[] = [
-    { t: 1, by: "agent", call: "get_state" },
-    { t: 2, by: "agent", call: "search_library", query: "punchy kick" },
-    { t: 3, by: "agent", tool: "create_block", block: "punch", target: "kick", ok: false, stage: "check" },
-    { t: 4, by: "agent", tool: "create_block", block: "punch", target: "kick", ok: true, stage: "ok" },
-    { t: 5, by: "agent", call: "create_block" },
-    { t: 6, by: "human", call: "get_state" },
-    { t: 7, by: "human", call: "export_wav" },
-    { t: 8, by: "human", call: "accept" },
-    { t: 9, by: "agent", call: "set_drums", error: true },
+test("finds the project folders a tool call names", () => {
+  const cases: [string, string[]][] = [
+    ["/Users/me/songs/Late Bus.sj/song.json", ["/Users/me/songs/Late Bus.sj"]],
+    ["cd ~/songs && SJ_SESSION=~/songs/Rise.sj sj run song.py", ["~/songs/Rise.sj"]],
+    ['SJ_SESSION="/Users/me/My Songs/Blue Hour.sj" sj run song.py', ["/Users/me/My Songs/Blue Hour.sj"]],
+    ["sj call --session /tmp/a/Night.sj get_state '{}'", ["/tmp/a/Night.sj"]],
+    ["ls /Users/me/Blue\\ Hour\\ Ferry.sj/exports", ["/Users/me/Blue Hour Ferry.sj"]],
+    ["Made the song in ./Late.sj. Play it from the window.", ["./Late.sj"]],
+    ["SJ_SESSION=/tmp/work/scratch sj run x.py", ["/tmp/work/scratch"]],
+    ["https://example.com/thing.sj/x and nothing else", []],
+    ["cargo build -p sj && ./target/debug/sj tools", []],
   ];
-  const feed = feedOf(lines, { punch: { name: "Punch", target: "kick" } });
-  const texts = feed.map(feedText);
-  assert.deepEqual(texts, [
-    "Looked for ideas: “punchy kick”",
-    "Made Punch for the kick (took 2 tries)",
-    "You kept a sound",
-    "Tried to change the drums in a section, but it did not work",
-  ]);
-  assert.ok(feed[3].failed);
-  for (const text of texts) assert.doesNotMatch(text, /compressor|LUFS|manifest|wasm|target/i);
-
-  // A failed step the agent then got right is folded in; the agent's reads of the song are not news;
-  // a keep made in this panel is named.
-  const later = feedOf([
-    ...lines,
-    { t: 10, by: "agent", call: "get_song_events" },
-    { t: 11, by: "agent", call: "set_drums" },
-    { t: 12, by: "human", call: "reject" },
-  ], { punch: { name: "Punch", target: "kick" } }, [{ t: 8, call: "accept", name: "Punch" }, { t: 12, call: "reject", name: "Air" }]).map(feedText);
-  assert.deepEqual(later.slice(2), ["You kept Punch", "Changed the drums in a section (took 2 tries)", "You discarded Air"]);
-  assert.equal(triedTo("you moved a strength slider"), "you tried to move a strength slider, but it did not work");
+  for (const [text, want] of cases) assert.deepEqual(pathsInText(text), want, text);
 });
 
-test("finding sj: setting, then $SJ_BIN, then PATH", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "superjam-locate-"));
+test("finds paths in nested tool input and joins relative ones to the working folder", () => {
+  const input = { command: "sj run song.py", workdir: "/w", env: { SJ_SESSION: "Song.sj" } };
+  assert.deepEqual(projectPaths({ filePath: "/a/Ferry.sj/song.json" }), ["/a/Ferry.sj"]);
+  assert.deepEqual(projectPaths(input, "/w"), ["/w/Song.sj"]);
+  assert.deepEqual(projectPaths({ token: "/secret/Hidden.sj" }), []);
+  // A field that holds one path is read whole, spaces and all.
+  assert.deepEqual(projectPaths({ filePath: "Projects/Late Bus.sj/song.json" }, "/w"), ["/w/Projects/Late Bus.sj"]);
+  assert.deepEqual(projectPaths({ path: "My Songs/Late Bus.sj" }, "/w"), ["/w/My Songs/Late Bus.sj"]);
+  assert.deepEqual(projectPaths({ filePath: "file:///Users/me/Late%20Bus.sj/song.json" }), ["/Users/me/Late Bus.sj"]);
+  assert.deepEqual(projectPaths({ env: { SJ_SESSION: "/a/Late Bus" } }), ["/a/Late Bus"]);
+  assert.deepEqual(projectPaths({ filePath: "/a/notes.txt" }), []);
+});
+
+test("knows which calls work on the project the window has open", () => {
+  assert.ok(worksOnOpenProject("superjam_get_state", {}));
+  assert.ok(worksOnOpenProject("bash", { command: "sj call get_state '{}'" }));
+  assert.ok(worksOnOpenProject("bash", { command: "cd x && ~/bin/sj run song.py" }));
+  assert.ok(!worksOnOpenProject("bash", { command: "SJ_SESSION=/a.sj sj run song.py" }));
+  assert.ok(!worksOnOpenProject("bash", { command: "ls sj" }));
+  assert.ok(!worksOnOpenProject("read", { filePath: "/x" }));
+});
+
+test("a session's projects include its subagents', newest last", () => {
+  const log = new ProjectLog();
+  log.parent("child", "main");
+  log.parent("grandchild", "child");
+  log.note("main", ["/a.sj"], 1);
+  log.note("grandchild", ["/b.sj"], 3);
+  log.note("other", ["/c.sj"], 4);
+  log.note("main", ["/a.sj"], 2);
+  assert.deepEqual(log.list("main"), [{ path: "/a.sj", t: 2 }, { path: "/b.sj", t: 3 }]);
+  assert.deepEqual(log.list("child"), [{ path: "/b.sj", t: 3 }]);
+});
+
+test("names and colours match the window", () => {
+  assert.equal(partTitle("a"), "Idea A");
+  assert.equal(partTitle("drumsin"), "Drums in");
+  assert.equal(partTitle("big_chorus"), "Big chorus");
+  assert.equal(trackColour({ name: "x", color: "#AABBCC" }), "#aabbcc");
+  assert.equal(trackColour({ name: "Bass", role: "bass", parts: { v: [{ kind: "notes", id: "bass-v" }] } }), "#a87cff");
+  // The window's own hash: h = 7; h = h * 31 + byte; PALETTE[h % 8].
+  const h = ((7 * 31 + 80) * 31 + 97) * 31 + 100; // "Pad"
+  assert.equal(trackColour({ name: "Pad" }), ["#6eaaff", "#78d296", "#e696dc", "#f0c85a", "#8cdce6", "#fa8c78", "#b4a0fa", "#c8dc6e"][h % 8]);
+  assert.equal(clock(125.9), "2:05");
+});
+
+test("reads a part's chords one per bar", () => {
+  assert.deepEqual(chordsOf("Em | % | C . . D | G G", 6), ["Em", "Em", "C D", "G", "Em", "Em"]);
+  assert.deepEqual(chordsOf("", 2), ["", ""]);
+  assert.deepEqual(chordsOf("% | A", 2), ["", "A"]);
+});
+
+test("lays a song out in seconds, with its tracks' notes and recordings", () => {
+  const song: RawSong = {
+    title: "Late Bus",
+    sections: [
+      { id: "intro", bars: 2, tempo: 120, meter: [4, 4], chords: "Em | C" },
+      { id: "verse", bars: 4, tempo: 120, meter: [4, 4], chords: "Em" },
+    ],
+    order: ["intro", "verse"],
+    ending: "cut",
+    tracks: [
+      { id: "t1", name: "Keys", parts: { intro: [{ kind: "notes", id: "k", notes: [[0, 960, 60, 100], [960, 960, 67, 64]] }], verse: [{ kind: "notes", id: "k2", notes: [[0, 1920, 64, 127]] }] } },
+      { id: "t2", name: "Beat", mute: true, parts: { verse: [{ kind: "notes", id: "d", notes: [[0, 120, "kick", 127], [960, 120, "snare", 100], [480, 60, "hat", 80]] }] } },
+      { id: "t3", name: "Voice", parts: { verse: [{ kind: "audio", id: "take-1", at: 1920, len_s: 2 }] } },
+    ],
+  };
+  const view = songView(song);
+  assert.equal(view.title, "Late Bus");
+  assert.deepEqual(view.parts.map((p) => [p.name, p.start_s, p.dur_s, p.start_bar]), [["Intro", 0, 4, 0], ["Verse", 4, 8, 2]]);
+  assert.deepEqual(view.parts[0].chords, ["Em", "C"]);
+  assert.deepEqual(view.parts[1].chords, ["Em", "Em", "Em", "Em"]);
+  assert.equal(view.end_s, 12);
+  const [keys, beat, voice] = view.rows;
+  assert.deepEqual(keys.notes.slice(0, 4), [0, 0.5, 1, 100 / 127]);
+  assert.equal(keys.notes[4], 0.5);
+  assert.equal(keys.notes[8], 4);
+  assert.equal(beat.kind, "hits");
+  assert.equal(beat.quiet, true);
+  assert.equal(beat.lanes, 3);
+  // Hats above the snare above the kick, as the window stacks a kit.
+  const lanes = Object.fromEntries([0, 1, 2].map((i) => [beat.notes[i * 4], beat.notes[i * 4 + 2]]));
+  assert.ok(lanes[4.25] < lanes[4.5] && lanes[4.5] < lanes[4]);
+  assert.deepEqual(voice.clips, [5, 7]);
+  assert.equal(songView({ title: "untitled" }).title, "");
+});
+
+test("places the person's recorded takes from song.json, in every place their part plays", () => {
+  const song: RawSong = {
+    sections: [
+      { id: "intro", bars: 2, tempo: 120, meter: [4, 4], takes: [{ lane: "guitar", at_bar: 1, len_bars: 1 }] },
+      { id: "verse", bars: 4, tempo: 120, meter: [4, 4], takes: [{ lane: "voice", at_bar: 2 }] },
+    ],
+    order: ["intro", "verse", "intro"],
+  };
+  assert.deepEqual(Object.fromEntries(takeClips(song, placeParts(song))), { guitar: [2, 4, 14, 16], voice: [8, 12] });
+  // With the band's notes read, a lane with only takes still gets its row.
+  const view = songView(song, { lanes: { guitar: [{ t_s: 0, dur_s: 1, key: 52, vel: 90 }] } });
+  assert.deepEqual(view.rows.map((r) => [r.id, r.clips]), [["band:guitar", [2, 4, 14, 16]], ["band:voice", [8, 12]]]);
+});
+
+test("the panel follows the newest project the session names, once it is one", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "superjam-follow-")));
+  const bound: string[] = [];
+  const follow = new Follow({ key: "k", serverID: "s", sessionID: "x", directory: root }, { project: "", t: 0 }, { sj: "", onBind: (b) => bound.push(b.project) });
   try {
-    const fake = join(dir, "sj");
-    await writeFile(fake, "#!/bin/sh\n");
-    await chmod(fake, 0o755);
-    assert.equal(locateSj(fake, { PATH: "" }), fake);
-    assert.equal(locateSj("", { SJ_BIN: fake, PATH: "" }), fake);
-    assert.equal(locateSj("relative/sj", { SJ_BIN: fake, PATH: "" }), fake, "a relative setting is ignored");
-    assert.equal(locateSj(join(dir, "missing"), { SJ_BIN: fake, PATH: dir }), "", "a wrong full path is reported, not replaced");
-    assert.equal(locateSj(dir, { SJ_BIN: fake, PATH: "" }), "", "a folder is never the program");
+    await follow.refresh();
+    assert.equal(follow.status.project, "");
+    assert.equal(follow.status.song, null);
+
+    // Named before it exists: waits.
+    follow.discover([{ path: "Late.sj", t: 10 }]);
+    await follow.refresh();
+    assert.equal(follow.status.project, "");
+
+    await mkdir(join(root, "Late.sj"));
+    await writeFile(join(root, "Late.sj", "song.json"), JSON.stringify({ title: "Late", sections: [{ id: "a", bars: 4 }], order: ["a"] }));
+    await follow.refresh();
+    assert.equal(follow.status.project, join(root, "Late.sj"));
+    assert.equal(follow.status.name, "Late");
+    assert.equal((follow.status as Status).song?.parts[0].name, "Idea A");
+    assert.equal(follow.status.found, false);
+
+    // An older mention does not take it back; a newer project does.
+    await mkdir(join(root, "Other.sj"));
+    await writeFile(join(root, "Other.sj", "state.json"), "{}");
+    follow.discover([{ path: join(root, "Other.sj"), t: 5 }]);
+    await follow.refresh();
+    assert.equal(follow.status.name, "Late");
+    follow.discover([{ path: join(root, "Other.sj"), t: 20 }]);
+    await follow.refresh();
+    assert.equal(follow.status.name, "Other");
+    assert.equal(follow.status.song, null);
+    assert.deepEqual(bound, [join(root, "Late.sj"), join(root, "Other.sj")]);
+
+    await assert.rejects(follow.listen(), /no song/);
+    assert.equal(resolvePath("~/x.sj", "/w").endsWith("/x.sj"), true);
+    assert.equal(resolvePath("x.sj", "/w"), "/w/x.sj");
   } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("audio paths must stay in the session folder", () => {
-  assert.equal(exportedPath({ ok: true, text: "Wrote one pass of master (8.2 s) to /s/renders/a.wav", data: null, pictures: [] }, "/s"), "/s/renders/a.wav");
-  assert.equal(exportedPath({ ok: true, text: "Wrote it", data: { path: "/s/renders/b.wav" }, pictures: [] }, "/s"), "/s/renders/b.wav");
-  assert.throws(() => exportedPath({ ok: true, text: "Wrote it to /etc/x.wav", data: null, pictures: [] }, "/s"));
-});
-
-test("the preview wav is a small mono copy of a 24-bit stereo file", () => {
-  const rate = 48_000, frames = 4800;
-  const data = Buffer.alloc(frames * 2 * 3);
-  for (let i = 0; i < frames; i++) {
-    const v = Math.round(Math.sin(i / 10) * 0.5 * 8388607);
-    for (let c = 0; c < 2; c++) data.writeIntLE(v, (i * 2 + c) * 3, 3);
-  }
-  const header = Buffer.alloc(44);
-  header.write("RIFF", 0); header.writeUInt32LE(36 + data.length, 4); header.write("WAVE", 8);
-  header.write("fmt ", 12); header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(2, 22);
-  header.writeUInt32LE(rate, 24); header.writeUInt32LE(rate * 6, 28); header.writeUInt16LE(6, 32); header.writeUInt16LE(24, 34);
-  header.write("data", 36); header.writeUInt32LE(data.length, 40);
-  const pcm = readWav(Buffer.concat([header, data]));
-  assert.equal(pcm.channels, 2);
-  assert.equal(pcm.frames, frames);
-  assert.ok(Math.abs(Math.max(...pcm.samples[0]) - 0.5) < 0.01);
-  const small = readWav(previewWav(pcm, 24_000));
-  assert.equal(small.channels, 1);
-  assert.equal(small.rate, 24_000);
-  assert.equal(small.frames, frames / 2);
-});
-
-test("settings: a project in the program field, and a folder that holds one project", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "superjam-settings-"));
-  try {
-    const project = join(dir, "Happy Remix.sj");
-    await mkdir(project);
-    await mkdir(join(dir, "work"));
-    // What a person typed: the project as the program, its parent folder as the project.
-    assert.deepEqual(tidySettings({ sj: project, session: dir + "/" }), { sj: "", session: project });
-    assert.deepEqual(tidySettings({ sj: "", session: dir }), { sj: "", session: project }, "the one project in the folder");
-    assert.deepEqual(tidySettings({ sj: " ", session: ` ${project} ` }), { sj: "", session: project }, "spaces trimmed");
-    await mkdir(join(dir, "Other.sj"));
-    assert.deepEqual(tidySettings({ sj: "", session: dir }), { sj: "", session: dir }, "two projects: left for the person to pick");
-    const plain = join(dir, "work");
-    assert.deepEqual(tidySettings({ sj: plain, session: project }), { sj: "", session: project }, "a plain folder is not the program");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
+    await follow.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

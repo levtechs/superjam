@@ -4,12 +4,8 @@
 
 - opencode Desktop **2.2.5** (the plugin uses its experimental GUI plugin API)
 - Node 22 or newer
-- SuperJam's `sj` program, built from the SuperJam repository:
-
-  ```sh
-  cd /path/to/superjam
-  cargo build -p sj        # makes target/debug/sj
-  ```
+- SuperJam: the app in `/Applications`, or `sj` built from the SuperJam repository with
+  `cargo build -p sj`
 
 ## Install
 
@@ -20,7 +16,7 @@ npm run build
 ```
 
 Add the folder to the `plugins` array in `~/.config/opencode/opencode.jsonc`, keeping any
-existing entries:
+existing entries. opencode picks it up when the file is saved:
 
 ```jsonc
 {
@@ -28,82 +24,82 @@ existing entries:
 }
 ```
 
-That is the only step. The plugin also registers SuperJam's tools for the agent: it adds a local
-MCP server named `superjam` that runs `sj mcp`, so you don't connect anything by hand. If you
-already added `sj mcp` yourself under another name, remove that entry so the agent doesn't see
-every tool twice.
+That is the only step. The plugin also gives the agent SuperJam's tools: it adds a local MCP server
+named `superjam` that runs `sj mcp`. If you already added `sj mcp` yourself under another name,
+remove that entry so the agent doesn't see every tool twice.
 
-In a session, open the side panel's **+ → SuperJam**, or run **SuperJam: show the song** from
-the command palette. **Settings → Extensions → Plugins** turns the panel on or off.
+In a session, open the side panel's **+ > SuperJam**, or run **SuperJam: show the song** from the
+command palette.
 
-## Finding `sj` and the session
+## How the panel finds the song
 
-The panel and the agent's tools look for `sj` in this order:
+The server half of the plugin watches the session's tool calls (and its subagents'). Whenever a
+call names a SuperJam project, a folder ending in `.sj`, in its input or its result, the panel
+switches to the newest one once the folder holds a song. That covers `sj run song.py` with
+`SJ_SESSION=...` or `--session ...`, scripts that create a project, and file edits inside one. A call
+to the `superjam` MCP tools, or `sj` without a project named, works on the project open in the
+SuperJam window, so the panel shows that one.
 
-1. the panel's own setting (the gear at the top right),
-2. `$SJ_BIN`,
-3. SuperJam's development build, `/Users/lev/code/superjam/target/debug/sj`,
-4. `sj` on the `PATH`.
+Each session remembers its project, so reopening the session shows the same song. A new session
+starts empty.
 
-If the setting names a path that doesn't exist, the panel says so instead of quietly using another
-`sj`. When nothing is found, the panel shows what to do.
+## Finding `sj`
 
-The session folder is the one `sj path` prints, unless `$SJ_SESSION` or the panel's **Session
-folder** setting names another. The agent's tools use `$SJ_SESSION` too, so set it before you start
-opencode if you want both to use a different folder.
+In this order: `$SUPERJAM_PLUGIN_SJ` (the panel) or the `sj` option (the agent's tools), `$SJ_BIN`,
+`/Applications/SuperJam.app/Contents/MacOS/sj`, SuperJam's development build
+(`/Users/lev/code/superjam/target/debug/sj`), then `sj` on the `PATH`.
 
-## Settings
+## Options
 
-The gear at the top right of the panel opens them. They are kept on this computer and apply to
-every session.
+Give them in the `plugins` entry as
+`{ "package": "/path/to/opencode-superjam", "options": { ... } }`:
 
-| Setting | What it is |
+| Option | What it does |
 |---|---|
-| **The sj program** | Full path to `sj`. Blank: `$SJ_BIN`, then SuperJam's own build, then the `PATH`. |
-| **Session folder** | The folder SuperJam keeps your music in. Blank: the one SuperJam uses. |
+| `sj` | Path to the `sj` program for the agent's tools |
+| `session` | A project folder for the agent's tools (otherwise `$SJ_SESSION`, otherwise the window's) |
+| `mcp: false` | Don't register SuperJam's tools (if you add `sj mcp` yourself) |
 
-## Environment overrides
+## How it talks to SuperJam
 
-| Variable | What it sets |
-|---|---|
-| `SUPERJAM_PLUGIN_SJ` | The `sj` program the panel uses when its setting is blank |
-| `SUPERJAM_PLUGIN_SESSION` | The session folder the panel uses when its setting is blank |
-| `SJ_BIN` | The `sj` program, for the panel and the agent's tools |
-| `SJ_SESSION` | SuperJam's own session folder override, for both |
+- It reads the project's `song.json` when it changes. For the notes of the band's parts it copies
+  `song.json` into a temporary folder of its own and asks `sj call --json get_song_events` there,
+  so showing a song writes nothing into its project.
+- Play runs `export_song_wav` on the project, as the SuperJam window does when you export (made
+  `--as window`, so SuperJam doesn't list it as the agent's work). The sound goes to
+  `~/Library/Caches/opencode-superjam`, is converted to a small AAC file, and is played from there.
+  The cache keeps the song playing now and up to five others. Two panels on the same song share
+  one render, and `sj` runs one render at a time on the Mac: a second one waits for the first.
+- **Open in SuperJam** starts the app on the project. If the app is already open on another
+  project, a second window opens.
+- It never changes the song.
 
 ## Development
 
 ```sh
 npm run check     # type-check
-npm test          # build, then unit tests and integration tests on temporary session folders
+npm test          # build, then unit tests, and integration tests on copies of SuperJam's demos
 npm run dev       # rebuild the GUI bundle on change
-npm run preview   # browser harness at http://127.0.0.1:4319 with a temporary session
-npx tsx dev/shoot.ts [song-session]   # retake the screenshots in docs/images
+npm run preview   # browser harness at http://127.0.0.1:4319
+npx tsx dev/shoot.ts [Song.sj ...]   # retake the screenshots in docs/images (SHOOT_OUT=dir to write elsewhere)
 ```
 
-The tests and screenshots never play sound: Chrome runs with `--mute-audio`, the preview page's
-player is muted, and nothing presses Play. The browser test needs Google Chrome; without it that
-test is skipped. Tests that need `sj` are skipped when it can't be found, and the song test is
-skipped when `sj` has no song tools.
+In the preview, `SUPERJAM_DEMO_PROJECT=/path/Song.sj` starts on a song, and a POST to
+`/api/mention` with `{"path": "/path/Song.sj"}` plays the agent naming a project.
 
-Server-side changes need the opencode server plugin reloaded, not just a GUI rebuild.
+The tests and screenshots never play sound: Chrome runs muted and nothing presses play. The render
+test runs only with `SUPERJAM_TEST_RENDER=1`. Browser tests need Google Chrome and are skipped
+without it, as are tests that need `sj`.
+
+Changes to `src/server.ts` or `src/activity.ts` take effect after `/reload` in opencode; GUI
+changes need `npm run build` and the window reloaded.
 
 | File | What |
 |---|---|
-| `src/server.ts` | Registers `sj mcp` for the agent |
-| `src/main.ts`, `contract.ts` | Desktop main-process IPC, settings, watching the session |
-| `src/backend/jam.ts` | Everything that talks to `sj`: state, decisions, audio, pictures |
-| `src/backend/wav.ts` | Turns the exported audio into a small preview for the player |
-| `src/model.ts` | The timeline, drafts and activity feed, in plain words |
-| `src/timeline.tsx`, `panel.tsx` | The Solid UI |
+| `src/server.ts`, `activity.ts`, `rpc.ts` | Registers `sj mcp`, notes the projects each session's tool calls name |
+| `src/main.ts`, `contract.ts` | Desktop main process: one follower per session, remembered per session |
+| `src/backend/follow.ts` | Picks the project, reads the song, renders and opens it |
+| `src/backend/sj.ts` | Finding `sj`, the app and the window's project |
+| `src/song.ts` | Song layout: parts, rows, notes, names and colours as SuperJam draws them |
+| `src/panel.tsx`, `styles.ts` | The Solid UI |
 | `dev/` | The browser harness and the screenshot script |
-
-How it talks to SuperJam:
-
-- It reads with `sj call --json get_state` and, for a song, `get_song_events`, but only when
-  `state.json`, `song.json` or `log.jsonl` change.
-- Keep, Discard and the strength slider run `sj call --json --as human accept | reject | set_slider`.
-  Those are the only tools the panel can call.
-- Play runs `export_song_wav` (or `export_wav` for the loop). **Before** turns the newest draft's
-  strength to zero, exports, and puts the strength back.
-- Pictures are only read from the session's `renders/` folder.

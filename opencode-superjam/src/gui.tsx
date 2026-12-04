@@ -16,7 +16,7 @@ export default Plugin.define({
       render: (props) => <JamPanel context={ctx} panel={props} />,
     });
     ctx.add(Command, {
-      id: "open", title: "SuperJam: show the song", description: "The song timeline, what to keep or discard, and what the agent is doing",
+      id: "open", title: "SuperJam: show the song", description: "See and play the song your agent is making",
       group: "SuperJam", section: "session", run: open,
     });
     ctx.add(MenuItem, { id: "open", menu: "session.panel", title: "SuperJam", run: open });

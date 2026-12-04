@@ -1,120 +1,104 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
-import { tmpdir } from "node:os";
-import { Jam, locateSj } from "../src/backend/jam";
-import { run } from "../src/backend/process";
-import { feedText, type Settings } from "../src/model";
-import { Browser, findChrome } from "./browser";
+import { cp, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, mkdtempSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { Follow } from "../src/backend/follow";
+import { locateSj } from "../src/backend/sj";
+import { Browser, findChrome, sleep } from "./browser";
 
-// These run against the real `sj` (from $SUPERJAM_PLUGIN_SJ, $SJ_BIN, the repo's debug build or the PATH) in a
-// fresh temporary session folder. Nothing here plays sound: audio is only written to files and decoded.
+// These run against the real `sj` (from $SUPERJAM_PLUGIN_SJ, $SJ_BIN, the app or the repo's debug build) on a
+// copy of one of SuperJam's demo songs. Nothing plays sound. Making a song into sound is heavy, so it only runs
+// with SUPERJAM_TEST_RENDER=1, and never next to another render (sj itself waits for one to finish).
 const sj = locateSj(process.env.SUPERJAM_PLUGIN_SJ ?? "");
-const skip = sj ? false : "sj was not found: build it with `cargo build -p sj`";
+const demos = join(homedir(), "Library", "Application Support", "superjam", "projects");
+const demo = existsSync(demos) ? (await readdir(demos)).find((n) => n.startsWith("Demo - Rise") && n.endsWith(".sj")) : undefined;
+const skip = !sj ? "sj was not found: build it with `cargo build -p sj`" : !demo ? "SuperJam's demo songs are not installed" : false;
 
-async function freshSession(name: string) {
-  return realpath(await mkdtemp(join(tmpdir(), `superjam-${name}-`)));
+// sj keeps what it renders in a cache of its own: point it into a scratch folder that goes when the tests end, so
+// test songs never fill the person's real cache (the panel's server and its sj calls inherit this).
+const scratch = mkdtempSync(join(tmpdir(), "superjam-it-cache-"));
+process.env.SJ_CACHE = join(scratch, "sj");
+after(() => rm(scratch, { recursive: true, force: true }));
+
+/** Every file in a folder with its size and time, to tell whether anything was written there. */
+async function snapshot(dir: string): Promise<string> {
+  const lines: string[] = [];
+  const walk = async (d: string): Promise<void> => {
+    for (const entry of await readdir(d, { withFileTypes: true })) {
+      const p = join(d, entry.name);
+      if (entry.isDirectory()) await walk(p);
+      else { const s = await stat(p); lines.push(`${relative(dir, p)} ${s.size} ${s.mtimeMs}`); }
+    }
+  };
+  await walk(dir);
+  return lines.sort().join("\n");
 }
 
-/** What the agent does, through the same command line it would use. */
-async function agent(session: string, tool: string, args: Record<string, unknown> = {}) {
-  const out = await run(sj, ["call", "--json", tool, JSON.stringify(args)], { env: { ...process.env, SJ_SESSION: session }, timeout: 120_000, okOutput: true });
-  const answer = JSON.parse(out);
-  assert.ok(answer.ok, answer.text);
-  return answer;
+/** Ten seconds of silence: what the panel plays in the test, in a Chrome that is muted besides. */
+function silence(): Buffer {
+  const rate = 8_000, frames = rate * 10;
+  const wav = Buffer.alloc(44 + frames * 2);
+  wav.write("RIFF", 0); wav.writeUInt32LE(36 + frames * 2, 4); wav.write("WAVE", 8);
+  wav.write("fmt ", 12); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24); wav.writeUInt32LE(rate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write("data", 36); wav.writeUInt32LE(frames * 2, 40);
+  return wav;
 }
 
-test("backend: a draft from a recipe, tried, kept, and the feed follows", { skip, timeout: 180_000 }, async () => {
-  const session = await freshSession("backend");
-  const settings: Settings = { sj, session };
-  const jam = new Jam(() => settings);
+async function copyOfDemo(): Promise<{ root: string; project: string }> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "superjam-it-")));
+  const project = join(root, "Rise.sj");
+  await cp(join(demos, demo!), project, { recursive: true });
+  return { root, project };
+}
+
+test("follows a real song: parts, the band's rows and the free tracks", { skip, timeout: 120_000 }, async () => {
+  const { root, project } = await copyOfDemo();
+  const follow = new Follow({ key: "k", serverID: "s", sessionID: "x", directory: root }, { project: "", t: 0 }, { sj, cache: join(root, "cache") });
   try {
-    const empty = await jam.state();
-    assert.equal(empty.problem, "", empty.fix);
-    assert.equal(empty.timeline?.kind, "loop");
-    assert.equal(empty.drafts.length, 0);
-    assert.match(empty.hint, /Ask the agent/);
+    const before = await snapshot(project);
+    follow.discover([{ path: project, t: Date.now() }]);
+    await follow.refresh();
+    const { status } = follow;
+    // Showing a song writes nothing into its project: no log line, no "seen" file, no upkeep.
+    assert.equal(await snapshot(project), before);
+    assert.equal(status.problem, "");
+    assert.equal(status.found, true);
+    assert.equal(status.name, "Rise");
+    const song = status.song!;
+    assert.ok(song.parts.length > 1, "parts");
+    assert.ok(song.end_s > 10, "length");
+    assert.ok(song.rows.length > 1, "rows");
+    assert.ok(song.rows.some((r) => r.notes.length > 0), "notes");
+    for (const part of song.parts) assert.ok(part.dur_s > 0 && part.tempo > 0, part.name);
 
-    const made = await agent(session, "create_block", { recipe: "transient-shaper" });
-    const block = made.data.block as string;
-    const drafted = await jam.state();
-    assert.equal(drafted.drafts.length, 1);
-    assert.equal(drafted.drafts[0].block, block);
-    assert.ok(drafted.newestIsDraft, "Before/After is offered for the newest draft");
-    const drums = drafted.timeline!.lanes.find((l) => l.id === "drums")!;
-    assert.ok(drums.sounds.some((s) => s.block === block && s.draft), "the draft sits on the drums lane");
-    const madeLine = drafted.feed.map(feedText).find((t) => t.startsWith("Made "));
-    assert.ok(madeLine, `feed says what was made: ${drafted.feed.map(feedText).join(" / ")}`);
-    assert.ok(drafted.picture, "the newest before/after picture is shown");
-    assert.ok(resolve(drafted.picture!.path).startsWith(resolve(session, "renders") + sep));
-    assert.match(await jam.picture(drafted.picture!.path), /^data:image\/png;base64,/);
-    await assert.rejects(jam.picture(join(session, "state.json")), /Not a SuperJam picture/);
-
-    // Try the strength before deciding.
-    await jam.act("set_slider", { block, value: 0.2 });
-    assert.ok(Math.abs((await jam.state()).drafts[0].slider - 0.2) < 1e-6);
-
-    // Listening writes a file and hands back a small preview; it never plays here.
-    const now = await jam.listen(undefined);
-    assert.match(now.audio, /^data:audio\/wav;base64,/);
-    assert.ok(now.seconds > 4 && now.seconds < 30, `loop length ${now.seconds}`);
-    const before = await jam.listen(block);
-    assert.equal(before.label, "before");
-    assert.ok(Math.abs((await jam.state()).drafts[0].slider - 0.2) < 1e-6, "Before puts the strength back afterwards");
-
-    const feedBefore = (await jam.state()).feed.map(feedText);
-    await jam.act("accept", { block });
-    const kept = await jam.state();
-    assert.equal(kept.drafts.length, 0);
-    assert.ok(!kept.timeline!.lanes.find((l) => l.id === "drums")!.sounds.find((s) => s.block === block)!.draft);
-    const feedAfter = kept.feed.map(feedText);
-    assert.notDeepEqual(feedAfter, feedBefore);
-    assert.equal(feedAfter.at(-1), "You kept Punch", "a keep made in the panel names the sound");
-    assert.ok(!feedAfter.some((t) => /looked at the session|recorded/i.test(t)), `the panel's own reads stay out of the feed: ${feedAfter.join(" / ")}`);
-
-    await assert.rejects(jam.act("remove_block", { block }), /does not use/);
+    if (process.env.SUPERJAM_TEST_RENDER === "1") {
+      const answer = JSON.parse(await follow.listen()) as { audio: string; version: string; project: string };
+      assert.match(answer.audio, /^data:audio\/(mp4|wav);base64,/);
+      assert.equal(answer.version, status.version);
+      assert.equal(answer.project, project);
+      assert.ok(answer.audio.length > 100_000);
+    }
   } finally {
-    await rm(session, { recursive: true, force: true });
+    await follow.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 
-test("backend: a song shows sections and parts", { skip, timeout: 180_000 }, async (t) => {
-  const tools = await run(sj, ["tools"], { timeout: 30_000 });
-  if (!/get_song_events/.test(tools)) { t.skip("this sj has no song tools yet"); return; }
-  const session = await freshSession("song");
-  const jam = new Jam(() => ({ sj, session }));
-  try {
-    await jam.state();
-    await agent(session, "set_song", { title: "Test Song", key: "E minor", style: "rock" });
-    await agent(session, "set_section", { section: "verse", bars: 4, tempo: 110, meter: "4/4", chords: "Em | C | G | D" });
-    await agent(session, "set_section", { section: "chorus", bars: 4, tempo: 110, meter: "4/4", chords: "C | G | D | Em" });
-    await agent(session, "set_bass", { section: "verse", style: "root8" });
-    await agent(session, "set_part", { section: "chorus", part: "keys", instrument: "keys", notes: "1.1 E4 1/2; 1.3 G4 1/2" });
-    const state = await jam.state();
-    assert.equal(state.timeline?.kind, "song");
-    assert.deepEqual(state.timeline!.sections.map((s) => s.label), ["Verse", "Chorus"]);
-    assert.equal(state.timeline!.bars, 8);
-    const bass = state.timeline!.lanes.find((l) => l.id === "bass")!;
-    assert.ok(bass.hits.length > 0, "the bass notes come from sj's own performance of the song");
-    assert.ok(state.unheard > 0, "the new parts are marked until the person listens");
-    const listen = await jam.listen(undefined);
-    assert.ok(listen.seconds > 8, `the whole song is exported (${listen.seconds} s)`);
-    jam.markHeard();
-    assert.equal((await jam.state()).unheard, 0);
-  } finally {
-    await rm(session, { recursive: true, force: true });
-  }
-});
-
-test("panel in a browser: see the draft, keep it, see the feed change", { skip: skip || (!findChrome() && "Chrome was not found"), timeout: 180_000 }, async () => {
-  const session = await freshSession("panel");
-  await agent(session, "create_block", { recipe: "transient-shaper" });
-  const port = 4400 + Math.floor(Math.random() * 400);
-  const server = spawn(join(import.meta.dirname, "..", "node_modules", ".bin", "tsx"), ["dev/server.ts"], {
-    cwd: join(import.meta.dirname, ".."),
-    env: { ...process.env, SUPERJAM_DEMO_SESSION: session, SUPERJAM_PLUGIN_SJ: sj, PORT: String(port) },
+test("panel: empty until the session names a project, then shows its song", { skip: skip || (!findChrome() && "Chrome was not found"), timeout: 120_000 }, async () => {
+  const { root, project } = await copyOfDemo();
+  await writeFile(join(root, "silence.wav"), silence());
+  const port = 4600 + Math.floor(Math.random() * 300);
+  const here = join(import.meta.dirname, "..");
+  const server = spawn(join(here, "node_modules", ".bin", "tsx"), ["dev/server.ts"], {
+    cwd: here,
+    env: {
+      ...process.env, SUPERJAM_PLUGIN_SJ: sj, SUPERJAM_DEMO_PROJECT: "", SUPERJAM_DEMO_CACHE: join(root, "cache"),
+      SUPERJAM_DEMO_SOUND: join(root, "silence.wav"), PORT: String(port),
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let log = "";
@@ -122,31 +106,44 @@ test("panel in a browser: see the draft, keep it, see the feed change", { skip: 
   server.stderr!.on("data", (d) => { log += d; });
   let browser: Browser | undefined;
   try {
-    for (let i = 0; i < 100 && !log.includes("SuperJam UI demo"); i++) await new Promise((r) => setTimeout(r, 100));
-    assert.ok(log.includes("SuperJam UI demo"), log);
-    browser = await Browser.open(`http://127.0.0.1:${port}/`);
-    await browser.until(`document.querySelector(".sj-draft")`, "the draft card");
-    const card = await browser.eval<string>(`document.querySelector(".sj-draft").textContent`);
-    assert.match(card, /Keep/);
-    assert.match(card, /Discard/);
-    assert.match(card, /Strength/);
-    assert.ok(await browser.eval(`!!document.querySelector('[data-testid="timeline"] .sj-chip.draft')`), "the draft is marked on the timeline");
-    const feedBefore = await browser.eval<string>(`document.querySelector('[data-testid="activity"]').textContent`);
-    assert.match(feedBefore, /Made /);
-    const words = await browser.eval<string>(`document.body.innerText`);
-    assert.doesNotMatch(words, /compressor|LUFS|manifest|wasm|\btarget\b/i);
+    for (let i = 0; i < 150 && !log.includes("panel preview"); i++) await sleep(100);
+    assert.match(log, /panel preview/, log);
+    browser = await Browser.open(`http://127.0.0.1:${port}/`, 760, 700);
+    await browser.until(`document.querySelector(".sj .nothing h2")?.textContent === "No song yet"`, "the empty project");
+    assert.match(await browser.eval<string>(`document.querySelector(".sj .status").textContent`), /Waiting for your agent/);
 
-    assert.ok(await browser.click("Keep", `document.querySelector(".sj-draft")`));
-    await browser.until(`!document.querySelector(".sj-draft")`, "the draft to go away");
-    await browser.until(`document.querySelector('[data-testid="activity"]').textContent.includes("You kept Punch")`, "the feed to show the keep");
-    assert.ok(await browser.eval(`!document.querySelector('[data-testid="timeline"] .sj-chip.draft')`));
-    // The decision really reached sj, as the person.
-    const state = await agent(session, "get_state");
-    const entry = Object.values(state.data.chains as Record<string, { draft: boolean }[]>).flat()[0];
-    assert.equal(entry.draft, false);
+    // The agent names the project in a tool call.
+    await fetch(`http://127.0.0.1:${port}/api/mention`, { method: "POST", body: JSON.stringify({ path: project }) });
+    await browser.until(`document.querySelectorAll(".sj .row-name").length > 1`, "the song's rows", 30_000);
+    assert.equal(await browser.eval(`document.querySelector(".sj .project").textContent`), "Rise");
+    assert.ok(await browser.eval<number>(`document.querySelectorAll(".sj .part").length`) > 1);
+    assert.equal(await browser.eval(`!!document.querySelector(".sj .nothing")`), false);
+
+    // Clicking the song moves the playhead and the clock, without playing anything.
+    await browser.eval(`(() => {
+      const hit = document.querySelector(".sj .hit"); const r = hit.getBoundingClientRect();
+      const at = { clientX: r.left + r.width / 2, clientY: r.top + 70, button: 0, pointerId: 1, bubbles: true };
+      hit.setPointerCapture = () => {};
+      hit.dispatchEvent(new PointerEvent("pointerdown", at));
+      hit.dispatchEvent(new PointerEvent("pointerup", at));
+    })()`);
+    await browser.until(`document.querySelector(".sj .clock").textContent.includes("bar ") && !document.querySelector(".sj .clock").textContent.endsWith("0:00")`, "the playhead to move");
+
+    // Play (silence, muted): the first sound made must not restart the panel's following or drop the sound.
+    const watches = async () => (await (await fetch(`http://127.0.0.1:${port}/api/watches`, { method: "POST", body: "{}" })).json() as { value: number }).value;
+    const started = await watches();
+    await browser.eval(`document.querySelector('.sj button[title^="Back to the start"]').click()`);
+    await browser.eval(`document.querySelector('.sj button[title^="Play the song"]').click()`);
+    await browser.until(`!!document.querySelector('.sj button[title^="Stop"]')`, "the song to play");
+    await sleep(1_500);
+    assert.ok(await browser.eval<boolean>(`!!document.querySelector('.sj button[title^="Stop"]')`), "still playing");
+    assert.equal(await browser.eval(`!!document.querySelector(".sj .status.bad")`), false, await browser.eval<string>(`document.querySelector(".sj .status").textContent`));
+    assert.notEqual(await browser.eval<string>(`document.querySelector(".sj .clock").textContent.trim().slice(-4)`), "0:00");
+    assert.equal(await watches(), started, "following was restarted");
+    await browser.eval(`document.querySelector('.sj button[title^="Stop"]').click()`);
   } finally {
     await browser?.close();
     server.kill("SIGTERM");
-    await rm(session, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   }
 });

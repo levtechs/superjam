@@ -1,73 +1,39 @@
 # Features
 
-The panel sits in opencode's side panel, beside the chat. It shows a small part of SuperJam: what
-you need to work with the agent on your music, and nothing else. There's no mixer and no file
-browser here; those live in the SuperJam app.
+The panel does one thing: it shows the song your agent is working on and lets you play it. Anything
+more (recording, mixing, keeping or dropping the agent's changes) happens in SuperJam itself, one
+click away.
 
-It has four parts: the **timeline** across the top, **Play** in the top bar, **Your turn** (what
-the agent wants you to decide) and **What the agent is doing**.
+## Before there is a song
 
-## A song
+<img src="images/empty.png" alt="The empty panel: no song yet" width="640">
 
-![A song: sections across the top, one lane per instrument, a changed bass part marked, and a guitar sound waiting for a decision](images/song.png)
+A new session starts empty. You don't pick a project: as soon as the agent creates a SuperJam song
+or starts working on one, the panel finds it and shows it.
 
-- **Sections** run across the top, each with its own colour, name, tempo and, when it isn't four
-  beats to the bar, its metre (for example `6/8`). Bar numbers and chords sit under them.
-- **One lane per instrument.** Drum hits are drawn as small ticks; bass, guitar, keys and lead are
-  drawn as a tiny piano roll. The words on each part say what it is in plain language ("steady
-  root notes", "a drummer's groove", "written part").
-- **Changed since you last listened.** When the agent changes a part, it gets an amber outline and
-  a **new** tag, so your eye lands on it. Press **Play** and the marks clear.
-- **Sounds on an instrument** sit under its name. Amber ones are still waiting for you.
-- **Click anywhere on the timeline** to move the playhead there.
+## The song
 
-## Listen
+<img src="images/rise.png" alt="The panel showing the song Rise" width="640">
 
-**Play** plays exactly what the timeline shows, and the playhead moves with it. The first press
-takes a moment while SuperJam records the song.
+- **The top bar** looks like SuperJam's: the project's name, back to the start, play and stop, and
+  where you are (bar and time). **Open in SuperJam** opens the same project in the app.
+- **The parts** (Intro, Verse, Chorus...) run along the top, with their length in bars when there
+  is room, then the chords when they fit and the bar numbers.
+- **One row per instrument**, in the colour SuperJam gives it. Notes are drawn as short lines at
+  their pitch, drums as hits, and recordings as shaded blocks.
+- **Click or drag** anywhere on the song to move the playhead. **Space** plays and stops, **Home**
+  goes back to the start.
+- **Play** gets the song ready the first time (a few seconds, depending on its length), then plays
+  it in the panel. If the agent changes the song while you listen, the panel says so, and the next
+  press of play gets the new version.
+- **The line at the bottom** says what is happening in a plain sentence.
 
-When the newest change is a sound you haven't decided on yet, a **Before / After** switch appears
-next to Play, with the sound's name. **Before** plays the music without that sound, and **After**
-plays it with the sound, so you can hear what it does.
+The panel follows the song: when the agent adds an instrument, a part or a few notes, the view
+changes within a second or two. When the agent moves on to another song, the panel follows it.
 
-## The loop, before there's a song
+## Narrow panels
 
-![The loop with two sounds waiting for a decision and one already kept](images/loop-drafts.png)
+<img src="images/last-tram-to-lapa-narrow.png" alt="The panel at a narrow width" width="320">
 
-Until there's a song, the timeline shows the four-bar loop SuperJam plays, with what each
-instrument is doing. One line under it says what to ask the agent for, and **Ask the agent** puts
-that request into the chat for you to send or change.
-
-## Your turn
-
-Every sound the agent makes is a **draft** until you decide. Each one gets a card:
-
-- One line in plain words: what it is and which instrument it's on.
-- A **Strength** slider, with words at each end that say which way is which ("softer" and
-  "punchier"). Moving it changes the sound right away, so press **Play** to try it before you
-  decide.
-- **Keep** makes it part of your music. **Discard** throws it away.
-- **Ask for a change** starts a message to the agent about that sound in the chat.
-
-Everything you do here is done as you, not as the agent, and the agent sees it on its next step.
-
-## What the agent is doing
-
-A short list of what the agent did, newest first, in plain words: "Made Punch for the kick",
-"Changed the bass in a section", "You kept Punch". Steps that took a few tries say so ("took 3
-tries"), and something that didn't work is shown in red.
-
-Under the list is the newest before-and-after picture the agent made of a sound. Click it to see it
-bigger.
-
-## Starting out
-
-![A new session: the loop, nothing to decide yet, and nothing done yet](images/empty.png)
-
-In a new session the panel shows the loop and says what to ask for. The two boxes below say what
-will appear in them.
-
-![The panel cannot find SuperJam's sj program and says how to fix it](images/no-sj.png)
-
-If the panel can't find SuperJam, it says so, says how to fix it, and offers to open its settings.
-See [Install and setup](SETUP.md#finding-sj-and-the-session).
+The song always fits the panel's width. When the panel is narrow, part names are cut short and the
+less important labels give way first.
