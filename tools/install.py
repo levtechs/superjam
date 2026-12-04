@@ -106,14 +106,22 @@ def info_plist(v, node):
 
 def tidy_target(remove_release):
     """Keeps the build folder from growing without end: the release build is only needed while installing, and
-    cargo keeps every older test and program binary in target/debug/deps after the code changes (one per
+    cargo keeps every older test, program and example binary in target/debug/deps and examples after the code changes (one per
     change, 25-45 MB each). The newest binary of each name stays; cargo rebuilds any it still wants."""
     freed = 0
     release = ROOT / "target" / "release"
     if remove_release and release.is_dir():
         freed += sum(f.stat().st_size for f in release.rglob("*") if f.is_file() and not f.is_symlink())
         shutil.rmtree(release, ignore_errors=True)
-    deps = ROOT / "target" / "debug" / "deps"
+    for deps in (ROOT / "target" / "debug" / "deps", ROOT / "target" / "debug" / "examples"):
+        freed += tidy_binaries(deps)
+    if freed:
+        print(f"freed {freed / 2**30:.1f} GB of build files")
+
+
+def tidy_binaries(deps):
+    """Removes all but the newest executable of each name in one build folder. Returns the bytes freed."""
+    freed = 0
     newest = {}
     if deps.is_dir():
         for f in deps.iterdir():
@@ -130,8 +138,7 @@ def tidy_target(remove_release):
                     freed += size
                 except OSError:
                     pass
-    if freed:
-        print(f"freed {freed / 2**30:.1f} GB of build files")
+    return freed
 
 
 def build_app(bins, folder, register):
