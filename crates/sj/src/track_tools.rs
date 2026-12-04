@@ -771,7 +771,7 @@ fn review(ctx: &Ctx) -> Result<Out> {
         let u = undoes.iter().any(|p| p == &n.path || n.path.starts_with(&format!("{p}/")));
         let depth = n.path.matches('/').count();
         text.push_str(&format!("{}{}: {}{}\n", "  ".repeat(depth), n.path, n.line, if u { " (undoes the person's edit)" } else { "" }));
-        list.push(json!({"path": n.path, "line": n.line, "undoes": u}));
+        list.push(json!({"path": n.path, "line": n.line, "undoes": u, "adds": track_review::adds(&kept, &n.path)}));
     }
     if nodes.is_empty() {
         text.push_str("nothing differs.\n");
@@ -797,6 +797,12 @@ fn keep_draft(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {
     song.check()?;
     let n = paths.len();
     let saved = song::draft::keep(dir, song, &format!("kept {n} parts of the draft (version {})", cur.rev))?;
+    // What the person left out is their choice: an agent re-running the same thing does not bring it back.
+    if song::edits::is_person(who) {
+        if let Err(e) = song::edits::refuse(dir, &cur, &saved) {
+            eprintln!("superjam: could not record the parts left out: {e:#}");
+        }
+    }
     let mut text = format!("Kept {}: {}. The rest of the draft is dropped; version {} plays{by}. undo_song brings the draft back.", if n == 1 { "1 part".to_string() } else { format!("{n} parts") }, paths.join(", "), saved.rev);
     if !notes.is_empty() {
         text.push_str(&format!("\n{}", notes.join("\n")));

@@ -247,3 +247,48 @@ fn an_edit_during_a_draft_keeps_only_what_the_person_touched() {
     assert_eq!(bass["level_db"].as_f64(), Some(-6.0), "{bass}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Round 40: an agent made the song before the person opened it; the person adds a track of their own and edits a
+/// part; the agent re-runs with two changes. The review lists only those (not the whole song from empty), never the
+/// person's track; keeping one line keeps the rest of the song; the part left out stays out when the agent re-runs.
+#[test]
+fn a_song_nothing_was_kept_of_reviews_only_the_new_changes_and_refusals_stay() {
+    let (dir, mut ctx) = scratch("adopt");
+    call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": change()}));
+    // The window opens the project: the agent's song is where the person starts.
+    assert!(song::draft::adopt(&dir).unwrap());
+    let r = call(&mut ctx, "review_draft", json!({}));
+    assert!(r.text.contains("There is no song draft"), "{}", r.text);
+
+    // The person adds their own track.
+    let mut ctx_h = Ctx::new(Session::open(Some(dir.clone())).unwrap());
+    let o = sj::tools::call(&mut ctx_h, "add_track", &json!({"name": "My line", "sound": "lead"}), Some("human".into()));
+    assert!(!o.is_error, "{}", o.text);
+
+    // The agent changes two things: more kicks in drop, and Bass hits in intro.
+    let mut c = change();
+    c["tracks"][0]["parts"]["drop"][0]["text"] = json!("1.1 kick, 1.2 kick, 1.3 kick, 1.4 kick, 2.1 kick");
+    c["tracks"][1]["parts"]["intro"] = json!([{"kind": "notes", "id": "b0", "notes": [[0, 480, "A1", 100]]}]);
+    call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": c.clone()}));
+    let r = call(&mut ctx, "review_draft", json!({}));
+    let nodes = r.data.as_ref().unwrap()["nodes"].as_array().unwrap().clone();
+    let paths: Vec<&str> = nodes.iter().map(|n| n["path"].as_str().unwrap()).collect();
+    assert!(nodes.len() <= 6, "only the agent's two changes: {paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("My line")), "the person's own track is not the agent's: {paths:?}");
+    assert!(nodes.iter().any(|n| n["path"] == "track:Bass/intro" && n["adds"] == true), "{nodes:?}");
+
+    // The person keeps only the kick change: the rest of the song (and their own track) stays.
+    let o = sj::tools::call(&mut ctx_h, "keep_draft", &json!({"paths": ["track:Kick/drop"]}), Some("human".into()));
+    assert!(!o.is_error, "{}", o.text);
+    let t = tracks(&mut ctx);
+    let names: Vec<&str> = t["tracks"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"Kick") && names.contains(&"Bass") && names.contains(&"My line"), "{names:?}");
+    assert_eq!(hits(&mut ctx, "Kick", "drop"), 5);
+    assert_eq!(hits(&mut ctx, "Bass", "intro"), 0);
+
+    // The agent re-runs the same script: the Bass intro it was refused does not come back.
+    let o = call(&mut ctx, "apply_song_change", json!({"as": "tester", "change": c}));
+    assert_eq!(hits(&mut ctx, "Bass", "intro"), 0, "{}", o.text);
+    assert!(o.text.contains("kept theirs"), "{}", o.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}

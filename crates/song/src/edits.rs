@@ -387,6 +387,10 @@ pub struct Mark {
     /// agent sending that old value again is re-running something written before their edit, so theirs stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<u64>,
+    /// The person chose not to keep the agent's version here (keep_draft without this part): protected like their
+    /// own edit, and `before` is the agent's refused value, so a re-run sending it again does not bring it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// A stable hash of one flat value (0 when absent).
@@ -458,19 +462,36 @@ pub fn record(dir: &Path, before: Option<&Song>, after: &Song, who: &str, decisi
         let prev_before = prev.as_ref().and_then(|m| m.before);
         let mark = if decision && (was_theirs || prev.as_ref().is_some_and(|m| m.over_theirs)) {
             // Rejecting or undoing a draft brings back the person's own edit: it stays theirs.
-            Mark { by: HUMAN.into(), rev: after.rev, decision: false, over_theirs: false, before: prev_before }
+            Mark { by: HUMAN.into(), rev: after.rev, decision: false, over_theirs: false, before: prev_before, refused: prev.as_ref().is_some_and(|m| m.refused) }
         } else if is_person(who) && !decision {
             // The value before their edits began (kept across several edits of the same thing).
             let before = if was_theirs { prev_before } else { Some(vhash(a.get(&p).map(|e| &e.1))) };
-            Mark { by: by.to_string(), rev: after.rev, decision, over_theirs: false, before }
+            Mark { by: by.to_string(), rev: after.rev, decision, over_theirs: false, before, refused: false }
         } else {
             let over_theirs = !is_person(who) && was_theirs;
-            Mark { by: by.to_string(), rev: after.rev, decision, over_theirs, before: if over_theirs { prev_before } else { None } }
+            Mark { by: by.to_string(), rev: after.rev, decision, over_theirs, before: if over_theirs { prev_before } else { None }, refused: false }
         };
         l.paths.insert(p, mark);
     }
     l.save(dir)?;
     Ok(over)
+}
+
+/// The person kept only some of a draft: every path that went from the draft's value (`draft`) back to the kept one
+/// (`saved`) is marked as their choice, with the refused value as `before`. Call before `record` for the same change.
+pub fn refuse(dir: &Path, draft: &Song, saved: &Song) -> Result<usize> {
+    let (a, b) = (flat(draft), flat(saved));
+    let keys = changed(&a, &b);
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let mut l = Ledger::load(dir);
+    for k in &keys {
+        let p = k.path();
+        l.paths.insert(p.clone(), Mark { by: HUMAN.into(), rev: saved.rev, decision: false, over_theirs: false, before: Some(vhash(a.get(&p).map(|e| &e.1))), refused: true });
+    }
+    l.save(dir)?;
+    Ok(keys.len())
 }
 
 /// Remembers that `who` has seen version `rev` (the start of its next news).
@@ -521,7 +542,13 @@ pub fn news(dir: &Path, who: &str, now: &Song) -> Option<String> {
         }
         theirs |= m.is_some_and(|m| m.theirs());
         let line = describe(&k, a.get(&p).map(|e| &e.1), b.get(&p).map(|e| &e.1));
-        let what = if m.is_some_and(|m| m.decision) { format!("{line} (draft decision)") } else { line };
+        let what = if m.is_some_and(|m| m.refused) {
+            format!("{line} (they did not keep your version)")
+        } else if m.is_some_and(|m| m.decision) {
+            format!("{line} (draft decision)")
+        } else {
+            line
+        };
         by_author.entry(by).or_default().push(format!("- {p}: {what}"));
     }
     if by_author.is_empty() {

@@ -81,7 +81,7 @@ number. `role` (drums, bass, guitar, keys, lead, voice, fx; anything else gives 
 | `t.hit(pos, row, vel)` | One hit of a kit row or slice (`"kick"`, `"hap"`) |
 | `t.chord(pos, "Am7", len, vel, octave, strum="1/64")` | The chord's notes, optionally strummed |
 | `t.notes(section, "1.1 C4 1/4 90, 1.2.5 E4 1/8 80")` | Notes as text: bar.beat[.sixteenth] key length velocity |
-| `t.pattern(section, "x..x ..x.", row, step="1/16", vel, accent, bars=[...])` | A repeating step pattern |
+| `t.pattern(section, "x..x ..x.", row, step="1/16", vel, accent, bars=[...])` | A repeating step pattern; sets that row in those bars (calling it again replaces, other rows stay) |
 | `t.audio(pos, file, start, length, gain_db, fade_in, fade_out, semitones, bpm, reverse, speed=(a, b), loop_bars)` | A piece of a recording |
 | `t.fx(block, slider, **options)`, `t.send(bus, db)`, `t.duck(by=track, depth, release)` | Effects, sends, ducking |
 | `t.curve(param).set(pos, v)` / `.ramp(start, end, from, to, "lin"|"exp")` | Change over time |
@@ -181,6 +181,7 @@ For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for 
   version stays and the answer says "kept theirs"; everything else you wrote goes in. Put their edit into your
   script so the next run agrees. A new version of that part, written after you saw their edit, goes in. To put
   your old one back because they asked: `song.submit(note, over=["track:Kick/drop-1"])` (or `over=["all"]`).
+  A part of your draft they left out when keeping is treated the same: re-running does not bring it back.
 - `song.render()` returns SuperJam's numbers: loudness per section and per track, bands, clipping, a picture path.
   Fix the music by changing the script (a note, a level, a curve), not by processing the WAV.
 - `song.export("/abs/path/song.wav", loudness=-9)` writes the finished WAV.

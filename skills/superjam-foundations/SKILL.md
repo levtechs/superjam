@@ -130,6 +130,8 @@ package and run it with `sj run`. It is the same timeline you would write in num
   your script is safe. Read the list and build on their edit: fold it into your script so your next run agrees.
   A new idea of yours for that part, sent after you were told, is written. To put back your old version because
   they asked: `submit(note, over=["track:Kick/drop-1"])` in the package, or `over` on `apply_song_change`.
+  A part of your draft they **left out** when keeping counts the same way: your unchanged re-run does not bring
+  it back. The person sees which of their edits stayed on the draft card.
 - **Going back**: `undo_song` steps the song back one version, `reject_song` returns to the kept version,
   `reject` takes back a block draft. Undo never deletes the WAVs in `takes/`.
 - **Never make sound and never open the microphone.** No `afplay`, no opening audio files. Use `transport` only

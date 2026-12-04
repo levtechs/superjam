@@ -83,6 +83,27 @@ fn find<'a>(s: &'a Song, id: &str) -> Option<&'a Track> {
     s.tracks.iter().find(|t| t.id == id)
 }
 
+/// True when the node at `path` brings in something `old` (the kept song) does not have at all: a section, a track,
+/// a track's part in a section, a clip or a bus. Leaving such a node out keeps it out of the song.
+pub fn adds(old: &Song, path: &str) -> bool {
+    let Ok((kind, rest)) = split(path) else { return false };
+    match (kind, rest.as_slice()) {
+        ("section", [id, ..]) => old.section(id.split('.').next().unwrap_or(id)).is_none(),
+        ("track", [name]) => find_named(old, name.split('.').next().unwrap_or(name)).is_none(),
+        ("track", [name, sec]) => find_named(old, name).is_none_or(|t| !t.parts.contains_key(*sec)),
+        ("track", [name, sec, clip]) => {
+            find_named(old, name).and_then(|t| t.parts.get(*sec)).is_none_or(|cl| !cl.iter().any(|c| c.id() == *clip))
+        }
+        ("bus", [name]) => !old.buses.iter().any(|b| b.name == name.split('.').next().unwrap_or(name)),
+        _ => false,
+    }
+}
+
+/// A track by its name or id.
+fn find_named<'a>(s: &'a Song, name: &str) -> Option<&'a Track> {
+    s.tracks.iter().find(|t| t.name == name || t.id == name)
+}
+
 /// The tree of what `new` changes from `old`, parents before children.
 pub fn tree(old: &Song, new: &Song) -> Vec<Node> {
     let mut out = vec![];

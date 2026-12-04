@@ -544,7 +544,8 @@ class Track(_Owner):
                 bars: Iterable[int] | None = None, len=None, clip: str = "main"):
         """A step pattern repeated over the section's bars (or `bars`): 'x' a hit, 'X' an accent, '.' or '-' rest,
         a digit 1-9 a hit at that tenth of 127. Spaces and '|' are ignored. The pattern starts again each time it
-        runs out: 'x...' with step '1/16' is four-on-the-floor in 4/4.
+        runs out: 'x...' with step '1/16' is four-on-the-floor in 4/4. It sets that row (`key`) in those bars:
+        hits of the same row this script placed there before are replaced, other rows stay.
 
             kick.pattern("drop", "x... x... x... x...", "kick")
             hats.pattern("drop", ".x.x .x.x .x.x .x.x", "hat", vel=70)"""
@@ -558,6 +559,10 @@ class Track(_Owner):
         ln = _dur(len) if len else _dur(step)
         which = list(bars) if bars is not None else list(range(1, int(sec["bars"]) + 1))
         n = int(round(bar_t / st))
+        old = self._notes.get((section, clip))
+        if old:
+            bars_set = {int(b) for b in which}
+            old[:] = [e for e in old if not (str(e[2]) == str(key) and int(e[0].bar) in bars_set)]
         i = 0
         for b in which:
             for j in range(n):

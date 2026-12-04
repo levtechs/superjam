@@ -305,6 +305,9 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value, default_as: Option<String>)
         song::edits::mark_seen(&dir, &who, a.rev);
     }
     if !kept.is_empty() {
+        // For the window: which of the person's edits stayed (lines read "- <path>: kept theirs ...").
+        let paths: Vec<String> = kept.iter().filter_map(|l| l.strip_prefix("- ").and_then(|x| x.split_once(": kept theirs")).map(|(p, _)| p.to_string())).collect();
+        song::draft::note_kept(&dir, &song::draft::KeptTheirs { rev: after.as_ref().map(|a| a.rev).unwrap_or(0), by: who.clone(), paths });
         out.text.push_str(&format!("\nThe person edited these themselves, so their version stays:\n{}\nPass `over` with a path (or [\"all\"]) only when they ask you to redo it.", kept.join("\n")));
         if let Some(d) = out.data.as_mut().and_then(|d| d.as_object_mut()) {
             d.insert("kept_theirs".into(), json!(kept));

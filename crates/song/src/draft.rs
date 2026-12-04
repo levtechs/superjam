@@ -45,7 +45,9 @@ pub fn after_change(dir: &Path, before: u64, after: u64, who: &str) -> Result<()
     let mut acc = load(dir).unwrap_or(Accepted { rev: before, by: None });
     let pending = acc.rev != before;
     if who == "human" {
-        if !pending {
+        if !pending || acc.rev == 0 {
+            // No draft, or a draft on a song nothing was kept of yet: the person is working on this song now,
+            // so it is theirs as it is (there is nothing older to go back to or to compare with).
             acc.rev = after;
             acc.by = None;
         } else if let Some(rev) = rebase(dir, acc.rev, before, after)? {
@@ -58,6 +60,44 @@ pub fn after_change(dir: &Path, before: u64, after: u64, who: &str) -> Result<()
         acc.by = None;
     }
     save(dir, &acc)
+}
+
+/// The window opened this project: a song nothing was kept of yet (an agent made it before the person looked)
+/// becomes the person's starting point, so what agents change next is a draft against it rather than against an
+/// empty song. Returns true when it did.
+pub fn adopt(dir: &Path) -> Result<bool> {
+    let Some(cur) = store::load(dir)? else { return Ok(false) };
+    if load(dir).is_some_and(|a| a.rev != 0) {
+        return Ok(false);
+    }
+    save(dir, &Accepted { rev: cur.rev, by: None })?;
+    Ok(true)
+}
+
+/// What an agent's change left alone because the person had edited it themselves (`edits::filter`), for the window
+/// to say so: the version it was in, who sent it, and the paths.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct KeptTheirs {
+    pub rev: u64,
+    pub by: String,
+    pub paths: Vec<String>,
+}
+
+fn kept_path(dir: &Path) -> PathBuf {
+    dir.join("kept-theirs.json")
+}
+
+pub fn note_kept(dir: &Path, k: &KeptTheirs) {
+    let p = kept_path(dir);
+    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, serde_json::to_string(k).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
+}
+
+/// The last note of edits kept for the person, if any.
+pub fn kept_notes(dir: &Path) -> Option<KeptTheirs> {
+    std::fs::read(kept_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
 
 fn read_version(dir: &Path, rev: u64) -> Option<Song> {
