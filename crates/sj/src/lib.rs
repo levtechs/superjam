@@ -1,6 +1,7 @@
 //! The agent's side of SuperJam: a session shared with the player, the tools
 //! an agent calls, and the MCP server that carries them.
 
+pub mod block_spot;
 pub mod convert;
 pub mod ctx;
 pub mod faustdoc;
@@ -20,6 +21,8 @@ pub mod track_check;
 pub mod track_review;
 pub mod band_lane_tools;
 pub mod parity_tools;
+pub mod adopt;
+pub mod library_tools;
 pub mod track_measure;
 pub mod track_tools;
 pub mod master;

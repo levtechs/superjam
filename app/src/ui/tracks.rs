@@ -308,6 +308,14 @@ pub enum FileTo {
 /// The name a sound file is shown by: "sounds/drums-1d9502c0.wav" -> "drums". Files copied into a project
 /// get "-" and eight hex digits added to keep them apart; that and the folder and extension are not his.
 pub fn sound_name(file: &str) -> String {
+    // A file in the shared library's store is named by its content: show the name it was brought in with.
+    let label;
+    let file = if file.starts_with(::song::library::STORE) {
+        label = ::song::library::store_label(file);
+        label.as_str()
+    } else {
+        file
+    };
     let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     match stem.rsplit_once('-') {
         Some((head, tail)) if !head.is_empty() && tail.len() == 8 && tail.chars().all(|c| c.is_ascii_hexdigit()) => head.to_string(),
@@ -566,6 +574,13 @@ impl St {
                         .collect();
                 }
                 cp.add(egui::Shape::line(pts, Stroke::new(1.0, Color32::from_white_alpha((150.0 * alpha) as u8))));
+            }
+        }
+        // Parts still being made: dimmed, so the ready ones stand out as the song fills in.
+        if let Some(ready) = view.ready {
+            let x = x_of(ready as f64 / view.rate.max(1) as f64).max(lanes.left());
+            if x < lanes.right() {
+                lp.rect_filled(egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(lanes.right(), rect.bottom())), 0.0, Color32::from_black_alpha(110));
             }
         }
         let px = x_of(g.play_s);

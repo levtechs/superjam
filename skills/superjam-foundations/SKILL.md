@@ -40,6 +40,9 @@ The same tools come three ways:
 - **Song scripts**: `sj run song.py` runs a Python script that uses the bundled `superjam` package on the project
   (it sets `PYTHONPATH`, `SJ_SESSION` and `SJ_BIN`; `--python PY` picks your venv's Python). The package's manual
   is `README.md` in the folder `sj package` prints: read it before your first script. Section 3 says when to use it.
+- **Python packages**: share one environment across songs, never a `.venv` in a song's folder (each is about
+  0.5 GB). Use `~/Library/Application Support/superjam/venv` (make it once with `python3 -m venv` if it is missing,
+  then add what you need with its `pip`); `~/.cache/sjremix/venv` already has demucs, torch and whisper.
 
 `sj` on the PATH is `~/.local/bin/sj`, which runs the installed app's copy. Inside the repo
 (`/Users/lev/code/superjam`), `cargo build -p sj` makes `target/debug/sj`.
@@ -63,7 +66,8 @@ ends in `.sj`, so the person can double-click it to open it in SuperJam). Put th
 
 A project is a folder `Name.sj`: `state.json` (blocks, mix, loop), `song.json` and `song-<rev>.json.gz` (every
 version, gzipped), `accepted-song.json` (what the person last kept), `ideas.json`, `takes/` (their recordings),
-`sounds/` (FLAC), `blocks/`, `exports/`, `log.jsonl`. Renders and caches live outside it, in
+`blocks/`, `programs/`, `exports/`, `log.jsonl` (older projects also `sounds/`; other sound files live once in the
+shared library's store and the song names them `store:<hash>.flac`). Renders and caches live outside it, in
 `~/Library/Caches/SuperJam/`. Read these if you need to, but change things only through
 tools. The window and other agents watch the folder, and a hand edit skips the checks and the undo history.
 
@@ -81,6 +85,7 @@ WAVs into SuperJam; the person could change nothing in it. That is what this sec
 
 | You want | In SuperJam |
 |---|---|
+| Any sound at all (strings, piano, a kit, a synth another song made) | Search the shared library first: `search_sounds {words}` or `sj.search(...)`, then play it as `lib:<name>` (stored pinned, `lib:<name>@<v>`). Download new ones into the library's `downloads/<name>/` with a `SOURCE.md` (address, licence, date), never into your work folder, and `save_sound` what you build from them; `gather_sounds` copies a song's library sounds into its project |
 | A drum pattern, fills, rolls that speed up | A track with a kit (`kit:club`, `kit:house`, your own WAVs via `sj.kit`, or a downloaded kit folder via `sj.kit(folder=...)`), `pattern()`, `hit()` in a loop over `grid()` |
 | Risers, impacts, sirens, horns, sweeps, reverse cymbals | Rows of `kit:club`; the `noise` synth with `sound:cutoff`/`sound:highpass` ramps (a riser or sweep of any length, as one note); any synth with a `sound:pitch` ramp or lfo (a siren, a dive, a pitch riser); a one-shot you design yourself with `create_sound`; or your own WAV as a kit row or an audio clip |
 | Vocal chops, a hook repeated and pitched up | `sj.slices()` on the separated vocal, then `hit()`; pitch with `semitones` per clip or a sampler |
@@ -109,9 +114,11 @@ package and run it with `sj run`. It is the same timeline you would write in num
 
 - Work in rounds: change the script, `sj run` it, read `render()`, fix. Each run sends only what changed.
 - Fix the music in the script (a velocity, a level, a curve, a note), never by processing the exported WAV.
-- Keep the script and your WAVs in the work folder next to the project. Every sound file a clip, kit row or
-  sampler names is copied into the project's `sounds/` folder when it is applied, so the project stands on its own.
-  MP3, M4A, AIFF, FLAC and CAF are converted to WAV for you.
+- Keep the script in the work folder next to the project; it keeps scripts and notes, not audio. Every sound file a
+  clip, kit row or sampler names goes once into the shared library's store when applied (`store:<hash>.flac`;
+  MP3, M4A, AIFF and CAF converted), so the project stands on its own without holding copies. Downloads go in
+  `library/downloads/<name>/` with SOURCE.md; prepare in a scratch folder, `save_sound` the result, delete the
+  scratch copies. Prefer `start_s`/`len_s`/`gain_db`/`semitones` over trimmed copies.
 - Small edits later (the person asks to move one hit): use the single tools (`set_clip`, `set_track`,
   `set_curve`) or run the script again with the change. Never rebuild everything for one note.
 
@@ -211,7 +218,10 @@ unless you have a reason not to.
   levels there.
 - **A relative `path` in `export_song_wav` or `export_wav` is relative to the project folder**, not to your
   working folder. Give an absolute path.
-- **Blocks are checked on what is playing now**: the practice loop, or the song section `set_song_loop`
+- **Blocks go on the track or group you want to change**: `create_block` with `target` set to the track's name
+  ("Piano"), a bus or `master`, not a band lane like `keys` (in a song of free tracks those play nothing and the
+  call is refused). The block is checked on that track's own sound and lands in its `fx` as a draft.
+- **Band-lane blocks are checked on what is playing now**: the practice loop, or the song section `set_song_loop`
   picked. If the block's part is silent there, the check refuses or uses a stand-in. Point the loop at a section
   where that part plays first.
 - **`level_db` on `set_drums`, `set_bass` and `set_part` sets this section's level** for that part; `set_mix`
@@ -251,7 +261,11 @@ unless you have a reason not to.
 - **Use one `as` name everywhere**: the MCP calls' `as`, `sj call ... '{"as": ...}'` and `sj run --as NAME`. A script
   run without `--as` writes as "agent", and your next call then reports that 'agent' changed the song.
 - **A curve only lives in its sections.** Where a section has no curve for a param, the track goes back to its own
-  setting; you never need reset points at the start of the next section.
+  setting; you never need reset points at the start of the next section. A `set()` holds to the end of its own
+  section only.
+- **A `level` curve is dB from the track's own level**, not the level itself: -3 on a track at -6 plays at -9.
+  render_song says where each one ends up. Songs from before 2026-12-04 are converted when read and sound the same.
+- **Try a script without saving**: `sj run --dry song.py` checks everything and saves nothing.
 - **Exports hold the true peak under -1 dBTP** (between samples too, so MP3 encoding does not clip). A master
   `limit` block's ceiling is a sample peak; the export's limiter does the last decibel.
 

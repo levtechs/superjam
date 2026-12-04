@@ -105,13 +105,18 @@ first half of `length` is heard. `reverse=True` plays the cut backwards, ending 
 swell into a drop, place it so it ends on the downbeat. Use `sj.slices` for chops you hit as rows and `sj.sampler`
 (with `start_s`, `len_s` in a zone) for one chop you play as pitched notes.
 
-**Curve params:** `level` (the fader in dB: it takes the place of `level_db` wherever the curve runs, so ramp
-between real fader values like -20 to -8, not offsets), `pan`, `send:<bus>`, `fx:<block>` (its slider), `fx:<block>.<option>`,
+**Curve params:** `level` (dB up or down from the track's own `level_db`: 0 = as set, -3 = 3 dB quieter, so a
+track at -6 with a level curve at -3 plays at -9; render_song says where it ends up), `pan`, `send:<bus>`, `fx:<block>` (its slider), `fx:<block>.<option>`,
 `sound:<control>` (a control of a synth, e.g. `sound:cutoff`), and `sound:pitch` on any synth or `custom:` instrument
 (semitones, -48 to 48: it bends every note that sounds, so a siren is one long note with a pitch lfo, a riser a
-ramp up, a dive a ramp down). A ramp across sections is split for you. In a section where a param has no curve,
-it goes back to the track's own setting (the slider, option, level or pan you gave it), so a sweep in the build
-never leaks into the drop and there is no need to reset it.
+ramp up, a dive a ramp down). A ramp across sections is split for you. A `set()` holds only to the end of its
+own section: it never fills the sections up to the next point. In a section where a param has no curve, it goes
+back to the track's own setting (the slider, option, level or pan you gave it), so a sweep in the build never
+leaks into the drop and there is no need to reset it.
+
+**Test runs.** `sj run --dry song.py` (or `SJ_DRY=1`) checks the whole change against the project, every
+problem at once, and saves nothing: no new version, no library entries, no master change. Without a project it
+only writes the change file.
 
 **Wobbles (lfo).** `.lfo(start, end, every, shape, lo, hi)` moves any curve param up and down in time: `every` is a
 length (`"1/16"`, `"1/8t"`, `"1 bar"`, beats), `shape` is sine, tri, saw (falls), ramp (rises) or square. Cycles
@@ -172,7 +177,18 @@ For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for 
 - `"custom:<id>"`, an instrument you made with `create_instrument`,
 - what `sj.kit(...)`, `sj.sampler(...)` and `sj.slices(...)` return: your own WAVs as named rows (played as
   recorded), as pitched zones (`sj.sampler("brass", "out/brass-C4.wav", root="C4")`), or as cut pieces of one
-  recording. Files are copied into the project, so the person keeps them.
+  recording. Each file goes once into the shared library's store (FLAC) and the project names it
+  (`store:<hash>.flac`): the project holds no copies and keeps playing after your work folder is gone. Prefer
+  `start_s`/`len_s`/`gain_db`/`semitones` on one file over writing trimmed copies; downloads go in
+  `library/downloads/<name>/` with a SOURCE.md, never in the work folder; prepare in a scratch folder,
+  `save_sound` the result, then delete the scratch copies.
+- `"lib:<name>"`, a sound from the shared library every project can play (strings, piano, kits, synths saved by
+  other songs). **Search it first**: `print(sj.search("violins long"))` (or `kind="kit"`). A bare `lib:violins-long`
+  is stored as `lib:violins-long@1`, so the song keeps that version when the library gets a newer one. To share
+  a sound you made, `sj call save_sound '{"from": "kit:hits", "name": "punchy-hits", "tags": ["drums"]}'`. To
+  download one, put it in the library's `downloads/<name>/` folder with a `SOURCE.md` (address, licence, date),
+  never in your work folder; make a kit or sampler from it (`folder=`, `sfz=`) and `save_sound` it.
+  `gather_sounds` copies the library sounds a song uses into its project, for sending it to someone.
 
 ## Sending, measuring, finishing
 

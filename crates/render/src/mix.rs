@@ -85,6 +85,12 @@ pub struct Mix {
     /// Whether the song's own tracks (the extra entry after `SOURCES` in the loops, already
     /// mixed) are heard: with no solo or the master soloed.
     pub free_audible: bool,
+    /// A mix played as it is (a saved mix while the tracks are made): level, mute and block changes are not
+    /// applied to it (they are already in it, or wait for the mixer that replaces it).
+    pub fixed: bool,
+    /// Frames made so far from the start (the song is still being made past here). Playing stops here and
+    /// waits, silent, until a mixer that has more replaces this one.
+    pub ready: usize,
     /// The song's own tracks and buses that go straight to the master, one by one, so muting, soloing or moving
     /// one is heard at once: what is played is the mixed tracks plus each one times (its gain now minus the gain it
     /// was mixed with). Set by `set_free`; empty without.
@@ -148,6 +154,13 @@ pub fn group_levels(setup: &Setup) -> (f32, f32) {
 
 impl Mix {
     pub fn new(loops: Arc<Loops>, setup: &Setup) -> Result<Self> {
+        let n = loops.frames;
+        Self::new_partial(loops, setup, n)
+    }
+
+    /// A mixer for a song made only up to `ready` frames (its parts may end there).
+    pub fn new_partial(loops: Arc<Loops>, setup: &Setup, ready: usize) -> Result<Self> {
+        let ready = ready.min(loops.frames);
         for t in setup.chains.keys() {
             if !TARGETS.contains(&t.as_str()) {
                 bail!("'{t}' is not a target; targets are {}", TARGETS.join(", "));
@@ -157,7 +170,7 @@ impl Mix {
         // silent and is not read (a song made of its own tracks leaves the band's parts empty).
         for (i, t) in loops.tracks.iter().enumerate() {
             let silent = t.l.is_empty() && t.r.is_empty();
-            if !silent && (t.l.len() < loops.frames || t.r.len() < loops.frames) {
+            if !silent && (t.l.len() < ready || t.r.len() < ready) {
                 bail!("part {} of the loop is shorter than the loop itself", SOURCES.get(i).copied().unwrap_or("?"));
             }
         }
@@ -198,6 +211,8 @@ impl Mix {
             limiter: Limiter::default(),
             limit: true,
             free_audible: solo_lets_tracks(&setup.solo),
+            fixed: false,
+            ready,
             free: Arc::new(Vec::new()),
             free_now: Vec::new(),
             free_cur: Vec::new(),
@@ -223,6 +238,11 @@ impl Mix {
 
     /// The gain of each of `free` now, in its order (from `FreeStem::gain`); missing ones keep theirs. Safe on
     /// the audio thread.
+    /// Whether playing has reached the end of what is made and waits there.
+    pub fn waiting(&self) -> bool {
+        self.ready < self.loops.frames && self.pos >= self.ready
+    }
+
     pub fn set_free_gains(&mut self, g: &[[f32; 2]]) {
         for (d, s) in self.free_now.iter_mut().zip(g) {
             *d = *s;
@@ -330,6 +350,16 @@ impl Mix {
     /// fades out and stands still, and only the live playing sounds.
     pub fn process(&mut self, out_l: &mut [f32], out_r: &mut [f32], live: Option<&[f32]>, mut tap: Option<Tap>) {
         let n = out_l.len().min(out_r.len());
+        // Past what is made: play up to it, then wait there in silence.
+        if self.ready < self.loops.frames && self.range.is_none() && tap.is_none() && self.pos + n > self.ready {
+            let room = self.ready.saturating_sub(self.pos).min(n);
+            if room > 0 {
+                self.process(&mut out_l[..room], &mut out_r[..room], live.map(|x| &x[..room.min(x.len())]), None);
+            }
+            out_l[room..n].fill(0.0);
+            out_r[room..n].fill(0.0);
+            return;
+        }
         let (lo, hi) = self.span();
         let end = self.loops.frames.max(1);
         if self.pos >= end {

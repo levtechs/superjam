@@ -6,7 +6,6 @@
 
 use super::tracks::{TracksView, held_slider, louder_words, pan_words, track_colour};
 use super::*;
-use serde_json::Value;
 use std::collections::BTreeMap;
 use ::song::tracks::{Bus, Fx, Track};
 
@@ -216,9 +215,22 @@ fn button_w(ui: &Ui, text: &str) -> f32 {
     g.size().x + 2.0 * ui.spacing().button_padding.x
 }
 
-fn fx_name(f: &Fx) -> String {
-    f.label().replace(['-', '_'], " ")
+/// An effect's name as its card in Blocks shows it, so the two lists read the same.
+fn fx_name(tv: &TracksView, f: &Fx) -> String {
+    super::blocks::fx_info(&tv.dir, tv.rev, f).name
 }
+
+/// The last entry of an Effects menu: the cards with the sliders live in Blocks.
+fn open_blocks(ui: &mut Ui, none: bool, act: &mut Act) {
+    ui.separator();
+    if ui.button(if none { "Add one in Blocks" } else { "Sliders and order: open Blocks" }).clicked() {
+        *act = Some((OPEN_BLOCKS.into(), Value::Null, String::new(), String::new()));
+        ui.close();
+    }
+}
+
+/// Not a tool: an Effects menu asking for the Blocks panel.
+const OPEN_BLOCKS: &str = "open-blocks";
 
 fn duck_text(tv: &TracksView, t: &Track) -> String {
     match &t.duck {
@@ -243,7 +255,8 @@ fn inline_need(ui: &Ui, tv: &TracksView) -> f32 {
     w
 }
 
-type Act = Option<(String, Value, String, String)>;
+use super::blocks::Act;
+use serde_json::Value;
 
 impl St {
     pub(super) fn mixer_panel(&mut self, ui: &mut Ui) {
@@ -356,6 +369,10 @@ impl St {
                 }
             }
             if let Some((tool, args, say, label)) = act.take() {
+                if tool == OPEN_BLOCKS {
+                    self.want_panel = Some(Tab::Blocks);
+                    return;
+                }
                 self.live_free(&tool, &args);
                 self.track_call(&tool, args, say, label);
             }
@@ -380,7 +397,7 @@ impl St {
     fn mixer_buses(&mut self, ui: &mut Ui, c: Cols, tv: &TracksView) {
         let mut act: Act = None;
         for b in &tv.buses {
-            bus_row(ui, c, b, &mut act);
+            bus_row(ui, c, tv, b, &mut act);
         }
         ui.horizontal(|ui| {
             let key = egui::Id::new("new-bus-name");
@@ -397,6 +414,10 @@ impl St {
             ui.data_mut(|d| d.insert_temp(key, name));
         });
         if let Some((tool, args, say, label)) = act {
+            if tool == OPEN_BLOCKS {
+                self.want_panel = Some(Tab::Blocks);
+                return;
+            }
             self.live_free(&tool, &args);
             self.track_call(&tool, args, say, label);
         }
@@ -587,7 +608,7 @@ pub(super) fn the_lane(view: &View, lane: &str) -> String {
 }
 
 /// A group or echo: name (right-click to remove it), M, level, pan, its effects.
-fn bus_row(ui: &mut Ui, c: Cols, b: &Bus, act: &mut Act) {
+fn bus_row(ui: &mut Ui, c: Cols, tv: &TracksView, b: &Bus, act: &mut Act) {
     let key = format!("bus-strip-{}", b.name);
     row(ui, |ui| {
         cell(ui, c.name, |ui| {
@@ -623,16 +644,17 @@ fn bus_row(ui: &mut Ui, c: Cols, b: &Bus, act: &mut Act) {
                     }
                     for fi in 0..b.fx.len() {
                         let f = &b.fx[fi];
-                        let name = fx_name(f);
+                        let name = fx_name(tv, f);
                         if ui.checkbox(&mut !f.bypass, &name).clicked() {
                             let mut fx = b.fx.clone();
                             fx[fi].bypass = !f.bypass;
                             *act = Some(("set_bus".into(), json!({ "name": b.name, "fx": fx }), fx_said(&name, &b.name, f.bypass), format!("{name} on {}", b.name)));
                         }
                     }
+                    open_blocks(ui, b.fx.is_empty(), act);
                 };
                 let lit = b.fx.iter().any(|f| !f.bypass);
-                let tip = if b.fx.is_empty() { "No effects on it yet.".to_string() } else { b.fx.iter().map(|f| format!("{}: {}", fx_name(f), if f.bypass { "off" } else { "on" })).collect::<Vec<_>>().join("\n") };
+                let tip = if b.fx.is_empty() { "No effects on it yet.".to_string() } else { b.fx.iter().map(|f| format!("{}: {}", fx_name(tv, f), if f.bypass { "off" } else { "on" })).collect::<Vec<_>>().join("\n") };
                 // An echo sends nowhere: its row leaves the sends' room empty, so its Effects sits under the tracks'.
                 if c.one {
                     menu_lit(ui, "More", lit, |ui| flip(ui)).on_hover_text(tip);
@@ -687,7 +709,7 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
     let duck_tip = "The track gets quieter for a moment each time the other one hits (like a pad pumping with the kick).";
     let flip_fx = |fi: usize| -> Act {
         let f = &t.fx[fi];
-        let name = fx_name(f);
+        let name = fx_name(tv, f);
         let mut fx = t.fx.clone();
         fx[fi].bypass = !f.bypass;
         Some(("set_track".into(), json!({ "track": t.id, "fx": fx }), fx_said(&name, &t.name, f.bypass), format!("{name} on {}", t.name)))
@@ -700,11 +722,12 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
             ui.label(RichText::new("None on this track.").weak());
         }
         for (fi, f) in t.fx.iter().enumerate() {
-            let name = fx_name(f);
+            let name = fx_name(tv, f);
             if ui.checkbox(&mut !f.bypass, &name).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {
                 *act = flip_fx(fi);
             }
         }
+        open_blocks(ui, t.fx.is_empty(), act);
         if tv.tracks.len() > 1 || t.duck.is_some() {
             ui.separator();
             ui.menu_button(duck_text(tv, t), |ui| {
@@ -718,7 +741,7 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
         }
     };
     let fx_tip = {
-        let mut lines: Vec<String> = t.fx.iter().map(|f| format!("{}: {}", fx_name(f), if f.bypass { "off" } else { "on" })).collect();
+        let mut lines: Vec<String> = t.fx.iter().map(|f| format!("{}: {}", fx_name(tv, f), if f.bypass { "off" } else { "on" })).collect();
         if t.duck.is_some() {
             lines.push(duck_text(tv, t));
         }

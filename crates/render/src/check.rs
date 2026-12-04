@@ -115,12 +115,29 @@ fn intent_hint(metric: &str, sign: f32, level_change_db: f32) -> String {
 }
 
 pub fn check_block(def: &BlockDef, dry: &Stem, mono: bool, rate: u32) -> Result<Report> {
+    check_block_on(def, dry, mono, rate, None)
+}
+
+/// Where a block is checked when it is not one of the band's chains: a free track or a bus of the song.
+pub struct OnTrack<'a> {
+    /// The track's or bus's name.
+    pub name: &'a str,
+    /// A bus (a group or a return): gentle changes pass there, as on the master.
+    pub group: bool,
+}
+
+/// `check_block` on a song's own track or bus (`on`), whose sound `dry` is; `None` is a band target named by the
+/// manifest.
+pub fn check_block_on(def: &BlockDef, dry: &Stem, mono: bool, rate: u32, on: Option<OnTrack>) -> Result<Report> {
     let t0 = Instant::now();
     let m = &def.manifest;
     let mut rep = Report::default();
     let dry_rms_db = db(rms(&mid(dry)));
     if dry_rms_db < -75.0 {
-        rep.fails.push(format!("the target '{}' is silent in this loop, so nothing can be checked on it. Choose another target, or, when a song is loaded, call set_song_loop with a section where '{}' plays (get_song shows which sections have it)", m.target, m.target));
+        rep.fails.push(match &on {
+            Some(t) => format!("'{}' is silent where it was measured, so nothing can be checked on it. Give it notes or a clip first", t.name),
+            None => format!("the target '{}' is silent in this loop, so nothing can be checked on it. Choose another target, or, when a song is loaded, call set_song_loop with a section where '{}' plays (get_song shows which sections have it)", m.target, m.target),
+        });
         rep.seconds = t0.elapsed().as_secs_f32();
         return Ok(rep);
     }
@@ -184,7 +201,7 @@ pub fn check_block(def: &BlockDef, dry: &Stem, mono: bool, rate: u32) -> Result<
             || (!m.match_loudness && p.level_change_db.abs() >= 3.0);
         // A block on the whole mix or a bus is often meant to be gentle (glue, a little tilt, a
         // ceiling): there half the marks pass, with a warning, so the person still hears a change.
-        let bus = matches!(m.target.as_str(), "master" | "drums");
+        let bus = match &on { Some(t) => t.group, None => matches!(m.target.as_str(), "master" | "drums") };
         let gentle = p.max_band_change_db >= 1.5
             || d("crest_db") >= 1.0
             || d("punch_db") >= 1.5

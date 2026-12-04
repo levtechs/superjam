@@ -303,3 +303,79 @@ fn free_track_gains_are_heard_within_one_buffer() {
     core.fill(&mut buf, 2);
     assert!((rms(&buf[BUF + 64..]) - on * 0.5).abs() < on * 0.05, "half: {} against {on}", rms(&buf[BUF + 64..]));
 }
+
+/// A mixer playing `tone` as the song's free sum, `ready` frames of it made.
+fn tone_mix(tone: &[f32], ready: usize, fixed: bool) -> render::mix::Mix {
+    use std::sync::Arc;
+    let frames = tone.len();
+    let st = kit::Stem { l: tone.to_vec(), r: tone.to_vec() };
+    let mut tracks = vec![kit::Stem::default(); render::sources::SOURCES.len()];
+    tracks.push(st);
+    let loops = Arc::new(render::sources::Loops { rate: RATE, frames, bpm: 120.0, beats: 8.0, tracks, about: String::new() });
+    let mut m = render::mix::Mix::new_partial(loops, &render::mix::Setup::default(), ready).unwrap();
+    m.limit = false;
+    m.fixed = fixed;
+    m
+}
+
+#[test]
+fn the_saved_mix_hands_over_to_the_tracks_at_the_same_sample() {
+    let frames = RATE as usize * 4;
+    let tone: Vec<f32> = (0..frames).map(|i| (i as f32 * 0.013).sin() * 0.3).collect();
+    let (mut core, mut remote) = engine::new(RATE);
+    remote.send(Msg::Swap(Box::new(tone_mix(&tone, frames, true)))).ok().unwrap();
+    remote.send(Msg::Play(true)).ok().unwrap();
+    let mut buf = vec![0.0f32; BUF * 2];
+    // Past the start-up fade.
+    for _ in 0..40 {
+        core.fill(&mut buf, 2);
+    }
+    let mut out = Vec::new();
+    let start = remote.shared.pos.load(Relaxed);
+    for k in 0..40 {
+        if k == 5 {
+            remote.send(Msg::Swap(Box::new(tone_mix(&tone, frames, false)))).ok().unwrap();
+        }
+        core.fill(&mut buf, 2);
+        out.extend(buf.chunks(2).map(|f| f[0]));
+    }
+    // The same sound sample for sample, before, during and after the change.
+    for (i, v) in out.iter().enumerate() {
+        let want = tone[(start + i) % frames];
+        assert!((v - want).abs() < 1e-4, "frame {i}: {v} against {want}");
+    }
+}
+
+#[test]
+fn playing_past_what_is_made_waits_there_and_goes_on_when_it_is_made() {
+    let frames = RATE as usize * 4;
+    let tone: Vec<f32> = (0..frames).map(|i| (i as f32 * 0.013).sin() * 0.3).collect();
+    let ready = RATE as usize / 2;
+    let (mut core, mut remote) = engine::new(RATE);
+    remote.send(Msg::Swap(Box::new(tone_mix(&tone, ready, false)))).ok().unwrap();
+    remote.send(Msg::Play(true)).ok().unwrap();
+    let mut buf = vec![0.0f32; BUF * 2];
+    for _ in 0..(ready / BUF + 10) {
+        core.fill(&mut buf, 2);
+    }
+    assert!(remote.shared.waiting.load(Relaxed), "it should say it waits");
+    let at = remote.shared.pos.load(Relaxed);
+    assert_eq!(at, ready, "it waits at the end of what is made");
+    assert!(buf.iter().all(|v| v.abs() < 1e-6), "silence while waiting, no noise");
+    remote.send(Msg::Swap(Box::new(tone_mix(&tone, frames, false)))).ok().unwrap();
+    let mut out = Vec::new();
+    for _ in 0..40 {
+        core.fill(&mut buf, 2);
+        out.extend(buf.chunks(2).map(|f| f[0]));
+    }
+    assert!(!remote.shared.waiting.load(Relaxed));
+    assert!(remote.shared.pos.load(Relaxed) > ready);
+    // It goes on from where it waited (faded in, so no click), not from somewhere else.
+    let tail = &out[out.len() - BUF..];
+    let p = remote.shared.pos.load(Relaxed);
+    for (i, v) in tail.iter().enumerate() {
+        let want = tone[p - BUF + i];
+        assert!((v - want).abs() < 1e-3, "frame {i}: {v} against {want}");
+    }
+    assert!(worst_step(&out) < 0.05);
+}

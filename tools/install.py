@@ -167,6 +167,11 @@ def build_app(bins, folder, register):
     # The `superjam` Python package for song scripts (`sj run`, `sj package`), found at Contents/Resources/python.
     shutil.copytree(ROOT / "python" / "superjam", contents / "Resources" / "python" / "superjam",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # The agent skills (skills/<name>/SKILL.md) ship with the app, so an agent never reads about tools that the
+    # installed SuperJam does not have yet; `link_skills` points ~/.claude/skills at these copies.
+    if (ROOT / "skills").is_dir():
+        shutil.copytree(ROOT / "skills", contents / "Resources" / "skills",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
     with open(contents / "Info.plist", "wb") as f:
         plistlib.dump(info_plist(version(), node_path()), f)
     # An ad hoc signature: enough for the Mac to remember the microphone permission for this app.
@@ -176,6 +181,25 @@ def build_app(bins, folder, register):
     if register and os.path.exists(LSREGISTER):
         subprocess.run([LSREGISTER, "-f", str(target)], check=False)
     return target
+
+
+def link_skills(app):
+    """Points ~/.claude/skills/<name> (read by Claude Code and opencode) at the installed app's copy of each skill.
+    A link is replaced; a real folder of that name is left alone and named."""
+    home = Path.home() / ".claude" / "skills"
+    for skill in sorted((app / "Contents" / "Resources" / "skills").glob("*/SKILL.md")):
+        src = skill.parent
+        link = home / src.name
+        if link.exists() and not link.is_symlink():
+            print(f"left {link} alone: it is a folder, not a link to SuperJam's skill")
+            continue
+        home.mkdir(parents=True, exist_ok=True)
+        tmp = home / f".{src.name}.new"
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+        tmp.symlink_to(src)
+        os.replace(tmp, link)
+        print(f"linked {link} -> {src}")
 
 
 def swap_into_place(staging, target):
@@ -282,6 +306,8 @@ def main():
     if not a.no_launchers:
         for path in write_launchers(app, a.prefix.expanduser().resolve(), a.force):
             print(f"installed {path}")
+    if system:
+        link_skills(app)
     if a.plugin:
         install_plugin()
     checker = app / "Contents" / "MacOS" / "sj"

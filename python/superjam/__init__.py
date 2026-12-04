@@ -204,13 +204,15 @@ _LIB: dict[str, dict] = {"kits": {}, "samplers": {}}
 
 
 def _file(f) -> str:
+    if isinstance(f, str) and f.startswith("store:"):
+        return f                         # already in the shared library's store
     p = Path(f).expanduser()
     if not p.is_absolute():
         p = Path.cwd() / p
     if not p.exists():
         raise SuperJamError(f"{p} does not exist")
     if p.suffix.lower().lstrip(".") in _CONVERTS:
-        return str(p.resolve())          # SuperJam turns it into a WAV in the project when the change goes in
+        return str(p.resolve())          # SuperJam converts it into the library store when the change goes in
     with p.open("rb") as fh:
         head = fh.read(12)
     if head[:4] not in (b"RIFF", b"RF64") or head[8:12] != b"WAVE":
@@ -384,7 +386,13 @@ def _call(tool: str, args: dict) -> str:
 
 
 def _dry() -> bool:
-    return os.environ.get("SJ_DRY") == "1" or not os.environ.get("SJ_SESSION") or not _sj_bin()
+    """Nothing is saved: a test run (`sj run --dry`, SJ_DRY=1) or no project at all."""
+    return os.environ.get("SJ_DRY") == "1" or not _project()
+
+
+def _project() -> bool:
+    """There is a song to read (a test run still reads it and has SuperJam check each change)."""
+    return bool(os.environ.get("SJ_SESSION")) and bool(_sj_bin())
 
 
 # ---------------------------------------------------------------- the song
@@ -401,7 +409,8 @@ class _CurveB:
         return self
 
     def set(self, pos: Pos, value: float):
-        """Jump to `value` at `pos` and hold it."""
+        """Jump to `value` at `pos` and hold it to the end of that section (later sections play the track's own
+        setting unless they get points of their own)."""
         return self.point(pos, value, "step")
 
     def ramp(self, start: Pos, end: Pos, frm: float, to: float, shape: str = "lin"):
@@ -951,6 +960,19 @@ class Song:
         if not c.pts:
             return
         pts = sorted(c.pts, key=lambda q: self.seconds(q[0]) if q[0].section in self.order else 0.0)
+        # A value that is set (a step) holds to the end of its own section only: a later section without points
+        # plays the track's own setting. Only a moving point (lin/exp, as ramp() makes) reaches across sections.
+        chains = [[pts[0]]]
+        for q in pts[1:]:
+            prev = chains[-1][-1]
+            if prev[2] == "step" and q[0].section != prev[0].section:
+                chains.append([q])
+            else:
+                chains[-1].append(q)
+        for pts in chains:
+            self._curve_chain(c, owner, pts, out)
+
+    def _curve_chain(self, c, owner, pts: list, out: dict):
         secs = {p[0].section for p in pts}
         if len(secs) == 1:
             sid = pts[0][0].section
@@ -1122,11 +1144,13 @@ class Song:
         path = Path(out or os.environ.get("SJ_CHANGE_OUT") or Path(tempfile.gettempdir()) /
                     f"superjam-change-{os.getpid()}.json")
         path.write_text(json.dumps(ch, indent=None, separators=(",", ":")))
-        if _dry():
-            return f"(dry run: no project; the change is in {path})\n" + self.summary(ch)
+        if _dry() and not _project():
+            return f"(test run without a project: nothing checked or saved; the change is in {path})\n" + self.summary(ch)
         a = {"file": str(path), "as": self.as_}
         if over:
             a["over"] = list(over)
+        if _dry():
+            a["dry"] = True
         return _call("apply_song_change", a)
 
     def reference(self, path):
@@ -1141,8 +1165,10 @@ class Song:
         track and a picture path. Use it to check, then change numbers and submit again. Give `name` to keep the WAV as
         renders/<name>.wav (automatic renders are pruned to the last 3); `reference` (or song.reference(...) once)
         compares the mix with a finished record; other render_song arguments (stems=True, ...) pass through."""
-        if _dry():
+        if not _project():
             raise SuperJamError("render needs a project: run the script with `sj run`")
+        if _dry():
+            return "(test run: not rendered; the song was not changed, so there is nothing new to hear)"
         a = {"as": self.as_, **extra}
         ref = reference if reference is not None else getattr(self, "_reference", None)
         if ref:
@@ -1155,8 +1181,10 @@ class Song:
 
     def export(self, path, loudness: float | None = None) -> str:
         """Writes the song to a WAV at `path` (absolute or relative to the current folder)."""
-        if _dry():
+        if not _project():
             raise SuperJamError("export needs a project: run the script with `sj run`")
+        if _dry():
+            return "(test run: not exported)"
         a = {"as": self.as_, "path": str(Path(path).expanduser().resolve())}
         if loudness is not None:
             a["loudness"] = loudness
@@ -1194,7 +1222,7 @@ def open(whole_song: bool = False, as_: str | None = None) -> Song:
     who = as_ or os.environ.get("SJ_AS") or "agent"
     _LIB["kits"].clear()
     _LIB["samplers"].clear()
-    if _dry():
+    if not _project():
         return Song({}, whole_song, who)
     b = _sj_bin()
     r = subprocess.run([b, "call", "get_tracks", json.dumps({"as": who}), "--json"], capture_output=True, text=True)
@@ -1209,3 +1237,15 @@ def open(whole_song: bool = False, as_: str | None = None) -> Song:
     if state.get("news"):
         print(state["news"], file=sys.stderr)
     return Song(state, whole_song, who)
+
+
+# ---------------------------------------------------------------- the shared sound library
+
+def search(words: str = "", kind: str | None = None) -> str:
+    """Searches the shared sound library (kits, samplers, instruments and sounds every project can play) and returns
+    its answer: one line per hit with the name to use, e.g. `sound="lib:violins-long"`. kind: "kit", "sampler",
+    "instrument" or "sound". Search here before making or downloading a sound."""
+    args = {"words": words}
+    if kind:
+        args["kind"] = kind
+    return _call("search_sounds", args)

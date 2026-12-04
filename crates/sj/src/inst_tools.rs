@@ -598,7 +598,7 @@ const TRIGGER_S: f64 = 0.01;
 fn sound_def() -> ToolDef {
     ToolDef {
         name: "create_sound",
-        description: "Makes a one-shot sound (a drum, a hit, a riser, a zap, any effect) from a Faust program and adds it to a kit of this project, so a track plays it as a row: kit:<kit>, row <row>. The program takes no input and has no pitch: `gate` is 1 for the first 10 ms (a trigger: use en.ar(attack, decay, gate) or a decay driven by it), `length` (if the program has it) is set to the length in seconds, and `gain` (if it has it) to 1. Other controls can be set with `controls` to make variants of one program. It is kept only when the checks pass: it compiles, makes sound (peak above -40 dBFS), ends (the last 2% of `length`, at least 10 ms, is 60 dB below its peak), has no DC offset, peaks under -0.3 dBFS, no NaN. The sound is written to sounds/<kit>/<row>.wav with its program beside it; making it again with the same kit and row replaces it. get_guide(\"Making instruments\") has starting programs.",
+        description: "Makes a one-shot sound (a drum, a hit, a riser, a zap, any effect) from a Faust program and adds it to a kit of this project, so a track plays it as a row: kit:<kit>, row <row>. The program takes no input and has no pitch: `gate` is 1 for the first 10 ms (a trigger: use en.ar(attack, decay, gate) or a decay driven by it), `length` (if the program has it) is set to the length in seconds, and `gain` (if it has it) to 1. Other controls can be set with `controls` to make variants of one program. It is kept only when the checks pass: it compiles, makes sound (peak above -40 dBFS), ends (the last 2% of `length`, at least 10 ms, is 60 dB below its peak), has no DC offset, peaks under -0.3 dBFS, no NaN. The program is kept in the project (programs/<kit>/<row>.dsp) and the sound in the shared library's store (store:<hash>.flac); making it again with the same kit and row replaces it. get_guide(\"Making instruments\") has starting programs.",
         schema: schema(
             json!({
                 "name": {"type": "string", "description": "What it is, like 'Laser zap'. The row is named from it unless `row` is given."},
@@ -692,11 +692,13 @@ fn create_sound(project: &Path, a: &Value) -> Result<Out> {
     }
     let row = slug(&s(a, "row").unwrap_or_else(|| name.clone()));
     let controls = a.get("controls").and_then(|v| v.as_object()).cloned().unwrap_or_default();
-    let dir = project.join("sounds").join(&kit_id);
-    let tmp = dir.join(format!(".{row}.build"));
+    // The program (and its settings) stay in the project, beside nothing else: the sound itself goes into the
+    // shared library's store, as every sound a song plays does.
+    let dir = project.join("programs").join(&kit_id);
+    let tmp = song::cache::project_dir(project).join("build").join(format!("{kit_id}-{row}"));
     let _ = std::fs::remove_dir_all(&tmp);
     let fail = |text: String| -> Result<Out> {
-        let _ = std::fs::remove_dir_all(project.join("sounds").join(&kit_id).join(format!(".{row}.build")));
+        let _ = std::fs::remove_dir_all(song::cache::project_dir(project).join("build").join(format!("{kit_id}-{row}")));
         Ok(Out { text, is_error: true, ..Default::default() })
     };
     let compiled = match pedal::faust::compile(code, "sound", &tmp) {
@@ -785,8 +787,13 @@ fn create_sound(project: &Path, a: &Value) -> Result<Out> {
         stem.l[k] *= g;
         stem.r[k] *= g;
     }
-    let wav = dir.join(format!("{row}.wav"));
+    let wav = tmp.join(format!("{row}.wav"));
     render::sources::write_wav(&wav, &stem, RATE)?;
+    let mut file = wav.to_string_lossy().into_owned();
+    let mut conv = crate::convert::Conv::new(project);
+    conv.file(&mut file)?;
+    drop(conv);
+    std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join(format!("{row}.dsp")), code)?;
     std::fs::write(
         dir.join(format!("{row}.json")),
@@ -794,7 +801,6 @@ fn create_sound(project: &Path, a: &Value) -> Result<Out> {
     )?;
     let _ = std::fs::remove_dir_all(&tmp);
     let mut lib = song::tracks::Library::load(project);
-    let file = format!("sounds/{kit_id}/{row}.wav");
     let kit = lib.kits.entry(kit_id.clone()).or_insert_with(|| song::tracks::KitDef { id: kit_id.clone(), rows: Default::default() });
     let had = kit.rows.contains_key(&row);
     let entry: song::tracks::KitRow = serde_json::from_value(json!({"file": file}))?;
@@ -802,7 +808,7 @@ fn create_sound(project: &Path, a: &Value) -> Result<Out> {
     let rows = kit.rows.keys().cloned().collect::<Vec<_>>().join(", ");
     lib.save(project)?;
     let mut t = format!(
-        "{} '{name}': row \"{row}\" of kit:{kit_id} ({length} s, {file}). Checks passed:\n{measured}\n",
+        "{} '{name}': row \"{row}\" of kit:{kit_id} ({length} s; the program is in programs/{kit_id}/{row}.dsp, the sound in the shared sound library as {file}). Checks passed:\n{measured}\n",
         if had { "Replaced" } else { "Made" }
     );
     for w in &warnings {

@@ -148,17 +148,17 @@ pub fn curve_lines(song: &Song, perf: &Performance) -> (Vec<String>, Value) {
                 .to_string()
         }
     };
-    let owners: Vec<(String, &BTreeMap<String, Vec<song::tracks::Curve>>)> = song
+    let owners: Vec<(String, f32, &BTreeMap<String, Vec<song::tracks::Curve>>)> = song
         .tracks
         .iter()
-        .map(|t| (t.name.clone(), &t.curves))
+        .map(|t| (t.name.clone(), t.level_db, &t.curves))
         .chain(
             song.buses
                 .iter()
-                .map(|b| (format!("bus {}", b.name), &b.curves)),
+                .map(|b| (format!("bus {}", b.name), b.level_db, &b.curves)),
         )
         .collect();
-    for (name, curves) in owners {
+    for (name, level_db, curves) in owners {
         let mut said = vec![];
         let mut seen = std::collections::BTreeSet::new();
         for p in &perf.placed {
@@ -186,6 +186,17 @@ pub fn curve_lines(song: &Song, perf: &Performance) -> (Vec<String>, Value) {
                         fmt(lo),
                         fmt(hi)
                     )
+                };
+                // A level curve is dB from the track's own level: say where that puts it.
+                let moved = if c.param == "level" {
+                    let at = |v: f32| fmt(level_db + v);
+                    if lo == hi {
+                        format!("{moved} dB from its level (plays at {} dB)", at(lo))
+                    } else {
+                        format!("{moved} dB from its level (plays at {} to {} dB)", at(lo), at(hi))
+                    }
+                } else {
+                    moved
                 };
                 said.push(format!("{} {moved} in {}", c.param, p.id));
                 data.push(json!({"owner": name, "param": c.param, "section": p.id, "first": first, "last": last, "min": lo, "max": hi}));

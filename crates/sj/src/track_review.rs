@@ -414,7 +414,7 @@ mod tests {
     use song::tracks::{Key, Note, NoteClip};
 
     fn song() -> Song {
-        Song { title: "T".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![Section::new("a"), Section::new("b")], order: vec!["a".into(), "b".into()], ending: "ring".into(), rev: 1, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default() }
+        Song { title: "T".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![Section::new("a"), Section::new("b")], order: vec!["a".into(), "b".into()], ending: "ring".into(), rev: 1, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default(), format: song::model::FORMAT }
     }
 
     fn clip(id: &str, n: usize) -> Clip {

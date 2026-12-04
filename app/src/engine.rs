@@ -74,6 +74,8 @@ pub struct Shared {
     /// Loudest sample since the window last looked, left and right.
     pub peak: [AtomicU32; 2],
     pub playing: AtomicBool,
+    /// Playing has reached the end of what is made so far and waits there.
+    pub waiting: AtomicBool,
     /// Samples the safety limiter had to hold back since the last swap.
     pub limiter_hits: AtomicU64,
     /// Share of real time each block uses on average, in mixer order.
@@ -108,6 +110,7 @@ impl Shared {
             pos: AtomicUsize::new(0),
             peak: [AtomicU32::new(0), AtomicU32::new(0)],
             playing: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
             limiter_hits: AtomicU64::new(0),
             load: std::array::from_fn(|_| AtomicU32::new(0)),
             worst: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -334,14 +337,14 @@ impl Core {
                     }
                 }
                 Msg::Levels { gain, audible, drums, master, pan, drums_pan } => {
-                    if let Some(m) = self.newest() {
+                    if let Some(m) = self.newest().filter(|m| !m.fixed) {
                         m.set_levels(gain, audible);
                         m.set_group_levels(drums, master);
                         m.set_pans(pan, drums_pan);
                     }
                 }
                 Msg::FreeGains(g) => {
-                    if let Some(m) = self.newest() {
+                    if let Some(m) = self.newest().filter(|m| !m.fixed) {
                         m.set_free_gains(&g);
                     }
                 }
@@ -421,6 +424,7 @@ impl Core {
         sh.peak[0].fetch_max(peak[0].to_bits(), Relaxed);
         sh.peak[1].fetch_max(peak[1].to_bits(), Relaxed);
         sh.playing.store(self.play, Relaxed);
+        sh.waiting.store(self.play && self.cur.as_ref().is_some_and(|m| m.waiting()), Relaxed);
         if let Some(m) = self.cur.as_mut() {
             sh.pos.store(m.pos, Relaxed);
             sh.limiter_hits.store(m.limiter.hits, Relaxed);

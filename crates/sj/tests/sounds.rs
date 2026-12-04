@@ -5,7 +5,18 @@ use serde_json::{Value, json};
 use sj::ctx::Ctx;
 use sj::session::Session;
 
+/// The sounds go into a sound library of the tests' own, never the person's.
+fn own_library() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let root = std::env::temp_dir().join(format!("sj-sound-lib-{}", std::process::id()));
+        // SAFETY: set once, before any test of this file reads the environment.
+        unsafe { std::env::set_var("SJ_LIBRARY", root) };
+    });
+}
+
 fn session(name: &str) -> (Ctx, std::path::PathBuf) {
+    own_library();
     let dir = std::env::temp_dir().join(format!("sj-sound-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -35,13 +46,15 @@ fn a_sound_becomes_a_kit_row() {
     let o = call(&mut ctx, json!({"name": "Big boom", "code": BOOM, "length": 1.5, "controls": {"tune": 45}}));
     assert!(!o.is_error, "{}", o.text);
     assert!(o.text.contains("row \"big-boom\" of kit:sounds"), "{}", o.text);
-    let wav = dir.join("sounds/sounds/big-boom.wav");
-    assert!(wav.is_file());
-    assert!(dir.join("sounds/sounds/big-boom.dsp").is_file());
+    // The program stays in the project; the sound is in the library's store, named by its content.
+    assert!(dir.join("programs/sounds/big-boom.dsp").is_file());
+    assert!(!dir.join("sounds").exists(), "nothing written into the project's sounds/");
     let lib = song::tracks::Library::load(&dir);
-    assert_eq!(lib.kits["sounds"].rows["big-boom"].file, "sounds/sounds/big-boom.wav");
-    let r = hound::WavReader::open(&wav).unwrap();
-    assert_eq!(r.duration(), (1.5 * render::RATE as f64) as u32);
+    let file = &lib.kits["sounds"].rows["big-boom"].file;
+    assert!(file.starts_with("store:"), "{file}");
+    let wav = song::tracks::resolve_file(Some(&dir), file);
+    assert!(wav.is_file() && std::fs::metadata(&wav).unwrap().len() > 1000, "{}", wav.display());
+    assert!(o.text.contains("1.5 s"), "{}", o.text);
 
     // The riser fills its length: still rising near the end, silent at the very end.
     let o = call(&mut ctx, json!({"name": "Riser", "code": RISER, "length": 4, "kit": "fx"}));

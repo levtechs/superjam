@@ -242,3 +242,36 @@ their per-section memory is in the process, not in the files. The installed rele
 
 What is left is mostly the mixer (the eleven band sources and the master chain over the whole song, even
 where the band lanes are silent) and the meters; both could be kept per piece the same way.
+
+## Opening a song: the saved mix and the first part first
+
+`song::saved_mix` keeps the finished stereo mix of a song in the project's cache folder (`<cache>/mixes`,
+16-bit, about 55 MB for a 5-minute song, the newest 3 of each kind). It is keyed by the song version, its order,
+`track_render::inputs_stamp` (library, samples, blocks on disk), the mixer setup (levels, mutes, solos, pans,
+chains and their settings) and the blocks in each chain with their versions (`sj::song_tools::mix_extra`).
+Two kinds with separate files, because their sound differs slightly: the window's (written on a thread after each
+whole-song build, a block at a time, so no second full-precision copy is held) and `render_song`'s (written after
+each render). A fader, mute or edit changes the key.
+
+On opening, the window plays a saved mix at once if one matches (the window's kind first), with Play, Stop and
+seeking working; levels, mutes and edits say "Getting the tracks ready…" and are heard when the tracks arrive.
+The tracks replace it at the same sample, through the engine's usual 30 ms crossfade (tested sample for sample).
+Without a saved mix, a song never made here (no kept track pieces) makes its first part first and plays it; the
+timeline dims what is not ready, and playing into it waits with "Getting bar N ready…" until the whole song
+arrives. A song with kept pieces is made whole at once (about as fast). `SJ_OPEN_PLAIN=1` opens the old way.
+
+Measured with `cargo run -p app --example open_time -- <copy> <out>` (`SJ_CACHE` in a scratch folder), on a
+machine under a load of 10-90 from other builds:
+
+| | before | after |
+| --- | --- | --- |
+| happy4 disco remix (27 tracks, 4:48), cold | 23.0 s | 7.5 s to first sound (whole song 34.4 s) |
+| happy4, pieces kept | 1.4-1.9 s | the same (part-first is skipped) |
+| happy4, saved mix | (none) | 0.2-0.5 s |
+| Demo - Rise, cold | 4.0 s | 1.0 s (whole song 2.7 s) |
+| Demo - Rise, saved mix | 0.4 s | 0.2 s |
+
+Peak memory of the window on happy4 is 5.9-6.6 GB both before and after (over a third of 16 GB; the cause is the
+whole-song build itself, not the saved mix). Cold, the first part costs about 11 s more in total, because the
+whole-song build does not reuse its pieces; and two long stems stretched to the section tempo (each whole file,
+about 7-8 s) are most of the 7.5 s. Stretching only the cuts a clip plays would bring it to about 2-3 s.

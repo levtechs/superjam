@@ -49,7 +49,15 @@ pub struct Song {
     /// Names the person or an agent gave the band lanes ("drums" -> "Beat"); a lane not here keeps its own name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lane_names: BTreeMap<String, String>,
+    /// How this song was written (`FORMAT` now; 0 for songs from before formats were counted). `upgrade` brings an
+    /// older song up to date when it is read.
+    #[serde(default)]
+    pub format: u32,
 }
+
+/// Format 2: a track's or bus's `level` curve is dB up or down from its own level (0 = as set). Before, it was the
+/// level itself in absolute dB.
+pub const FORMAT: u32 = 2;
 
 /// The band lanes, in the order the Song panel draws them.
 pub const BAND_LANES: [&str; 6] = ["drums", "bass", "guitar", "keys", "lead", "voice"];
@@ -67,7 +75,33 @@ fn ring() -> String {
 
 impl Default for Song {
     fn default() -> Self {
-        Song { title: "untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: ring(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default() }
+        Song { title: "untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: ring(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default(), format: FORMAT }
+    }
+}
+
+impl Song {
+    /// Brings a song written by an older SuperJam up to date, so it sounds the same: level curves become dB from
+    /// the track's (or bus's) own level.
+    pub fn upgrade(&mut self) {
+        if self.format >= FORMAT {
+            return;
+        }
+        fn rel(curves: &mut BTreeMap<String, Vec<crate::tracks::Curve>>, level_db: f32) {
+            for c in curves.values_mut().flatten().filter(|c| c.param == "level") {
+                c.points.iter_mut().for_each(|p| p.value -= level_db);
+                for l in c.lfos.iter_mut() {
+                    l.lo -= level_db;
+                    l.hi -= level_db;
+                }
+            }
+        }
+        for t in &mut self.tracks {
+            rel(&mut t.curves, t.level_db);
+        }
+        for b in &mut self.buses {
+            rel(&mut b.curves, b.level_db);
+        }
+        self.format = FORMAT;
     }
 }
 

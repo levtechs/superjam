@@ -10,6 +10,12 @@ direction.
 
 ## Contract
 
+- Where it goes: put a block on the track or group you want to change. `manifest.target` is a song track's name
+  ("Piano"), a bus ("Room") or `master`; the block is checked on that track's own sound (in the looping section if
+  it plays there, else in its first section; for a bus, the sound of the tracks going into it) and added last to
+  its `fx` as a song draft. The band targets (kick, snare, hats, toms, overheads, room, bass, guitar, keys, lead,
+  voice, drums) are the chains of the band parts; aimed at one that plays nothing in the song, the call is refused
+  and names the track to use.
 - Program shape: 1 input and 1 output (the host runs one copy per channel on a stereo signal), or 2 inputs and
   2 outputs (use this only when left and right must differ: reverb, chorus, widening).
 - Controls: declare each with `hslider("name", init, min, max, step)`. Each control is driven by exactly one of:
@@ -506,8 +512,9 @@ The blocks' advice ("Words to signal") holds; for instruments:
 ### Sounds: one-shot drums and effects
 
 A sound with no pitch (a kick of your own, a laser zap, a riser, a noise burst, an impact) is made with
-`create_sound {name, code, length?, kit?, row?, controls?, description?}`. It is rendered once to a WAV in the
-project (`sounds/<kit>/<row>.wav`, the program beside it) and becomes a row of a project kit: a track with
+`create_sound {name, code, length?, kit?, row?, controls?, description?}`. It is rendered once into the shared
+sound library's store (the project names it `store:<hash>.flac`; the program is kept in the project's
+`programs/<kit>/<row>.dsp`) and becomes a row of a project kit: a track with
 sound `"kit:sounds"` (the default kit) plays it with hits on the row, named from the sound ("Laser zap" is row
 `laser-zap`). Making it again with the same kit and row replaces it. The kit is the project's, not a draft;
 the song change that plays it is.
@@ -545,13 +552,23 @@ Free tracks sit next to the band parts of `## Songs`: any number of them, each w
 recordings per section, blocks, sends and moving settings. The person sees and changes every note, hit and curve
 in the window. Write the music as events here; do not bake it into a WAV.
 
+**The shared sound library** holds kits, samplers, instruments and sounds every project can play as `lib:<name>`.
+Search it before making or downloading a sound: `search_sounds {"words": "violins long", "kind"?}`. A bare
+`lib:<name>` is stored as `lib:<name>@<version>` and the answer says so; a version a song uses never changes (saving
+again makes the next one). `save_sound {"from": "kit:hits" | "sampler:<id>" | "custom:<id>" | a WAV/FLAC path, "name",
+"tags", "description", "source", "licence"}` adds a project sound and points this song's tracks at it. Downloads go
+into the library's `downloads/<name>/` with a `SOURCE.md` (address, licence, date), never into a work folder; build a
+kit or sampler from them (`add_kit`/`add_sampler` with `folder` or `sfz`), then `save_sound`. `gather_sounds {}`
+copies the library sounds a song uses into its project, to send it to someone. `sj library` lists it.
+
 The rule: a hit or a note is a **note**. A sound is a **kit row**, a **sampler** or an **instrument**. A piece of a
 recording is an **audio clip** with its recipe (file, start, length, pitch, speed, fades). Baked audio only when
 nothing else can hold it, and then say how it was made in `made_by`.
 
-- **Track**: name, `sound` (an instrument from `list_sounds`, `custom:<id>`, `kit:<id>`, `sampler:<id>`, or none for
-  audio only), `role` (drums, bass, chords, lead, vocal, fx), `out` (master or a bus), `level_db`, `pan`, `fx`
-  (blocks: `{"block": "room", "slider": 0.4, "options": {...}}`), `sends` (`{"Verb": -12}`), `duck`
+- **Track**: name, `sound` (an instrument from `list_sounds`, `custom:<id>`, `kit:<id>`, `sampler:<id>`, `lib:<name>`
+  from the shared library, or none for audio only), `role` (drums, bass, chords, lead, vocal, fx), `out` (master or a bus), `level_db`, `pan`, `fx`
+  (blocks: `{"block": "room", "slider": 0.4, "options": {...}}`; a ready-made recipe, or a block of your own made
+  with `create_block` and `target` set to this track's name, which checks it on the track and adds it here), `sends` (`{"Verb": -12}`), `duck`
   (`{"by": "Kick", "depth": 0.8, "release": 0.5}`, release in beats), `parts` and `curves` per section id.
 - **Clips** (in `parts.<section>`): notes `{"kind": "notes", "id": "main", "text": "1.1 C4 1/4 90, 1.3 E4 1/8"}`
   (bar.beat[.sixteenth] key length velocity; bars and beats from 1, bar 0 is the pickup; for a kit the row name
@@ -565,10 +582,18 @@ nothing else can hold it, and then say how it was made in `made_by`.
   zones of keys, each a WAV moved in pitch from its `root`. Both live in the project library, not in a draft.
   From a download: `add_kit {"folder"}` makes one row per file (named from the file); `add_sampler {"sfz"}` reads
   an SFZ; `add_sampler {"folder"}` reads the note from each file name (`C4.wav`, `Piano A#3 v80.wav`, `60.wav`).
-  MP3, M4A, AAC, AIFF, FLAC and CAF files are turned into WAVs in the project's `sounds/` folder once; the answer
-  says so. Every sound file from outside the project is copied into `sounds/`, so the project still plays
-  when your work folder is gone; change a file and run again to get a new copy.
-- **Curves** (`set_curve`, or `curves.<section>`): `param` is `level`, `pan`, `send:<bus>`, `fx:<block>` (its
+  Every sound file a clip, kit row or sampler zone names goes once into the shared library's store
+  (`library/store/`, FLAC when that is exact; MP3, M4A, AAC, AIFF and CAF are converted) and the project names
+  it `store:<hash>.flac`. The project holds no copies (only recorded takes stay in `takes/`), the same sound
+  brought in twice is stored once, and the project still plays when your work folder is gone. Change a file and
+  run again to store the new sound; old versions keep theirs. Prefer `start_s`/`len_s`/`gain_db`/`semitones` on
+  one file over writing trimmed copies. Downloads go in `library/downloads/<name>/` with a `SOURCE.md` (url,
+  licence, date), never in your work folder; prepare sounds in a scratch folder, `save_sound` the result, then
+  delete the scratch copies: a work folder keeps scripts and notes, not audio. To send a project to someone,
+  `gather_sounds` copies what it plays into it. `sj library adopt PROJECT` moves an older project's `sounds/`
+  into the store (`--check` renders before and after first); `sj library unused` lists store files no song uses.
+- **Curves** (`set_curve`, or `curves.<section>`): `param` is `level` (dB from the track's or bus's own
+  level: 0 = as set, -3 = 3 dB under it), `pan`, `send:<bus>`, `fx:<block>` (its
   slider), `fx:<block>.<option>` or `sound:<control>` (the controls `list_sounds` names, in their own units).
   `points`: `[[tick, value], [tick, value, "step"|"lin"|"exp"], ...]`, ticks from the section's start.
   `lfos` wobble a curve in time with the song: `[{"from": tick, "to": tick, "every": 480, "shape": "tri", "lo": 200,

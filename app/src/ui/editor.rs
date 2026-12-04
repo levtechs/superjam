@@ -942,7 +942,7 @@ impl St {
                     let r = Rect::from_min_max(pos2(x_of(a.at), audio_r.top() + i as f32 * h), pos2(x_of(a.at + len), audio_r.top() + (i + 1) as f32 * h - 1.0));
                     p.rect_filled(r, 2.0, crate::widgets::dim(colour, 0.4));
                     p.rect_stroke(r, 2.0, Stroke::new(1.0, colour), egui::StrokeKind::Inside);
-                    let name = std::path::Path::new(&a.file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    let name = super::tracks::sound_name(&a.file);
                     p.with_clip_rect(r).text(r.left_center() + vec2(3.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(9.5), v.text_color());
                     rects.push(r);
                 }
@@ -1294,7 +1294,7 @@ pub fn audio_args(track: &str, section: &str, a: &AudioClip) -> Value {
 /// One line of settings for a recording; true when one was changed and let go.
 fn audio_strip(ui: &mut Ui, a: &mut AudioClip) -> bool {
     let mut done = false;
-    let name = std::path::Path::new(&a.file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let name = super::tracks::sound_name(&a.file);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(name).strong());
         let mut fin = |_ui: &mut Ui, r: egui::Response| {

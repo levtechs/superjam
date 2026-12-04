@@ -405,7 +405,7 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
         }
     }
 
-    // Recordings that are not WAVs become WAVs in the project's sounds folder (once per file).
+    // Every sound file named goes once into the library's store (converted when not WAV or FLAC).
     conv.song(&mut song, &mut errs);
     lines.extend(conv.lines().iter().map(|d| format!("Sounds: {d}")));
 
@@ -428,6 +428,27 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
     if let Some(m) = &master {
         crate::master::check(ctx, m)?;
     }
+    lines.extend(crate::library_tools::pin(Some(&old), &mut song));
+    // A test run: every check above has passed; say what it would do and write nothing.
+    if a.get("dry").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let per = track_review::summary(&old, &song);
+        let sec_lines: Vec<String> = track_review::tree(&old, &song).into_iter().filter(|n| n.path == "song" || n.path.starts_with("section:")).map(|n| format!("{}: {}", n.path.replace("section:", "section "), n.line)).collect();
+        let mut text = if val(&old) == val(&song) && master.is_none() {
+            "Test run, nothing was saved: the change matches the song as it is.".to_string()
+        } else {
+            "Test run, nothing was saved. All checks passed; sent for real, it would change:".to_string()
+        };
+        for l in lines.iter().chain(sec_lines.iter()).chain(per.iter()) {
+            text.push_str(&format!("\n{l}"));
+        }
+        if master.is_some() {
+            text.push_str("\nmaster: its blocks would change");
+        }
+        if !chk.warnings.is_empty() {
+            text.push_str(&format!("\nWarnings:\n{}", chk.warnings.join("\n")));
+        }
+        return Ok(Out { text, data: Some(json!({"dry": true, "changes": per, "sections": sec_lines, "warnings": chk.warnings})), ..Default::default() });
+    }
     if lib != lib0 {
         lib.save(&dir)?;
     }
@@ -442,6 +463,7 @@ pub fn apply(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
     let same = val(&old) == val(&song);
     // What was written (the person's own edits may have stayed in place of parts of it: song::edits).
     let song = if same && old.rev != 0 { song } else { store::save(&dir, song, &note)? };
+    crate::library_tools::mark(&dir, &song);
     let rev = if same && old.rev != 0 { old.rev } else { song.rev };
     let same = same || rev == old.rev;
     let per = track_review::summary(&old, &song);

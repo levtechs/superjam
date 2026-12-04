@@ -559,6 +559,10 @@ pub struct View {
     pub whole: bool,
     /// Shown before its sound is ready (a project just opened): Play waits for it.
     pub preparing: bool,
+    /// What plays is the song's saved mix (the tracks are still being made): levels, mutes and edits wait.
+    pub quick: bool,
+    /// Frames made so far, when only the start of the song is made: playing waits there.
+    pub ready: Option<usize>,
     /// How loud each lane with recorded takes is over the song, `ENV_HZ` values a second, for drawing
     /// the takes' waveforms on the timeline.
     pub take_env: Option<Arc<Vec<(String, Vec<f32>)>>>,
@@ -1586,6 +1590,14 @@ impl Builder {
                         view.range = view.section.as_ref().and_then(|id| sv.sections.iter().find(|x| &x.id == id)).map(|x| ((x.start_s * r) as usize, (((x.start_s + x.dur_s) * r) as usize).min(frames)));
                         self.send(Event::Updated { view });
                     }
+                    // Something to play while the whole song is made: its saved mix, else its first part.
+                    let played = earlier.as_ref().unwrap_or(s).clone();
+                    // SJ_OPEN_PLAIN=1: open the old way (the whole song before any sound), to measure against.
+                    if std::env::var_os("SJ_OPEN_PLAIN").is_some() {
+                    } else if !self.quick_open(&st, &played, song.as_ref()) && !song::track_render::has_kept_pieces(&self.ctx.session.dir) {
+                        // Only for a song never made here: with its pieces kept the whole song is ready about as soon.
+                        self.part_first(&st, &played, song.as_ref());
+                    }
                 }
             }
         }
@@ -1635,6 +1647,9 @@ impl Builder {
                             let ms = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_millis();
                             let now = std::time::Instant::now();
                             eprintln!("timing: rev {} heard after {} ms (reading {} ms, sound {} ms, mixer {} ms)", st.rev, ms(t0, now), ms(t0, t_render), ms(t_render, t_mix), ms(t_mix, now));
+                        }
+                        if let (true, Some(s)) = (self.whole, &song) {
+                            self.save_mix(&st, earlier.as_ref().unwrap_or(s), &mix.loops);
                         }
                         self.key = key;
                         self.rev = Some(st.rev);
@@ -1874,6 +1889,83 @@ impl Builder {
         self.whole_loops.insert(0, w);
         self.whole_loops.truncate(self.whole_keep());
         Ok(l)
+    }
+
+    /// The key of the song's saved mix with the mixer as it is now.
+    fn mix_key(&mut self, st: &State, song: &song::Song) -> Option<u64> {
+        let setup = self.ctx.setup(st).ok()?;
+        Some(song::saved_mix::key(song, &setup, &sj::song_tools::mix_extra(st)))
+    }
+
+    /// Opening a song with a saved mix: plays that at once (Play works, nothing else does until the tracks
+    /// are made). Returns whether there was one.
+    fn quick_open(&mut self, st: &State, song: &song::Song, shown: Option<&song::Song>) -> bool {
+        let Some(k) = self.mix_key(st, song) else { return false };
+        let t0 = std::time::Instant::now();
+        let kinds = [song::saved_mix::Kind::Window, song::saved_mix::Kind::Song];
+        let Some((kind, mix)) = song::saved_mix::load(&self.ctx.session.dir, &kinds, k, render::RATE) else { return false };
+        let loops = quick_loops(song, mix);
+        let Ok(mut m) = Mix::new(loops.clone(), &render::mix::Setup::default()) else { return false };
+        m.fixed = true;
+        m.limit = false;
+        let Ok(mut view) = self.view(st, &loops, shown, "saved mix") else { return false };
+        view.quick = true;
+        if std::env::var_os("SJ_TIMES").is_some() {
+            eprintln!("[open] saved mix ({kind:?}) ready to play in {} ms", t0.elapsed().as_millis());
+        }
+        self.send(Event::Built { view, mix: Box::new(m) });
+        true
+    }
+
+    /// Opening a song with no saved mix: makes the part the playhead is in (and those before it) first and
+    /// plays that while the whole song is made.
+    fn part_first(&mut self, st: &State, song: &song::Song, shown: Option<&song::Song>) {
+        let Some(first) = part_first_order(song, None) else { return };
+        let t0 = std::time::Instant::now();
+        let mut part = song.clone();
+        part.order = first;
+        let Ok(perf) = song::perform(song) else { return };
+        let Some(end) = perf.placed.get(part.order.len() - 1).map(|p| p.start_s + p.len_s) else { return };
+        let Ok(w) = make_whole(&part, &mut self.stems, &self.ctx.session.dir) else { return };
+        let frames = (perf.total_s * render::RATE as f64).ceil() as usize;
+        let ready = ((end * render::RATE as f64) as usize).min(w.1.frames).min(frames);
+        let (rate, bpm, about) = (w.1.rate, w.1.bpm, w.1.about.clone());
+        let tracks = Arc::try_unwrap(w.1).map(|l| l.tracks).unwrap_or_else(|l| l.tracks.clone());
+        let loops = Arc::new(Loops { rate, frames, bpm, beats: perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum(), tracks, about });
+        let Ok(setup) = self.ctx.setup(st) else { return };
+        let Ok(mut m) = Mix::new_partial(loops.clone(), &setup, ready) else { return };
+        m.set_free(w.2);
+        let Ok(mut view) = self.view(st, &loops, shown, "first part") else { return };
+        view.ready = Some(ready);
+        if std::env::var_os("SJ_TIMES").is_some() {
+            eprintln!("[open] first {} of {} parts ready to play in {} ms", part.order.len(), song.order.len(), t0.elapsed().as_millis());
+        }
+        self.send(Event::Built { view, mix: Box::new(m) });
+    }
+
+    /// After a whole song is made: saves its mix (on its own thread) so it plays at once next time.
+    fn save_mix(&mut self, st: &State, song: &song::Song, loops: &Arc<Loops>) {
+        if std::env::var_os("SJ_OPEN_PLAIN").is_some() {
+            return;
+        }
+        let (Ok(setup), Some(k)) = (self.ctx.setup(st), self.mix_key(st, song)) else { return };
+        let dir = self.ctx.session.dir.clone();
+        if song::saved_mix::exists(&dir, &[song::saved_mix::Kind::Window], k) {
+            return;
+        }
+        let loops = loops.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            // A block at a time, straight to 16 bits: no second whole-song copy at full precision.
+            if let Ok(mut m) = Mix::new(loops.clone(), &setup) {
+                m.set_offline();
+                m.limit = true;
+                let _ = song::saved_mix::save_made(&dir, song::saved_mix::Kind::Window, k, loops.rate, loops.frames, |l, r| m.process(l, r, None, None));
+            }
+            if std::env::var_os("SJ_TIMES").is_some() {
+                eprintln!("[open] mix saved for next time in {} ms", t0.elapsed().as_millis());
+            }
+        });
     }
 
     /// How many whole-song sounds to hold: two while an agent's song draft waits (so the person can switch
@@ -2544,6 +2636,8 @@ impl Builder {
             song: song_view,
             whole: self.whole,
             preparing: false,
+            quick: false,
+            ready: None,
             take_env: None,
             practice_style: st.loop_cfg.style.clone(),
             tracks: crate::ui::tracks::view_for(&mut self.ctx, song, song_draft.is_some()),
@@ -3271,5 +3365,43 @@ mod name_tests {
     fn the_note_of_a_dont_keep_gives_both_versions() {
         assert_eq!(rejected_draft("rejected the draft (version 12), back to the accepted version 9"), Some((12, 9)));
         assert_eq!(rejected_draft("set the tempo"), None);
+    }
+}
+
+/// A saved mix as loops: nothing in the band's places, the mix where the song's own tracks go (added to the
+/// master as it is).
+fn quick_loops(song: &song::Song, mix: kit::Stem) -> Arc<Loops> {
+    let frames = mix.l.len();
+    let mut tracks = vec![kit::Stem::default(); SOURCES.len()];
+    tracks.push(mix);
+    let (bpm, beats) = match song::perform(song) {
+        Ok(p) => (p.placed.first().map(|x| x.tempo).unwrap_or(120.0), p.placed.iter().map(|x| x.len_s * x.tempo / 60.0).sum()),
+        Err(_) => (120.0, 0.0),
+    };
+    Arc::new(Loops { rate: render::RATE, frames, bpm, beats, tracks, about: format!("the saved mix of '{}'", song.title) })
+}
+
+/// The order to make first when a song opens with nothing saved: the parts up to and including the one at
+/// `at` (a place in the order; the first when None). None when that is the whole song anyway.
+fn part_first_order(song: &song::Song, at: Option<usize>) -> Option<Vec<String>> {
+    let k = at.unwrap_or(0);
+    if song.order.len() < 2 || k + 1 >= song.order.len() {
+        return None;
+    }
+    Some(song.order[..=k].to_vec())
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    #[test]
+    fn the_part_under_the_playhead_is_made_first() {
+        let s = song::Song { order: vec!["intro".into(), "verse".into(), "chorus".into()], ..Default::default() };
+        assert_eq!(part_first_order(&s, None), Some(vec!["intro".to_string()]));
+        assert_eq!(part_first_order(&s, Some(1)), Some(vec!["intro".to_string(), "verse".to_string()]));
+        // The last part, or a song of one part: nothing to gain, the whole song is made at once.
+        assert_eq!(part_first_order(&s, Some(2)), None);
+        assert_eq!(part_first_order(&song::Song { order: vec!["a".into()], ..Default::default() }, None), None);
     }
 }

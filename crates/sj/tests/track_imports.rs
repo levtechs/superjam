@@ -12,7 +12,18 @@ fn call(ctx: &mut Ctx, name: &str, a: Value) -> sj::tools::Out {
     o
 }
 
+/// Imported sounds go into a sound library of the tests' own, never the person's.
+fn own_library() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let root = std::env::temp_dir().join(format!("sj-imports-lib-{}", std::process::id()));
+        // SAFETY: set once, before any test of this file reads the environment.
+        unsafe { std::env::set_var("SJ_LIBRARY", root) };
+    });
+}
+
 fn scratch(tag: &str) -> (PathBuf, Ctx) {
+    own_library();
     let dir = std::env::temp_dir().join(format!("sj-imports-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -99,12 +110,12 @@ fn other_audio_kinds_folders_and_sfz() {
                    {"name": "Drums", "sound": "kit:dl", "parts": {"a": [{"id": "m", "text": "1.1 kick-01, 1.3 snare-hit"}]}},
                    {"name": "Pad", "sound": "sampler:pad", "parts": {"a": [{"id": "m", "text": "1.1 D4 1/2 50"}]}}]});
     let o = call(&mut ctx, "apply_song_change", json!({"change": ch}));
-    assert!(o.text.contains("converted tone.m4a (") && o.text.contains("converted Snare Hit.aiff ("), "{}", o.text);
+    assert!(o.text.contains("converted tone.m4a to FLAC") && o.text.contains("converted Snare Hit.aiff to FLAC"), "{}", o.text);
     assert!(o.text.contains("Library: kit dl (2 rows) added"), "{}", o.text);
     let t = tracks(&mut ctx);
     let file = t["tracks"][0]["parts"]["a"][0]["file"].as_str().unwrap().to_string();
-    assert!(file.starts_with("sounds/") && file.ends_with(".flac"), "{file}");
-    assert!(ctx.session.dir.join(&file).is_file());
+    assert!(file.starts_with("store:") && file.ends_with(".flac"), "{file}");
+    assert!(song::tracks::resolve_file(Some(&ctx.session.dir), &file).is_file());
     let pad = &t["library"]["samplers"]["pad"]["zones"];
     assert_eq!(pad.as_array().unwrap().len(), 3, "{pad}");
 
@@ -126,7 +137,7 @@ fn other_audio_kinds_folders_and_sfz() {
 }
 
 #[test]
-fn sound_files_are_copied_into_the_project() {
+fn sound_files_go_into_the_library_store() {
     let (d, mut ctx) = scratch("copies");
     let work = d.join("agent-work");
     wav(&work.join("hit.wav"), 80.0, 0.3);
@@ -139,7 +150,7 @@ fn sound_files_are_copied_into_the_project() {
                    {"name": "Hits", "sound": "kit:k", "parts": {"a": [{"id": "m", "text": "1.1 hit, 1.3 hit"}]}},
                    {"name": "Pad", "sound": "sampler:pad", "parts": {"a": [{"id": "m", "text": "1.1 C4 1/2"}]}}]});
     let o = call(&mut ctx, "apply_song_change", json!({"change": ch}));
-    assert!(o.text.contains("copied 3 sound files into the project"), "{}", o.text);
+    assert!(o.text.contains("put 3 sound files in the shared sound library"), "{}", o.text);
     let t = tracks(&mut ctx);
     let files = [
         t["tracks"][0]["parts"]["a"][0]["file"].as_str().unwrap().to_string(),
@@ -147,29 +158,30 @@ fn sound_files_are_copied_into_the_project() {
         t["library"]["samplers"]["pad"]["zones"][0]["file"].as_str().unwrap().to_string(),
     ];
     for f in &files {
-        assert!(f.starts_with("sounds/") && ctx.session.dir.join(f).is_file(), "{f}");
+        assert!(f.starts_with("store:") && song::tracks::resolve_file(Some(&ctx.session.dir), f).is_file(), "{f}");
     }
+    assert!(!ctx.session.dir.join("sounds").exists(), "the project holds no copies");
 
-    // The same script again copies nothing and says nothing about it.
+    // The same script again stores nothing and says nothing about it.
     let o = call(&mut ctx, "apply_song_change", json!({"change": ch}));
-    assert!(!o.text.contains("copied"), "{}", o.text);
+    assert!(!o.text.contains("sound librar"), "{}", o.text);
 
-    // The same path with new content gets a copy of its own; the old version keeps its file.
+    // The same path with new content is stored on its own; the old version keeps its file.
     std::thread::sleep(std::time::Duration::from_millis(20));
     wav(&work.join("loop.wav"), 330.0, 1.5);
     let o = call(&mut ctx, "apply_song_change", json!({"change": ch}));
-    assert!(o.text.contains("copied 1 sound file into the project"), "{}", o.text);
+    assert!(o.text.contains("put 1 sound file in the shared sound library"), "{}", o.text);
     let now = tracks(&mut ctx)["tracks"][0]["parts"]["a"][0]["file"].as_str().unwrap().to_string();
     assert_ne!(now, files[0]);
-    assert!(ctx.session.dir.join(&files[0]).is_file());
+    assert!(song::tracks::resolve_file(Some(&ctx.session.dir), &files[0]).is_file());
 
-    // The agent deletes its work folder: the song still renders from the project alone.
+    // The agent deletes its work folder: the song still renders, from the store.
     std::fs::remove_dir_all(&work).unwrap();
     let o = call(&mut ctx, "render_song", json!({}));
     assert!(o.text.contains("Loop") && o.text.contains("Hits"), "{}", o.text);
 
-    // set_clip copies too.
+    // set_clip stores too.
     wav(&d.join("other/one.wav"), 440.0, 0.5);
     let o = call(&mut ctx, "set_clip", json!({"track": "Loop", "section": "a", "clip": "o", "audio": {"file": d.join("other/one.wav").to_string_lossy()}}));
-    assert!(o.text.contains("copied 1 sound file"), "{}", o.text);
+    assert!(o.text.contains("put 1 sound file in the shared sound library"), "{}", o.text);
 }

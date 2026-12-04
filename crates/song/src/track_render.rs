@@ -283,6 +283,14 @@ enum Sound {
 
 fn sound(name: &str, lib: &Library) -> Result<Sound> {
     let n = name.trim();
+    // The shared sound library (library worker's one change here).
+    if crate::library::is_lib(n) {
+        return Ok(match crate::library::resolve(n)?.1 {
+            crate::library::Def::Kit(k) => Sound::Kit(k, None),
+            crate::library::Def::Sampler(s) => Sound::Sampler(s),
+            crate::library::Def::Instrument(d) => Sound::Inst(crate::library::instrument(&d)?),
+        });
+    }
     if let Some(id) = n.strip_prefix("kit:") {
         if id == "naked-drums" {
             return Ok(Sound::Naked(BTreeMap::new()));
@@ -318,6 +326,9 @@ fn sound_stamp(name: &str, lib: &Library, dir: Option<&Path>) -> String {
         && let Some(s) = lib.samplers.get(id)
     {
         return format!("{}{}", json(s), files(s.zones.iter().map(|z| z.file.as_str()).collect(), dir));
+    }
+    if crate::library::is_lib(n) {
+        return crate::library::stamp(n);
     }
     inst::cache_key(n)
 }
@@ -1102,7 +1113,7 @@ fn level_pan(l: &mut [f32], r: &mut [f32], from: usize, curves: &BTreeMap<String
     }
     let gains = |f: usize| {
         let (p, tick) = ctx.at(f.min(n.saturating_sub(1)));
-        let lv = curve_value(curves, "level", p, tick).unwrap_or(level_db);
+        let lv = level_db + curve_value(curves, "level", p, tick).unwrap_or(0.0);
         let pn = curve_value(curves, "pan", p, tick).unwrap_or(pan);
         let (gl, gr) = pan_gains(pn);
         (db(lv) * gl, db(lv) * gr)
@@ -1138,7 +1149,7 @@ fn channel_strip(st: &mut Stem, fx: &[Fx], curves: &BTreeMap<String, Vec<Curve>>
     if level_moves {
         let gains = |f: usize| {
             let (p, tick) = ctx.at(f.min(n.saturating_sub(1)));
-            let lv = curve_value(curves, "level", p, tick).unwrap_or(level_db);
+            let lv = level_db + curve_value(curves, "level", p, tick).unwrap_or(0.0);
             let pn = curve_value(curves, "pan", p, tick).unwrap_or(pan);
             let (l, r) = pan_gains(pn);
             (db(lv) * l, db(lv) * r)
@@ -1992,6 +2003,15 @@ pub fn project_block(dir: &Path, id: &str) -> Result<(BlockDef, String)> {
     let vd = base.join(format!("v{v}"));
     let def = BlockDef::load_dir(&vd)?;
     Ok((def, format!("{}:{v}:{:?}", vd.display(), stamp(&vd.join("block.wasm")))))
+}
+
+/// Whether a project already has its tracks' pieces kept on disk (from an earlier render in any process). Then
+/// the whole song is quick to make, and making a first part on its own first would only slow it down.
+pub fn has_kept_pieces(project: &Path) -> bool {
+    if std::env::var_os("SJ_NO_PIECE_FILES").is_some() {
+        return false;
+    }
+    std::fs::read_dir(crate::cache::project_dir(project).join("pieces")).is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("t-"))))
 }
 
 /// A number that changes when a file the song's tracks read changes outside the song: the project's

@@ -35,7 +35,10 @@ pub fn read_version_text(dir: &Path, rev: u64) -> Result<String> {
 
 /// Version `rev` as a song (without `dir` set), or None if it is missing or unreadable.
 pub fn read_version(dir: &Path, rev: u64) -> Option<Song> {
-    read_version_text(dir, rev).ok().and_then(|t| serde_json::from_str(&t).ok())
+    read_version_text(dir, rev).ok().and_then(|t| serde_json::from_str::<Song>(&t).ok()).map(|mut s| {
+        s.upgrade();
+        s
+    })
 }
 
 /// The revs of every kept version, in either form, oldest first.
@@ -70,6 +73,7 @@ pub fn load(dir: &Path) -> Result<Option<Song>> {
 
 fn finish(dir: &Path, mut s: Song) -> Song {
     s.dir = Some(dir.to_path_buf());
+    s.upgrade();
     // Takes saved before the played tempo was kept were played at their section's tempo.
     s.fill_played_bpm();
     s

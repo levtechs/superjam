@@ -538,9 +538,24 @@ impl Library {
     }
 }
 
-/// A file named in a clip, kit or sampler: absolute, or relative to the project folder. A WAV that
-/// was stored as FLAC since ("sounds/x.wav" kept as "sounds/x.flac") resolves to the FLAC.
+/// A file named in a clip, kit or sampler: `store:<hash>.<ext>` (the sound library's store), absolute, or relative
+/// to the project folder. A WAV that was stored as FLAC since ("sounds/x.wav" kept as "sounds/x.flac") resolves to
+/// the FLAC; a project file `sj library adopt` moved into the store resolves there (`adopted.json`).
 pub fn resolve_file(dir: Option<&Path>, file: &str) -> PathBuf {
+    if let Some(p) = crate::library::store_file_path(file) {
+        return p;
+    }
+    let found = resolve_plain(dir, file);
+    if !found.is_file()
+        && let Some(d) = dir
+        && let Some(s) = crate::library::adopted(d, file)
+    {
+        return s;
+    }
+    found
+}
+
+fn resolve_plain(dir: Option<&Path>, file: &str) -> PathBuf {
     let p = Path::new(file);
     let p = if p.is_absolute() {
         p.to_path_buf()

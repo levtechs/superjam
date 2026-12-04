@@ -1296,6 +1296,22 @@ impl St {
         self.refused = bad.then(std::time::Instant::now);
     }
 
+    /// The bar (counted from 1 over the whole song) at a place in frames.
+    fn bar_number(&self, at: usize) -> Option<u32> {
+        let v = self.view.as_ref()?;
+        let song = v.song.as_ref()?;
+        let t = at as f64 / v.rate.max(1) as f64;
+        let mut bars = 0;
+        for s in &song.sections {
+            if t < s.start_s + s.dur_s {
+                let bar_s = s.dur_s / s.bars.max(1) as f64;
+                return Some(bars + ((t - s.start_s).max(0.0) / bar_s) as u32 + 1);
+            }
+            bars += s.bars;
+        }
+        Some(bars.max(1))
+    }
+
     /// Where the loop is, in frames.
     pub fn playhead(&self) -> usize {
         self.remote.shared.pos.load(std::sync::atomic::Ordering::Relaxed)
@@ -1471,10 +1487,23 @@ impl St {
 
     fn tick(&mut self, ctx: &egui::Context, step: Option<f32>) {
         self.remote.empty_trash();
+        if self.playing && self.remote.shared.waiting.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(bar) = self.bar_number(self.playhead()) {
+                let m = format!("Getting bar {bar} ready…");
+                if self.status != m {
+                    self.say(m, false);
+                }
+            }
+        } else if self.status.starts_with("Getting bar ") {
+            self.say("", false);
+        }
         while let Ok(e) = self.builder.events.try_recv() {
             match e {
                 Event::Built { view, mix } => {
                     self.problem = None;
+                    if !view.quick && self.status == "Getting the tracks ready…" {
+                        self.say("", false);
+                    }
                     self.waiting = Some(mix);
                     self.view = Some(view);
                     self.send_waiting();
@@ -1748,6 +1777,7 @@ impl St {
 
     /// A set_track or set_bus call about to go out: its mute, solo, level and pan are heard at once.
     pub(crate) fn live_free(&mut self, tool: &str, args: &serde_json::Value) {
+        self.say_not_ready();
         let (bus, id) = match tool {
             "set_track" => (false, args.get("track")),
             "set_bus" => (true, args.get("name")),
@@ -1843,7 +1873,18 @@ impl St {
                 let _ = self.remote.send(Msg::Opt { chain: c as u8, block: b as u8, option: o as u8, value: v });
             }
         }
-        self.push_levels();
+        self.push_levels_now();
+    }
+
+    /// The saved mix plays while the tracks are made: levels, mutes and edits are heard once they are.
+    pub fn quick(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| v.quick)
+    }
+
+    fn say_not_ready(&mut self) {
+        if self.quick() {
+            self.say("Getting the tracks ready…", false);
+        }
     }
 
     /// Runs a change to levels, mutes or solo so that Undo takes all of it back as one step.
@@ -1860,6 +1901,11 @@ impl St {
     }
 
     fn push_levels(&mut self) {
+        self.say_not_ready();
+        self.push_levels_now();
+    }
+
+    fn push_levels_now(&mut self) {
         let Some(mut view) = self.view.clone() else { return };
         for (i, s) in SOURCES.iter().enumerate() {
             if let Some(e) = self.edits.get(&key_gain(s)) {
@@ -2095,6 +2141,18 @@ impl St {
             {
                 let name = format!("{} tracks", sj::session::project_name(&self.project));
                 self.call_with("render_song", json!({ "stems": true, "name": name }), Pending { say: Some("Saved every track as its own file (File > Show in Finder, then the renders folder).".into()), undo: None });
+                ui.close();
+            }
+            // Sounds from the shared library play only on a Mac that has that library: copying them in makes the
+            // project whole, to send to someone. Shown only when the song plays such a sound.
+            let borrowed = self.view.as_ref().and_then(|v| v.tracks.as_ref()).map(|tv| library_sounds(&tv.tracks)).unwrap_or(0);
+            if borrowed > 0
+                && ui
+                    .add_enabled(!self.busy(), egui::Button::new("Gather sounds"))
+                    .on_hover_text(format!("The song plays {borrowed} sound{} from your sound library. This copies {} into the project, so it plays the same on another Mac.", if borrowed == 1 { "" } else { "s" }, if borrowed == 1 { "it" } else { "them" }))
+                    .clicked()
+            {
+                self.call_undo("gather_sounds", json!({}), "Copied the library sounds into the project: it plays the same on another Mac now.", None);
                 ui.close();
             }
             if ui.button("Show in Finder").on_hover_text(self.project.display().to_string()).clicked() {
@@ -2617,4 +2675,20 @@ fn typing_now(ctx: &egui::Context) -> bool {
 fn started() -> &'static std::time::Instant {
     static T: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T.get_or_init(std::time::Instant::now)
+}
+
+/// How many different sounds from the shared library the tracks play (as the track's sound or a clip's).
+fn library_sounds(tracks: &[::song::tracks::Track]) -> usize {
+    let mut v: Vec<&str> = tracks
+        .iter()
+        .flat_map(|t| std::iter::once(t.sound.as_str()).chain(t.parts.values().flatten().filter_map(|c| match c {
+            ::song::tracks::Clip::Notes(n) => Some(n.sound.as_str()),
+            _ => None,
+        })))
+        .map(str::trim)
+        .filter(|s| ::song::library::is_lib(s))
+        .collect();
+    v.sort();
+    v.dedup();
+    v.len()
 }

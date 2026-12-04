@@ -151,6 +151,18 @@ impl Checker {
         if s.is_empty() {
             return Ok(Kind::None);
         }
+        if song::library::is_lib(s) {
+            let (e, d) = song::library::resolve(s)?;
+            return Ok(match d {
+                song::library::Def::Kit(k) => Kind::Kit(k.rows.keys().cloned().collect()),
+                song::library::Def::Sampler(sm) => {
+                    let lo = sm.zones.iter().map(|z| z.lo).min().unwrap_or(0);
+                    let hi = sm.zones.iter().map(|z| z.hi).max().unwrap_or(127);
+                    Kind::Pitched(Some([lo, hi]))
+                }
+                song::library::Def::Instrument(_) => Kind::Pitched(e.range),
+            });
+        }
         if let Some(id) = s.strip_prefix("kit:") {
             return match self.kit(id) {
                 Some(k) => Ok(Kind::Kit(k.rows.keys().cloned().collect())),
@@ -187,7 +199,7 @@ impl Checker {
         names.extend(self.lib.samplers.keys().map(|k| format!("sampler:{k}")));
         let near = close(s, &names);
         bail!(
-            "no sound '{s}'.{} Sounds: {}. list_sounds says what each is",
+            "no sound '{s}'.{} Sounds: {}. list_sounds says what each is; search_sounds finds more in the shared library (lib:<name>)",
             if near.is_empty() { String::new() } else { format!(" Close: {}.", near.join(", ")) },
             names.join(", ")
         )
@@ -200,6 +212,9 @@ impl Checker {
         }
         if sound.starts_with(inst::faust::PREFIX) {
             return None;
+        }
+        if song::library::is_lib(sound) {
+            return song::library::controls(sound).ok();
         }
         inst::load(sound).ok().map(|i| i.controls())
     }
@@ -223,6 +238,9 @@ impl Checker {
             bail!("a file is missing its path");
         }
         let p = resolve_file(Some(&self.dir), f);
+        if !p.is_file() && f.starts_with(song::library::STORE) {
+            bail!("'{f}' is not in the sound library's store ({}), so it plays nothing. Bring the file in again by its path", p.display());
+        }
         if !p.is_file() {
             bail!("file '{f}' is not there ({}). Paths are absolute or from the project folder", p.display());
         }
@@ -290,6 +308,9 @@ impl Checker {
         let ok = if p == "level" || p == "pan" {
             if p == "pan" && vals.iter().any(|x| !(-1.0..=1.0).contains(x)) {
                 bail!("{owner}: pan runs from -1 (left) to 1 (right)");
+            }
+            if p == "level" && vals.iter().any(|x| !(-96.0..=24.0).contains(x)) {
+                bail!("{owner}: a level curve is dB up or down from the track's own level (0 = as set, -6 = 6 dB quieter), from -96 to +24");
             }
             true
         } else if let Some(b) = p.strip_prefix("send:") {

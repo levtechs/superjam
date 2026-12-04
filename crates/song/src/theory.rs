@@ -117,6 +117,17 @@ pub fn parse_chord(s: &str) -> Result<Chord> {
         fifth = Some(8);
     } else if take(&mut rest, "min") || take(&mut rest, "mi") || take(&mut rest, "m") || take(&mut rest, "-") {
         third = Some(3);
+        // A minor chord with a major seventh: DmMaj7, Dmmaj7, DmM7, Dm(maj7), D-Δ7, DminMaj9.
+        let r0 = rest;
+        take(&mut rest, "(");
+        if take(&mut rest, "maj") || take(&mut rest, "Maj") || take(&mut rest, "ma") || take(&mut rest, "M") || take(&mut rest, "Δ") {
+            maj = true;
+            if rest.is_empty() || rest == ")" {
+                ext.push(11);
+            }
+        } else {
+            rest = r0;
+        }
     }
     let seventh = if maj { 11 } else { 10 };
     while !rest.is_empty() {
@@ -158,7 +169,7 @@ pub fn parse_chord(s: &str) -> Result<Chord> {
             ext.extend([10, 13, 15]);
         } else if take(&mut rest, "(") || take(&mut rest, ")") || take(&mut rest, ",") {
         } else {
-            bail!("'{s}': cannot read '{rest}'. Write chords like C, Am, F#m7, Bb7, Cmaj7, Dm9, G/B, Csus4, Edim, E5, C6, Cadd9, Bm7b5");
+            bail!("'{s}': cannot read '{rest}'. Write chords like C, Am, F#m7, Bb7, Cmaj7, Dm9, DmMaj7, G/B, Csus4, Edim, E5, C6, Cadd9, Bm7b5");
         }
     }
     let mut ivals = vec![0u8];
@@ -457,6 +468,12 @@ mod tests {
         assert_eq!(parse_chord("E5").unwrap().ivals, vec![0, 7]);
         assert_eq!(parse_chord("G/B").unwrap().bass, 11);
         assert_eq!(parse_chord("Bm7b5").unwrap().ivals, vec![0, 3, 6, 10]);
+        for c in ["DmMaj7", "Dmmaj7", "DmM7", "Dm(maj7)", "D-Δ7", "DmΔ7", "DminMaj7", "Dm(Maj7)", "DmΔ"] {
+            assert_eq!(parse_chord(c).unwrap().ivals, vec![0, 3, 7, 11], "{c}");
+        }
+        assert_eq!(parse_chord("CmMaj9").unwrap().ivals, vec![0, 3, 7, 11, 14]);
+        assert_eq!(parse_chord("Cm(add9)").unwrap().ivals, vec![0, 3, 7, 14]);
+        assert_eq!(parse_chord("Cm7").unwrap().ivals, vec![0, 3, 7, 10]);
         assert_eq!(parse_chord("Dsus4").unwrap().ivals, vec![0, 5, 7]);
         assert!(parse_chord("H7").is_err());
         assert_eq!(guitar_voicing(&parse_chord("E").unwrap()), vec![40, 47, 52, 56, 59, 64]);

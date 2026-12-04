@@ -16,6 +16,7 @@ const HELP: &str = "sj: SuperJam's agent side
   sj path                                 print the session folder
   sj run SCRIPT.py [ARGS...]              run a song script that uses the `superjam` Python package on the session
           --python PY                     the Python to use (default $SJ_PYTHON, else python3)
+          --dry                           a test run: changes are checked and summed up, nothing is saved (or SJ_DRY=1)
   sj package                              print the folder holding the `superjam` Python package (for PYTHONPATH)
   sj check                                say whether everything SuperJam needs is on this computer
 
@@ -145,6 +146,10 @@ fn main() -> Result<()> {
             say!("{}", package_dir().display());
             Ok(())
         }
+        "library" => {
+            say!("{}", sj::library_tools::cli(&args[1..])?);
+            Ok(())
+        }
         "run" => {
             // A song script: the `superjam` package on PYTHONPATH, this program as SJ_BIN, the session as SJ_SESSION.
             let mut rest: Vec<String> = args[1..].to_vec();
@@ -156,6 +161,14 @@ fn main() -> Result<()> {
                 python = rest.remove(i + 1);
                 rest.remove(i);
             }
+            // --dry: a test run. The script reads the song and every change is checked, but nothing is saved.
+            let dry = match rest.iter().position(|a| a == "--dry") {
+                Some(i) => {
+                    rest.remove(i);
+                    true
+                }
+                None => std::env::var("SJ_DRY").map(|v| v == "1").unwrap_or(false),
+            };
             if rest.is_empty() {
                 bail!("which script? `sj run song.py` (it starts with `import superjam as sj`)");
             }
@@ -170,7 +183,10 @@ fn main() -> Result<()> {
                 .env("PYTHONPATH", path)
                 .env("SJ_SESSION", &session.dir)
                 .env("SJ_BIN", std::env::current_exe()?)
-                .env_remove("SJ_DRY");
+                .env("SJ_DRY", if dry { "1" } else { "0" });
+            if dry {
+                eprintln!("(test run: the song is read and every change is checked, but nothing is saved)");
+            }
             if let Some(w) = &who {
                 cmd.env("SJ_AS", w);
             }

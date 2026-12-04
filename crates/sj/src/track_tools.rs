@@ -73,8 +73,8 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "apply_song_change",
-            description: "Applies a whole change written by a script (the `superjam` Python package writes it; format in the guide topic Tracks): song facts, sections, library kits and samplers, buses and tracks with their clips and curves per section. Only what it names changes; a (track, section) under parts or curves becomes exactly the list given. Everything is checked before anything is written; one change is one draft version. Answers per track and section, with warnings. What the person edited themselves stays theirs: the answer lists what it kept instead of your version (`over` replaces it, only when they ask).",
-            schema: schema(json!({"change": {"type": "object", "description": "The change object."}, "file": {"type": "string", "description": "Or a path to a JSON file holding it."}, "over": {"type": "array", "items": {"type": "string"}, "description": "Paths the person edited that you replace anyway, because they asked you to (e.g. \"track:Kick/drop-1\", \"track:Kick.level_db\", \"section:a.chords\", or \"all\"). Every song tool takes it."}}), &[]),
+            description: "Applies a whole change written by a script (the `superjam` Python package writes it; format in the guide topic Tracks): song facts, sections, library kits and samplers, buses and tracks with their clips and curves per section. Only what it names changes; a (track, section) under parts or curves becomes exactly the list given. Everything is checked before anything is written; one change is one draft version (`dry`: a test run that saves nothing). Answers per track and section, with warnings. What the person edited themselves stays theirs: the answer lists what it kept instead of your version (`over` replaces it, only when they ask).",
+            schema: schema(json!({"change": {"type": "object", "description": "The change object."}, "file": {"type": "string", "description": "Or a path to a JSON file holding it."}, "over": {"type": "array", "items": {"type": "string"}, "description": "Paths the person edited that you replace anyway, because they asked you to (e.g. \"track:Kick/drop-1\", \"track:Kick.level_db\", \"section:a.chords\", or \"all\"). Every song tool takes it."}, "dry": {"type": "boolean", "description": "A test run: check everything and say what would change, but save nothing (`sj run --dry`)."}}), &[]),
         },
         ToolDef { name: "add_track", description: "Adds an empty free track. Fill it with set_clip, or many at once with apply_song_change.", schema: schema(add_props, &["name"]) },
         ToolDef { name: "set_track", description: "Changes a track's settings; only what you give changes.", schema: schema(set_props, &["track"]) },
@@ -90,7 +90,7 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef { name: "remove_clip", description: "Removes one clip from a track's section.", schema: schema(json!({"track": track.clone(), "section": sec.clone(), "clip": {"type": "string"}}), &["track", "section", "clip"]) },
         ToolDef {
             name: "set_curve",
-            description: "Moves one setting over a section: param level (dB), pan, send:<bus> (dB), fx:<block> (its slider: 0-1, or -1 to 1 for a two-way block), fx:<block>.<option> or sound:<control> (sound:pitch, semitones -48 to 48, bends any synth). A section without a curve for a param plays the track's own setting. points: [[tick, value], [tick, value, \"step\"|\"lin\"|\"exp\"], ...]; [] removes the curve. lfos: wobbles in time with the song, [{\"from\": tick, \"to\": tick, \"every\": ticks a cycle (480 = 1/8), \"shape\": \"sine\"|\"tri\"|\"saw\"|\"ramp\"|\"square\", \"lo\", \"hi\", \"phase\": 0-1}]; inside one it wins over the points.",
+            description: "Moves one setting over a section: param level (dB up or down from the track's own level: 0 = as set, -3 = 3 dB quieter), pan, send:<bus> (dB), fx:<block> (its slider: 0-1, or -1 to 1 for a two-way block), fx:<block>.<option> or sound:<control> (sound:pitch, semitones -48 to 48, bends any synth). A section without a curve for a param plays the track's own setting. points: [[tick, value], [tick, value, \"step\"|\"lin\"|\"exp\"], ...]; [] removes the curve. lfos: wobbles in time with the song, [{\"from\": tick, \"to\": tick, \"every\": ticks a cycle (480 = 1/8), \"shape\": \"sine\"|\"tri\"|\"saw\"|\"ramp\"|\"square\", \"lo\", \"hi\", \"phase\": 0-1}]; inside one it wins over the points.",
             schema: schema(json!({"track": track, "bus": {"type": "string"}, "section": sec, "param": {"type": "string"}, "points": {"type": "array"}, "lfos": {"type": "array"}}), &["section", "param", "points"]),
         },
         ToolDef { name: "add_bus", description: "Adds a bus: a group tracks play into (out) or a return they send to (sends), with its own blocks.", schema: schema(bus_props.clone(), &["name"]) },
@@ -98,12 +98,12 @@ pub fn defs() -> Vec<ToolDef> {
         ToolDef { name: "remove_bus", description: "Removes a bus. Tracks that played into it play to master; sends to it go.", schema: schema(json!({"name": {"type": "string"}}), &["name"]) },
         ToolDef {
             name: "add_kit",
-            description: "Adds or replaces a kit in the project's library: named rows, each one sound played as recorded. rows: {\"kick\": {\"file\": \"sounds/kick.wav\", \"gain_db\": -2, \"alt\": [round robins], \"start_s\", \"len_s\", \"pan\", \"semitones\", \"choke\": \"hat\", \"vel_amount\"}}. Or folder: a folder of sounds (a downloaded kit), one row per file named from the file name (\"Kick 01.wav\" -> kick-01); rows given as well change those rows. MP3, M4A, AIFF, FLAC and CAF files become WAVs in the project's sounds folder. A track plays it as kit:<id>. Not a draft: using it is.",
+            description: "Adds or replaces a kit in the project's library: named rows, each one sound played as recorded. rows: {\"kick\": {\"file\": \"/path/to/kick.wav\", \"gain_db\": -2, \"alt\": [round robins], \"start_s\", \"len_s\", \"pan\", \"semitones\", \"choke\": \"hat\", \"vel_amount\"}}. Or folder: a folder of sounds (a downloaded kit), one row per file named from the file name (\"Kick 01.wav\" -> kick-01); rows given as well change those rows. Files go once into the shared sound library's store (FLAC; MP3, M4A, AIFF and CAF are converted) and the kit names them store:<hash>.flac; the project holds no copies. A track plays it as kit:<id>. Not a draft: using it is.",
             schema: schema(json!({"id": {"type": "string"}, "rows": {"type": "object"}, "folder": {"type": "string", "description": "A folder of sound files: one row per file."}}), &["id"]),
         },
         ToolDef {
             name: "add_sampler",
-            description: "Adds or replaces a sampler: zones of keys, each a recording moved in pitch from its root. zones: [{\"file\", \"root\": 60, \"lo\", \"hi\", \"vel_lo\", \"vel_hi\", \"gain_db\", \"start_s\", \"len_s\"}]. Or sfz: an SFZ file (a downloaded instrument; its regions become zones), or folder: sound files named by their note (C4.wav, \"Piano A#3 v80.wav\" with v80 a velocity layer, 60.wav), each covering the keys halfway to its neighbours. Non-WAV files become WAVs in the project's sounds folder. A track plays it as sampler:<id>.",
+            description: "Adds or replaces a sampler: zones of keys, each a recording moved in pitch from its root. zones: [{\"file\", \"root\": 60, \"lo\", \"hi\", \"vel_lo\", \"vel_hi\", \"gain_db\", \"start_s\", \"len_s\"}]. Or sfz: an SFZ file (a downloaded instrument; its regions become zones), or folder: sound files named by their note (C4.wav, \"Piano A#3 v80.wav\" with v80 a velocity layer, 60.wav), each covering the keys halfway to its neighbours. Files go once into the shared sound library's store (store:<hash>.flac), not into the project. A track plays it as sampler:<id>.",
             schema: schema(json!({"id": {"type": "string"}, "zones": {"type": "array"}, "sfz": {"type": "string", "description": "Path of an .sfz file."}, "folder": {"type": "string", "description": "A folder of sounds named by note."}, "release_s": {"type": "number"}, "attack_s": {"type": "number"}, "oneshot": {"type": "boolean"}}), &["id"]),
         },
         ToolDef {
@@ -191,7 +191,7 @@ fn overlay<T: Serialize + DeserializeOwned>(base: &T, a: &Value, keys: &[&str], 
 }
 
 pub fn blank_song() -> Song {
-    Song { title: "Untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default() }
+    Song { title: "Untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default(), format: song::model::FORMAT }
 }
 
 pub fn track_idx(song: &Song, key: &str) -> Result<usize> {
@@ -262,12 +262,18 @@ fn undoes_get(dir: &Path, rev: u64) -> Vec<String> {
 
 /// Checks and saves a changed song as one version; answers with what changed per track and section.
 pub fn save_change(ctx: &Ctx, old: &Song, song: Song, chk: &mut Checker, note: &str, text: String) -> Result<Out> {
+    let mut song = song;
+    let pins = crate::library_tools::pin(Some(old), &mut song);
     let t = touched(old, &song);
     chk.check_song(&song, Some(&t))?;
     song.check()?;
     let saved = store::save(&ctx.session.dir, song, note)?;
+    crate::library_tools::mark(&ctx.session.dir, &saved);
     let lines = track_review::summary(old, &saved);
     let mut text = text;
+    for p in &pins {
+        text.push_str(&format!("\n{p}"));
+    }
     if !lines.is_empty() && lines.len() <= 12 {
         text.push_str(&format!("\n{}", lines.join("\n")));
     } else if !lines.is_empty() {
@@ -528,7 +534,7 @@ pub fn unhook_bus(song: &mut Song, name: &str) -> Vec<String> {
     moved
 }
 
-/// "Also: converted x.mp3 (sounds/x-1234abcd.flac)." for an answer, or nothing.
+/// "Also: converted x.mp3 to FLAC." for an answer, or nothing.
 fn conv_note(done: &[String]) -> String {
     if done.is_empty() { String::new() } else { format!(" Also: {}.", done.join("; ")) }
 }
@@ -707,7 +713,11 @@ fn list_sounds(ctx: &Ctx) -> Result<Out> {
         text.push_str(&format!("  {}{}: {}\n", k["sound"].as_str().unwrap_or(""), if k["builtin"] == true { "" } else { " (this project)" }, rows.join(", ")));
     }
     text.push_str(&format!("Samplers: {}", if samplers.is_empty() { "none yet (add_sampler)".to_string() } else { samplers.iter().map(|s| s["sound"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join(", ") }));
-    Ok(Out { text, data: Some(json!({"instruments": inst, "kits": kits, "samplers": samplers})), ..Default::default() })
+    let shared = crate::library_tools::list_line();
+    if let Some(l) = &shared {
+        text.push_str(&format!("\n{l}"));
+    }
+    Ok(Out { text, data: Some(json!({"instruments": inst, "kits": kits, "samplers": samplers, "library": shared})), ..Default::default() })
 }
 
 fn get_tracks(ctx: &Ctx, a: &Value, who: &str) -> Result<Out> {

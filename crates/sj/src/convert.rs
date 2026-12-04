@@ -1,14 +1,15 @@
-//! Sounds that are not WAV or FLAC files: turned into 24-bit sounds in the project's `sounds` folder (with
-//! macOS `afconvert`) when a change, a clip, a kit or a sampler names them. The project keeps its sounds as
-//! FLAC, each checked against the WAV it came from (`sounds_to_flac` converts an older project's). Also: kits and samplers made from a folder
-//! of files or an SFZ file someone downloaded. Every sound file from outside the project is copied into `sounds`
-//! (a clone on APFS), so the project stands on its own when an agent deletes its work folder or the person moves it.
+//! Sound files a change, a clip, a kit or a sampler names: each file from outside the project goes once into the
+//! shared library's store (`store:<hash>.flac`, a clone on APFS, FLAC when that keeps every sample), so the
+//! project holds notes and settings, not copies, and still plays when an agent deletes its work folder. Other kinds
+//! (MP3, M4A, AIFF, CAF) are turned into 24-bit sound with macOS `afconvert` first. Files inside the project
+//! (recorded takes) stay there. Older projects keep their `sounds/` folder as FLAC (`sounds_to_flac`) until
+//! `sj library adopt` moves it into the store. Also: kits and samplers made from a folder of files or an SFZ file.
 
 use anyhow::{Context, Result, anyhow, bail};
 use song::tracks::{Clip, KitDef, KitRow, Library, SamplerDef, Zone, resolve_file};
 use song::Song;
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
+
 use std::path::{Path, PathBuf};
 
 /// Kinds of audio file `afconvert` turns into WAV.
@@ -24,125 +25,125 @@ pub fn is_audio(p: &Path) -> bool {
     e == "wav" || OTHER.contains(&e.as_str())
 }
 
-/// Turns the non-WAV files it is shown into WAVs, once per source file and change of it.
+/// Brings the sound files it is shown into the library's store (`store:<hash>.flac`), converting other kinds
+/// first. Files inside the project (recorded takes) stay where they are.
 pub struct Conv {
     dir: PathBuf,
-    /// "converted x.mp3 to WAV", one per file converted now.
+    /// "converted x.mp3 to FLAC", one per file converted now.
     pub done: Vec<String>,
-    /// How many files from outside the project were copied in now.
+    /// How many files the store gained now (a file it had already is not counted).
     pub copied: usize,
+    index: song::library::StoreIndex,
+    dirty: bool,
 }
 
 impl Conv {
     pub fn new(dir: &Path) -> Self {
-        Conv { dir: dir.to_path_buf(), done: vec![], copied: 0 }
+        Conv { dir: dir.to_path_buf(), done: vec![], copied: 0, index: song::library::StoreIndex::load(&song::library::root()), dirty: false }
     }
 
-    /// What to tell: the conversions, then one line for the copies.
+    /// What to tell: the conversions, then one line for the files stored.
     pub fn lines(&self) -> Vec<String> {
         let mut l = self.done.clone();
         match self.copied {
             0 => {}
-            1 => l.push("copied 1 sound file into the project".into()),
-            n => l.push(format!("copied {n} sound files into the project")),
+            1 => l.push("put 1 sound file in the shared sound library (the project names it, it holds no copy)".into()),
+            n => l.push(format!("put {n} sound files in the shared sound library (the project names them, it holds no copies)")),
         }
         l
     }
 
-    /// A WAV from outside the project: copied to "sounds/<name>-<key>.wav", the key from its path, size and time,
-    /// so an unchanged file is copied once and a changed one gets a copy of its own.
-    fn copy_in(&mut self, src: &Path, f: &mut String) -> Result<()> {
-        // Already in the project: kept where it is, named from the project folder.
-        if let (Ok(s), Ok(d)) = (src.canonicalize(), self.dir.canonicalize()) {
-            if let Ok(rel) = s.strip_prefix(&d) {
-                *f = rel.to_string_lossy().into_owned();
-                return Ok(());
-            }
+    /// Writes down what was stored, so the next time is quick. Also done when the Conv goes.
+    pub fn save_index(&mut self) {
+        if self.dirty && self.index.merge_save(&song::library::root()).is_ok() {
+            self.dirty = false;
         }
-        let meta = std::fs::metadata(src).context("cannot read the sound file")?;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        src.hash(&mut h);
-        meta.len().hash(&mut h);
-        meta.modified().ok().hash(&mut h);
-        let rel = format!("sounds/{}-{:08x}.{}", safe_stem(src), h.finish() as u32, ext(src));
-        if let Some(flac) = self.as_flac(&rel) {
-            *f = flac;
-            return Ok(());
-        }
-        let out = self.dir.join(&rel);
-        if !out.is_file() {
-            std::fs::create_dir_all(self.dir.join("sounds")).context("cannot make the project's sounds folder")?;
-            let tmp = out.with_extension("part");
-            std::fs::copy(src, &tmp).map_err(|e| anyhow!("could not copy {} into the project ({e})", src.display()))?;
-            std::fs::rename(&tmp, &out).context("cannot put the copied sound in place")?;
-            self.copied += 1;
-        }
-        *f = self.store_flac(rel);
-        Ok(())
     }
 
-    /// The FLAC a WAV named `rel` was stored as, if there is one.
-    fn as_flac(&self, rel: &str) -> Option<String> {
-        let flac = Path::new(rel).with_extension("flac");
-        (ext(Path::new(rel)) == "wav" && self.dir.join(&flac).is_file()).then(|| flac.to_string_lossy().into_owned())
-    }
-
-    /// Stores the project WAV `rel` as FLAC when it converts exactly; returns the name to use.
-    fn store_flac(&self, rel: String) -> String {
-        let wav = self.dir.join(&rel);
-        if ext(&wav) != "wav" || std::env::var_os("SJ_KEEP_WAV").is_some() {
-            return rel;
+    /// The store name for `src` (a WAV, FLAC or other kind): FLAC when that keeps every sample, else the WAV.
+    pub fn store(&mut self, src: &Path) -> Result<String> {
+        let root = song::library::root();
+        let store = root.join("store");
+        let key = song::library::source_key(src);
+        if let Some(k) = &key
+            && let Some(n) = self.index.sources.get(k)
+            && store.join(n).is_file()
+        {
+            return Ok(n.clone());
         }
-        let flac = wav.with_extension("flac");
-        if wav_to_flac(&wav, &flac).is_ok() {
-            let _ = std::fs::remove_file(&wav);
-            return Path::new(&rel).with_extension("flac").to_string_lossy().into_owned();
-        }
-        rel
-    }
-
-    /// Points `f` at a sound the project keeps: unchanged for a missing file (the checks say so), else a copy
-    /// in "sounds/" ("<name>-<key>.flac", or .wav when it would not convert exactly).
-    pub fn file(&mut self, f: &mut String) -> Result<()> {
-        let src = resolve_file(Some(&self.dir), f);
-        if !src.is_file() {
-            return Ok(());
-        }
-        // WAV and FLAC are read as they are (FLAC is how a project keeps its sounds).
-        if !OTHER.contains(&ext(&src).as_str()) || ext(&src) == "flac" {
-            return self.copy_in(&src, f);
-        }
-        let mtime = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        src.hash(&mut h);
-        mtime.hash(&mut h);
-        let rel = format!("sounds/{}-{:08x}.wav", safe_stem(&src), h.finish() as u32);
-        if let Some(flac) = self.as_flac(&rel) {
-            *f = flac;
-            return Ok(());
-        }
-        let out = self.dir.join(&rel);
-        let name = src.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-        if !out.is_file() {
-            std::fs::create_dir_all(self.dir.join("sounds")).context("cannot make the project's sounds folder")?;
-            let tmp = out.with_extension("part.wav");
-            let res = std::process::Command::new("/usr/bin/afconvert").arg("-f").arg("WAVE").arg("-d").arg("LEI24").arg(&src).arg(&tmp).output();
-            let ok = match &res {
-                Ok(o) if o.status.success() && tmp.is_file() => true,
-                _ => false,
-            };
-            if !ok {
-                let _ = std::fs::remove_file(&tmp);
+        std::fs::create_dir_all(&store).context("cannot make the sound library's store")?;
+        let label = src.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let seq = self.done.len() + self.copied + self.index.sources.len();
+        let tmp = |e: &str| store.join(format!(".in-{}-{seq}.{e}", std::process::id()));
+        let mut wav = src.to_path_buf();
+        let mut made = vec![];
+        let e = ext(src);
+        if OTHER.contains(&e.as_str()) && e != "flac" {
+            let out = tmp("wav");
+            let res = std::process::Command::new("/usr/bin/afconvert").arg("-f").arg("WAVE").arg("-d").arg("LEI24").arg(src).arg(&out).output();
+            if !matches!(&res, Ok(o) if o.status.success() && out.is_file()) {
+                let _ = std::fs::remove_file(&out);
                 let why = match res {
                     Ok(o) => String::from_utf8_lossy(&o.stderr).trim().lines().last().unwrap_or("").to_string(),
                     Err(e) => e.to_string(),
                 };
-                bail!("could not turn {name} into a WAV{}. Convert it yourself (afconvert -f WAVE -d LEI24 IN OUT.wav) or give a WAV", if why.is_empty() { String::new() } else { format!(" ({why})") });
+                bail!("could not turn {label} into a WAV{}. Convert it yourself (afconvert -f WAVE -d LEI24 IN OUT.wav) or give a WAV", if why.is_empty() { String::new() } else { format!(" ({why})") });
             }
-            std::fs::rename(&tmp, &out).context("cannot put the converted WAV in place")?;
-            self.done.push(format!("converted {name} ({})", rel.replace(".wav", ".flac")));
+            self.done.push(format!("converted {label} to FLAC"));
+            made.push(out.clone());
+            wav = out;
         }
-        *f = self.store_flac(rel);
+        let keep = if ext(&wav) == "wav" && std::env::var_os("SJ_KEEP_WAV").is_none() {
+            let f = tmp("flac");
+            if wav_to_flac(&wav, &f).is_ok() {
+                made.push(f.clone());
+                f
+            } else {
+                wav.clone()
+            }
+        } else {
+            wav.clone()
+        };
+        let name = song::library::hash_name(&keep)?;
+        let had = store.join(&name).is_file();
+        let res = song::library::store_file(&root, &keep);
+        for m in made {
+            let _ = std::fs::remove_file(m);
+        }
+        let name = res?;
+        if !had {
+            self.copied += 1;
+        }
+        if let Some(k) = key {
+            self.index.sources.insert(k, name.clone());
+        }
+        self.index.names.entry(name.clone()).or_insert(label);
+        self.dirty = true;
+        Ok(name)
+    }
+
+    /// Points `f` at a sound: a file inside the project stays named from the project folder (a recorded take); one
+    /// from outside goes into the library's store and becomes "store:<hash>.flac". A missing file is left as it is
+    /// (the checks say so).
+    pub fn file(&mut self, f: &mut String) -> Result<()> {
+        if f.starts_with(song::library::STORE) {
+            return Ok(());
+        }
+        let src = resolve_file(Some(&self.dir), f);
+        if !src.is_file() {
+            return Ok(());
+        }
+        if src.starts_with(song::library::store_dir()) {
+            *f = format!("{}{}", song::library::STORE, src.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+            return Ok(());
+        }
+        if let (Ok(s), Ok(d)) = (src.canonicalize(), self.dir.canonicalize())
+            && let Ok(rel) = s.strip_prefix(&d)
+        {
+            *f = rel.to_string_lossy().into_owned();
+            return Ok(());
+        }
+        *f = format!("{}{}", song::library::STORE, self.store(&src)?);
         Ok(())
     }
 
@@ -193,6 +194,12 @@ impl Conv {
                 errs.push(e.to_string());
             }
         }
+    }
+}
+
+impl Drop for Conv {
+    fn drop(&mut self) {
+        self.save_index();
     }
 }
 
@@ -404,10 +411,6 @@ pub fn sounds_to_flac_in_background(project: &Path) {
             RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(h);
         }
     }
-}
-
-fn safe_stem(p: &Path) -> String {
-    p.file_stem().and_then(|s| s.to_str()).unwrap_or("sound").chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
 }
 
 /// A note in a file name: "C4", "A#3", "Db2", "c-1" (as a word of its own), else a MIDI number word (0-127).

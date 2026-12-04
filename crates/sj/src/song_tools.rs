@@ -411,7 +411,7 @@ fn need(ctx: &Ctx) -> Result<Song> {
 }
 
 fn new_song() -> Song {
-    Song { title: "Untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default() }
+    Song { title: "Untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: "ring".into(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default(), format: song::model::FORMAT }
 }
 
 fn sec_mut<'a>(song: &'a mut Song, id: &str) -> Result<&'a mut Section> {
@@ -2221,6 +2221,7 @@ fn events(ctx: &mut Ctx, a: &Value) -> Result<Out> {
             let dir = ctx.session.dir.clone();
             let text = song::store::read_version_text(&dir, rev).with_context(|| format!("no song version {rev}"))?;
             let mut s: song::Song = serde_json::from_str(&text)?;
+            s.upgrade();
             s.dir = Some(dir);
             s.fill_played_bpm();
             s
@@ -2502,7 +2503,27 @@ pub fn render_with_tracks(ctx: &Ctx, song: &Song, setup: &render::mix::Setup) ->
 pub fn render_with_tracks_each(ctx: &Ctx, song: &Song, setup: &render::mix::Setup, each: Option<song::track_render::Each>, each_bus: Option<song::track_render::EachBus>) -> Result<song::SongRender> {
     let dir = ctx.session.dir.clone();
     let resolve = move |id: &str| track_block(&dir, id);
-    song::render::render_song_each(song, setup, Some(&resolve), each, each_bus)
+    let r = song::render::render_song_each(song, setup, Some(&resolve), each, each_bus)?;
+    // Kept so that the window, opening this song next, can play it at once while it makes the tracks.
+    if let Ok(st) = ctx.session.load() {
+        let k = song::saved_mix::key(song, setup, &mix_extra(&st));
+        if !song::saved_mix::exists(&ctx.session.dir, &[song::saved_mix::Kind::Song], k) {
+            let _ = song::saved_mix::save(&ctx.session.dir, song::saved_mix::Kind::Song, k, RATE, &r.audio);
+        }
+    }
+    Ok(r)
+}
+
+/// What besides the song and the mixer setup a saved mix is made from: the blocks in each chain and their
+/// versions. The window keys its saved mixes the same way.
+pub fn mix_extra(st: &crate::session::State) -> String {
+    let mut k = String::new();
+    for (t, slots) in &st.chains {
+        for s in slots {
+            k.push_str(&format!("|{t}:{}@{}", s.block, s.version));
+        }
+    }
+    k
 }
 
 /// The song's own tracks as measured in a render: each one's peak and loudness in every section it sounds in.

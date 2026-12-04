@@ -71,7 +71,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "create_block",
-            description: "Makes a new effect and puts it in a chain as a draft the human hears at once. Give a Faust program in `code` and a `manifest`, or name a `recipe` (with optional manifest fields to override, such as target or name). The program is compiled and run at every quarter of the slider on the real loop; it is only installed when the checks pass. Returns the measured table, warnings and a before/after picture.",
+            description: "Makes a new effect and puts it where `manifest.target` says, as a draft the human hears at once. Put it on the track or group you want to change: target a song track by name (\"Piano\"), a bus (\"Room\") or master; it is checked on that track's own sound (the looping section if it plays there, else its first section) and added last to its fx as a song draft (keep_draft keeps it; set_track/set_bus fx or the curve fx:<id> move its slider). Band targets (kick .. voice, drums) are the band parts' chains, refused when that part plays nothing in the song. Give a Faust program in `code` and a `manifest`, or name a `recipe` (with optional manifest fields to override, such as target or name). The program is compiled and run at every quarter of the slider; it is only installed when the checks pass. Returns the measured table, warnings and a before/after picture.",
             schema: schema(
                 json!({
                     "code": {"type": "string", "description": "The Faust program."},
@@ -161,6 +161,7 @@ pub fn defs() -> Vec<ToolDef> {
     defs.extend(crate::lineup_tool::defs());
     defs.extend(crate::track_measure::defs());
     defs.extend(crate::parity_tools::defs());
+    defs.extend(crate::library_tools::defs());
     defs.extend(crate::band_lane_tools::defs());
     defs.extend(crate::jam_tools::defs());
     defs.extend(crate::tone_tools::defs());
@@ -383,6 +384,7 @@ fn dispatch(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
         other if crate::lineup_tool::has(other) => crate::lineup_tool::call_by(ctx, a, who),
         other if crate::track_measure::has(other) => crate::track_measure::call(ctx, a),
         other if crate::parity_tools::has(other) => crate::parity_tools::call_by(ctx, other, a, who),
+        other if crate::library_tools::has(other) => crate::library_tools::call_by(ctx, other, a, who),
         other if crate::band_lane_tools::has(other) => crate::band_lane_tools::call_by(ctx, other, a, who),
         other if crate::jam_tools::has(other) => crate::jam_tools::call(ctx, other, a),
         other if crate::tone_tools::has(other) => crate::tone_tools::call(ctx, other, a),
@@ -864,16 +866,47 @@ fn stand_in(target: &str) -> Result<Option<(Stem, bool)>> {
 fn build(ctx: &mut Ctx, st: &State, mut manifest: Manifest, code: &str, version: u32, place: Place, who: &str, tool: &str) -> Result<Out> {
     let t0 = Instant::now();
     let id = manifest.id.clone();
+    if id.is_empty() || slug(&id) != id {
+        bail!("the id '{id}' must be lower case letters, digits and dashes, for example \"kick-punch\"");
+    }
+    // A track or bus of the song, or one of the band's chains.
+    let song = song::store::load(&ctx.session.dir).ok().flatten();
+    let in_chain = matches!(place, Place::Existing(_)) && st.find(&id).is_some();
+    let spot = match &song {
+        Some(sg) if !in_chain && (!sg.tracks.is_empty() || !sg.buses.is_empty()) => {
+            let band = is_target(&manifest.target);
+            let plays = band && crate::block_spot::band_plays(sg, &manifest.target);
+            match crate::block_spot::find(sg, &manifest.target) {
+                // A track named like a band lane ("Bass") wins when that lane plays nothing.
+                Some(x) if !band || !plays => Some(x),
+                _ if band && !plays && !sg.tracks.is_empty() && who != "human" => bail!("{}", crate::block_spot::silent_lane(sg, &manifest.target)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if spot.is_none() && !is_target(&manifest.target) {
+        let names: Vec<String> = song.as_ref().map(|sg| sg.tracks.iter().map(|t| t.name.clone()).chain(sg.buses.iter().map(|b| b.name.clone())).collect()).unwrap_or_default();
+        if names.is_empty() {
+            bail!("'{}' is not a target. Targets: {}", manifest.target, TARGETS.join(", "));
+        }
+        bail!("'{}' is not a track, a bus or a target. The song's tracks and buses: {}; or master", manifest.target, names.join(", "));
+    }
+    if let Some(sp) = &spot {
+        manifest.target = sp.name.clone();
+        if matches!(place, Place::New(_)) {
+            if let Some(other) = song.as_ref().and_then(|sg| crate::block_spot::holding(sg, &id)) {
+                bail!("a block with the id '{id}' is already on the {} '{}'. Use revise_block to change it, or choose another id", other.what(), other.name);
+            }
+            if guide::recipe(&id).is_some() {
+                bail!("'{id}' is the name of a ready-made block; give this one its own id (for example \"{}-{id}\"), or put the recipe on the {} as it is with set_{} fx", slug(&sp.name), sp.what(), sp.what());
+            }
+        }
+    }
     let log = |ctx: &Ctx, stage: &str, ok: bool, extra: Value| {
         ctx.session.log(&json!({"t": now_ms() as u64, "tool": tool, "by": who, "block": id, "version": version, "target": manifest.target, "stage": stage, "ok": ok, "ms": t0.elapsed().as_millis() as u64, "extra": extra, "code_bytes": code.len(),
             "recipe": guide::RECIPES.iter().find(|r| r.code.trim() == code.trim()).map(|r| r.id)}));
     };
-    if id.is_empty() || slug(&id) != id {
-        bail!("the id '{id}' must be lower case letters, digits and dashes, for example \"kick-punch\"");
-    }
-    if !is_target(&manifest.target) {
-        bail!("'{}' is not a target. Targets: {}", manifest.target, TARGETS.join(", "));
-    }
     if let Some(i) = &manifest.intent {
         if !METRICS.iter().any(|(n, _)| *n == i.metric) {
             bail!("the intent metric '{}' does not exist. Measurements: {}", i.metric, METRICS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
@@ -916,18 +949,26 @@ fn build(ctx: &mut Ctx, st: &State, mut manifest: Manifest, code: &str, version:
         Place::New(p) => p.map(|p| p.saturating_sub(1).min(chain_len)).unwrap_or(chain_len),
         Place::Existing(i) => *i,
     };
-    let (mut input, mut mono) = input_at(ctx, st, &manifest.target, index)?;
+    let mut measured_in = String::new();
+    let (mut input, mut mono) = match (&spot, &song) {
+        (Some(sp), Some(sg)) => {
+            let (x, sec) = crate::block_spot::audio(&ctx.session.dir, sg, sp, &id, st.loop_cfg.section.as_deref(), RATE, 12.0)?;
+            measured_in = sec;
+            (x, false)
+        }
+        _ => input_at(ctx, st, &manifest.target, index)?,
+    };
     // A sound that does not play in this loop (a guitar amp wanted before any guitar is kept, for
     // live playing) is checked on a stand-in instead of being refused.
     let mut stood_in = false;
-    if render::measure::db(render::measure::rms(&render::measure::mid(&input))) < -75.0 {
+    if spot.is_none() && render::measure::db(render::measure::rms(&render::measure::mid(&input))) < -75.0 {
         if let Some((x, m)) = stand_in(&manifest.target)? {
             input = x;
             mono = m;
             stood_in = true;
         }
     }
-    let rep = render::check::check_block(&def, &input, mono, RATE)?;
+    let rep = render::check::check_block_on(&def, &input, mono, RATE, spot.as_ref().map(|sp| render::check::OnTrack { name: &sp.name, group: sp.bus }))?;
     let mut warns = manifest_warns;
     warns.extend(rep.warns.iter().cloned());
     if stood_in {
@@ -983,6 +1024,10 @@ fn build(ctx: &mut Ctx, st: &State, mut manifest: Manifest, code: &str, version:
         e.name = name.clone();
         e.target = target.clone();
         e.versions = e.versions.max(version);
+        if let Some(sp) = &spot {
+            // On a song's track or bus the block lives in its fx, not in a chain.
+            return Ok(sp.fx.iter().find(|f| f.block == id).and_then(|f| f.slider).unwrap_or(start).clamp(lo, 1.0));
+        }
         let chain = s.chains.entry(target.clone()).or_default();
         match &place {
             Place::New(_) => {
@@ -1001,6 +1046,15 @@ fn build(ctx: &mut Ctx, st: &State, mut manifest: Manifest, code: &str, version:
             }
         }
     })?;
+    if let Some(sp) = &spot {
+        if matches!(place, Place::New(_)) {
+            let (tool, key) = if sp.bus { ("set_bus", "name") } else { ("set_track", "track") };
+            let out = call(ctx, tool, &json!({key: sp.name, "fx": crate::block_spot::fx_with(sp, &id, slider_now)}), Some(who.to_string()));
+            if out.is_error {
+                bail!("the block passed its checks but could not go on the {} '{}': {}", sp.what(), sp.name, out.text);
+            }
+        }
+    }
     log(ctx, "ok", true, json!({"warns": warns, "compile_ms": compile_ms as u64, "check_s": rep.seconds, "checks_passed": rep.passed, "fails": rep.fails}));
     if blind {
         return Ok(Out::ok(format!("Installed \"{name}\" ({id}, version {version}) on {target} as a draft with the slider at {}. It compiled and runs.", pct(slider_now))));
@@ -1018,14 +1072,28 @@ fn build(ctx: &mut Ctx, st: &State, mut manifest: Manifest, code: &str, version:
         pictures.push((format!("{target} before and after {name} at {}, at matched loudness", pct(show)), png));
     }
     let verb = if matches!(place, Place::New(_)) { "Created" } else { "Revised" };
-    let mut text = format!(
-        "{verb} \"{name}\" ({id}, version {version}) on {target}, place {} of its chain, as a draft with the slider at {}. Compiled in {compile_ms} ms, checked in {:.1} s. {}\n\n{}",
-        index + 1,
-        pct(slider_now),
-        rep.seconds,
-        if lenient { "It is safe, but on this sound it does little of what its name says (see Warnings)." } else { "All checks passed." },
-        table(&rep, &manifest)
-    );
+    let verdict = if lenient { "It is safe, but on this sound it does little of what its name says (see Warnings)." } else { "All checks passed." };
+    let mut text = match &spot {
+        Some(sp) => {
+            let (tool, key) = if sp.bus { ("set_bus", "name") } else { ("set_track", "track") };
+            format!(
+                "{verb} \"{name}\" ({id}, version {version}) on the {} '{target}', {}, with the slider at {}; measured on its sound in '{measured_in}'. Compiled in {compile_ms} ms, checked in {:.1} s. {verdict}\n{}\n\n{}",
+                sp.what(),
+                if matches!(place, Place::New(_)) { format!("last in its blocks, as a song change the person keeps or drops (keep_draft)") } else { "where it was".to_string() },
+                pct(slider_now),
+                rep.seconds,
+                format!("Move its slider with {tool} {{\"{key}\": \"{target}\", \"fx\": [... {{\"block\": \"{id}\", \"slider\": 0.7}}]}} (the whole list), or over time with a curve \"fx:{id}\" (set_curve, or curve() in a script). revise_block changes its program."),
+                table(&rep, &manifest)
+            )
+        }
+        None => format!(
+            "{verb} \"{name}\" ({id}, version {version}) on {target}, place {} of its chain, as a draft with the slider at {}. Compiled in {compile_ms} ms, checked in {:.1} s. {verdict}\n\n{}",
+            index + 1,
+            pct(slider_now),
+            rep.seconds,
+            table(&rep, &manifest)
+        ),
+    };
     if let Some(i) = &manifest.intent {
         let vals: Vec<f32> = rep.points.iter().filter_map(|p| p.intent_value).collect();
         if let (Some(a), Some(b)) = (vals.first(), vals.last()) {
@@ -1060,6 +1128,7 @@ fn create(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
         if !had_id && renamed {
             let n = base["name"].as_str().unwrap_or(&rid).to_string();
             let t = base["target"].as_str().unwrap_or("").to_string();
+            let t = slug(&t);
             base["id"] = json!(if slug(&n).starts_with(&t) || t.is_empty() { slug(&n) } else { format!("{t}-{}", slug(&n)) });
         }
         mv = base;
@@ -1091,8 +1160,19 @@ fn create(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
 fn revise(ctx: &mut Ctx, a: &Value, who: &str) -> Result<Out> {
     let id = s(a, "block").ok_or_else(|| anyhow!("give `block`"))?;
     let st = ctx.session.load()?;
-    let (target, index) = st.find(&id).ok_or_else(|| missing(&id))?;
-    let cur = st.chains[&target][index].version;
+    let (target, index, cur) = match st.find(&id) {
+        Some((t, i)) => {
+            let v = st.chains[&t][i].version;
+            (t, i, v)
+        }
+        None => {
+            // A block on one of the song's tracks or buses.
+            let sg = song::store::load(&ctx.session.dir).ok().flatten();
+            let sp = sg.as_ref().and_then(|sg| crate::block_spot::holding(sg, &id)).filter(|_| ctx.session.dir.join("blocks").join(&id).is_dir()).ok_or_else(|| missing(&id))?;
+            let v = st.blocks.get(&id).map(|b| b.versions).filter(|v| *v > 0 && ctx.session.block_dir(&id, *v).is_dir()).ok_or_else(|| missing(&id))?;
+            (sp.name, 0, v)
+        }
+    };
     let dir = ctx.session.block_dir(&id, cur);
     let code = match s(a, "code") {
         Some(c) => c,

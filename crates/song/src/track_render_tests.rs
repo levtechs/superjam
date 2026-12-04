@@ -651,6 +651,31 @@ fn an_lfo_wobbles_a_filter_in_time_with_the_song() {
 }
 
 #[test]
+fn a_level_curve_is_db_from_the_tracks_own_level_and_old_songs_sound_the_same() {
+    let d = tmp("curve-rel");
+    let mut s = song(&d, 1);
+    let mut t = track("t1", "", vec![dc(&d)]);
+    t.level_db = -6.0;
+    t.curves.insert("a".into(), vec![Curve { param: "level".into(), points: vec![Point { at: 0, value: -3.0, shape: Shape::Step }], lfos: vec![] }]);
+    s.tracks.push(t);
+    // -6 for the track, then 3 dB down: -9.
+    let l = mix(&s).stereo.l;
+    assert!((l[100] - 0.5 * db(-9.0)).abs() < 1e-4, "{}", l[100]);
+    // A song written before level curves were relative held the level itself (-9 meant -9): read in, it plays the same.
+    let mut old = s.clone();
+    old.format = 0;
+    old.tracks[0].curves.get_mut("a").unwrap()[0].points[0].value = -9.0;
+    old.upgrade();
+    assert_eq!(old.format, crate::model::FORMAT);
+    assert_eq!(old.tracks[0].curves["a"][0].points[0].value, -3.0);
+    let l = mix(&old).stereo.l;
+    assert!((l[100] - 0.5 * db(-9.0)).abs() < 1e-4, "{}", l[100]);
+    // Reading it again changes nothing more.
+    old.upgrade();
+    assert_eq!(old.tracks[0].curves["a"][0].points[0].value, -3.0);
+}
+
+#[test]
 fn an_lfo_on_level_moves_without_steps() {
     let d = tmp("lfo-level");
     wav(&d.join("tone.wav"), &vec![0.5; 8 * R as usize]);
