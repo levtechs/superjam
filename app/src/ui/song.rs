@@ -50,6 +50,8 @@ pub(super) const RULER_H: f32 = 14.0;
 /// Where a playhead move waits until it has arrived (see `seek_again`).
 const SEEK_WANT: &str = "song-seek-want";
 /// A row's height to start with, and how small and tall Option+swipe makes it.
+/// Which row the Song view last scrolled to for the Editor.
+const SIGHT_KEY: &str = "song-rows-sight";
 pub(super) const ROW_DEFAULT: f32 = 36.0;
 pub(super) const ROW_MIN: f32 = 20.0;
 pub(super) const ROW_MAX: f32 = 120.0;
@@ -246,7 +248,8 @@ impl St {
                 }
             }
         });
-        if let (Some((_, m)), Some((id, k))) = (&main_key, odd_key.first()) {
+        // Not over a song draft he has not kept: the draft card says it as information instead.
+        if let (Some((_, m)), Some((id, k))) = (&main_key, odd_key.first().filter(|_| view.song_draft.is_none())) {
             let name = self.part_name(id);
             let others: Vec<String> = odd_key.iter().skip(1).map(|o| self.part_name(&o.0)).collect();
             let more = match others.len() {
@@ -643,6 +646,28 @@ impl St {
 
     /// The note editor, while its panel is open (a closed one leaves nothing outlined and does not hold
     /// on to Delete).
+    /// The row the open Editor is writing in ("t3", or "band:drums" for the band's drum grid).
+    fn editor_row(&self) -> Option<String> {
+        self.editor_open().map(|e| if e.band_drums { "band:drums".to_string() } else { e.track.clone() })
+    }
+
+    /// Scrolls the Song's rows once, when the Editor opens on a row (or moves to another one), so the row
+    /// being written in is in sight; after that the person scrolls as they like.
+    pub(super) fn keep_in_sight(&self, ui: &mut Ui, rect: egui::Rect, row: &str) {
+        let Some(e) = self.editor_open() else { return };
+        if self.editor_row().as_deref() != Some(row) {
+            return;
+        }
+        // Again when the list's visible height changes: the editor opening below makes it shorter after the
+        // first scroll, which left the row half hidden.
+        let want = format!("{row}@{}@{:.0}", e.section, ui.clip_rect().height());
+        let key = egui::Id::new(SIGHT_KEY);
+        if ui.data(|d| d.get_temp::<String>(key)).as_deref() != Some(want.as_str()) {
+            ui.scroll_to_rect(rect, None);
+            ui.data_mut(|d| d.insert_temp(key, want));
+        }
+    }
+
     pub(super) fn editor_open(&self) -> Option<&super::editor::Editor> {
         self.tracks_ui.editor.as_ref().filter(|_| self.open_tabs.contains(&super::Tab::Editor))
     }
@@ -705,6 +730,9 @@ impl St {
     pub(super) fn song_rows(&mut self, ui: &mut Ui, view: &View, song: &SongView, only: Option<&str>, max_h: f32) {
         self.seek_again(ui.ctx());
         let max_h = if only.is_none() { max_h - self.band_track_offer(ui, view, song) } else { max_h };
+        // No taller than what is in sight: a short panel cuts the list off, and a row "scrolled into sight"
+        // and "+ Track" would then sit below the panel's edge.
+        let max_h = max_h.min(ui.clip_rect().bottom() - ui.cursor().min.y - 2.0);
         let area = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), max_h.max(60.0)));
         let label_w = LABEL_W;
         let (lanes_l, lanes_r) = (area.left() + label_w, area.right() - 2.0);
@@ -773,9 +801,18 @@ impl St {
         let busy = self.busy();
         // "+ Track" stays in sight under the track names, outside the list that scrolls; the list ends at
         // its last track.
-        let foot = 30.0;
-        let left = (max_h - head_h - foot).max(30.0);
-        egui::ScrollArea::vertical().id_salt(("song-rows", only.unwrap_or(""))).auto_shrink([false, true]).max_height(left).show(ui, |ui| {
+        // When the panel is so short that a whole row would not fit above it (the Editor open in a small
+        // window), the rows get that room and "+ Track" waits until there is space.
+        let foot_fits = max_h - head_h - 30.0 >= g.row_h;
+        let foot = if foot_fits { 30.0 } else { 0.0 };
+        let left = (max_h - head_h - foot).max(20.0);
+        if self.editor_open().is_none() {
+            ui.data_mut(|d| d.remove::<String>(egui::Id::new(SIGHT_KEY)));
+        }
+        // A bar that stays drawn (not one that shows only under the pointer), so rows out of sight are
+        // never a surprise.
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        egui::ScrollArea::vertical().id_salt(("song-rows", only.unwrap_or(""))).auto_shrink([false, true]).max_height(left).min_scrolled_height(left.min(64.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             // The band's rows in their usual order; a track made from one of them sits right where it was.
             let tv_now = view.tracks.clone();
@@ -799,10 +836,12 @@ impl St {
         });
         self.row_keys(ui, view);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.add_enabled_ui(!busy, |ui| self.add_track_menu(ui, tv.as_deref(), &hidden));
-        });
+        if foot_fits {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!busy, |ui| self.add_track_menu(ui, tv.as_deref(), &hidden));
+            });
+        }
     }
 
     /// The top of the song's rows: a tab per part (click to put the playhead there, double-click to open it,
@@ -1155,6 +1194,7 @@ impl St {
     fn band_row(&mut self, ui: &mut Ui, view: &View, song: &SongView, i: usize, label: &'static str, sub_lanes: &[&str], g: &super::tracks::Geom, only: Option<&str>) {
         let row_h = g.row_h;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), egui::Sense::hover());
+        self.keep_in_sight(ui, rect, &format!("band:{label}"));
         if !ui.is_rect_visible(rect) {
             return;
         }
@@ -1310,8 +1350,8 @@ impl St {
         let mut act: Option<(&str, serde_json::Value, String, String)> = None;
         let mut menu = |ui: &mut Ui, st: &mut St| {
             ui.label(RichText::new(&title).strong());
-            let make = if label == "voice" { "Make it a track" } else { "Edit notes as a track" };
-            if ui.button(make).on_hover_text(format!("{title} becomes a track playing exactly the same, so you can change every note. Undo turns it back.")).clicked() {
+            let make = if label == "voice" { "Cut and move its takes" } else { "Change its notes" };
+            if ui.button(make).on_hover_text(format!("Opens {title} so you can change every note: it plays exactly the same until you do. Undo turns it back.")).clicked() {
                 act = Some(st.band_to_track_call(view, label));
                 ui.close();
             }
@@ -1462,7 +1502,7 @@ impl St {
         }
     }
 
-    /// One line over the rows: "Turn Drums into a track you can edit note by note?" with one button (made a
+    /// One line over the rows: "Want to change single hits in Drums?" with one button (made a
     /// track, undoable) and "Not now". Returns the height it took.
     fn band_track_offer(&mut self, ui: &mut Ui, view: &View, song: &SongView) -> f32 {
         let key = egui::Id::new(OFFER_KEY);
@@ -1477,8 +1517,11 @@ impl St {
         let mut choice = None;
         egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(egui::Margin::symmetric(8, 4)).corner_radius(4.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Turn {title} into a track you can edit note by note?"));
-                if ui.add_enabled(!self.busy(), egui::Button::new(RichText::new("Make it a track").strong())).clicked() {
+                ui.label(format!("Want to change single hits in {title}?"));
+                if ui.add_enabled(!self.busy(), egui::Button::new(RichText::new("Change its notes").strong()))
+                    .on_hover_text(format!("{title} keeps playing exactly the same, and every hit can be moved, added or taken out. Undo turns it back."))
+                    .clicked()
+                {
                     choice = Some(true);
                 }
                 if ui.button("Not now").clicked() {
@@ -1837,6 +1880,99 @@ pub(crate) fn cap_first(s: &str) -> String {
 }
 
 /// What a part is called on the timeline.
+/// What going back from `now` to the earlier version `then` does, in the person's words, for Undo after
+/// the project was opened again ("Drums became a band row again", "Bass is called Bass again"). Falls
+/// back to the newer version's own note when it reads plainly, else to a general sentence.
+pub(crate) fn undo_words(then: &song::Song, now: &song::Song) -> String {
+    let mut said: Vec<String> = vec![];
+    let lane_title = |s: &song::Song, l: &str| {
+        let n = s.lane_name(l);
+        let mut c = n.chars();
+        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    };
+    // Tracks made or taken out.
+    for t in now.tracks.iter().filter(|t| !then.tracks.iter().any(|o| o.id == t.id)) {
+        match super::tracks::from_lane(t) {
+            Some(l) => said.push(format!("{} became a band row again", lane_title(then, l))),
+            None => said.push(format!("the track {} came out", t.name)),
+        }
+    }
+    for t in then.tracks.iter().filter(|t| !now.tracks.iter().any(|o| o.id == t.id)) {
+        said.push(format!("the track {} came back", t.name));
+    }
+    for t in now.tracks.iter() {
+        if let Some(o) = then.tracks.iter().find(|o| o.id == t.id) {
+            if o.name != t.name {
+                said.push(format!("{} is called {} again", t.name, o.name));
+            } else if o.parts != t.parts {
+                said.push(format!("{}'s notes went back", t.name));
+            } else if o.mute != t.mute || o.solo != t.solo || o.level_db != t.level_db || o.fx != t.fx || o.pan != t.pan {
+                said.push(format!("{} sounds as it did", t.name));
+            }
+        }
+    }
+    // Band rows renamed.
+    for l in song::model::BAND_LANES {
+        if then.lane_name(l) != now.lane_name(l) {
+            said.push(format!("{} is called {} again", lane_title(now, l), lane_title(then, l)));
+        }
+    }
+    // Parts made, taken out, moved.
+    let added: Vec<&String> = now.order.iter().filter(|x| !then.order.contains(x)).collect();
+    let gone: Vec<&String> = then.order.iter().filter(|x| !now.order.contains(x)).collect();
+    for x in &added {
+        said.push(format!("{} came out of the song", crate::builder::part_title(x)));
+    }
+    for x in &gone {
+        said.push(format!("{} is back in the song", crate::builder::part_title(x)));
+    }
+    if said.is_empty() && then.order != now.order {
+        said.push("the parts are back in their old order".into());
+    }
+    if then.key != now.key {
+        said.push(format!("the song is in {} again", then.key));
+    }
+    if said.is_empty() {
+        // A band row's notes or a part's length or tempo: name the part.
+        for sec in &now.sections {
+            let Some(o) = then.sections.iter().find(|o| o.id == sec.id) else { continue };
+            let title = crate::builder::part_title(&sec.id);
+            if o.bars != sec.bars || o.tempo != sec.tempo || o.chords != sec.chords {
+                said.push(format!("{title} is as it was"));
+            } else if o.drums != sec.drums || o.bass != sec.bass || o.parts != sec.parts || o.takes != sec.takes {
+                let lanes: Vec<String> = song::model::BAND_LANES
+                    .iter()
+                    .filter(|l| match **l {
+                        "drums" => o.drums != sec.drums,
+                        "bass" => o.bass != sec.bass,
+                        "voice" => o.takes != sec.takes,
+                        l => o.parts.get(l) != sec.parts.get(l),
+                    })
+                    .map(|l| lane_title(now, l))
+                    .collect();
+                said.push(if lanes.is_empty() { format!("{title} is as it was") } else { format!("{} in {title} went back", lanes.join(" and ")) });
+            }
+        }
+    }
+    if said.is_empty() {
+        let n = now.note.trim();
+        // A note written for people ("Set the song's order"), not one in the file's own words ('drumsin', ids).
+        if !n.is_empty() && !n.contains(" '") && !n.contains('_') && !n.contains(':') && n.len() < 80 {
+            return format!("{} (from before you opened it)", n.trim_end_matches('.'));
+        }
+        return "the last change to the song (from before you opened it)".into();
+    }
+    let more = said.len().saturating_sub(3);
+    said.truncate(3);
+    let mut out = said.join(", ");
+    if more > 0 {
+        out.push_str(&format!(" and {more} more"));
+    }
+    let mut c = out.chars();
+    let out = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+    format!("{out} (from before you opened it)")
+}
+
 pub(crate) fn section_label(view: &View, id: &str) -> String {
     let _ = view;
     crate::builder::part_title(id)
@@ -2205,6 +2341,26 @@ mod tests {
         assert_eq!(short_names("Intro"), v(&["Intro", "Int", "In", "I"]));
         assert_eq!(short_names("Idea A"), v(&["Idea A", "Ide", "Id", "I"]));
         assert_eq!(short_names("Up"), v(&["Up", "U"]));
+    }
+
+    #[test]
+    fn undo_after_reopening_says_what_it_takes_back() {
+        use song::tracks::{Clip, NoteClip, Track};
+        let mut then = song::Song::default();
+        then.order = v(&["verse-1"]);
+        let mut now = then.clone();
+        let mut t = Track { id: "t1".into(), name: "Drums".into(), role: "drums".into(), ..Default::default() };
+        t.parts.insert("verse-1".into(), vec![Clip::Notes(NoteClip { id: "drums-verse-1".into(), notes: vec![], sound: String::new(), gain_db: 0.0 })]);
+        now.tracks.push(t);
+        assert_eq!(undo_words(&then, &now), "Drums became a band row again (from before you opened it)");
+        let mut renamed = then.clone();
+        renamed.lane_names.insert("bass".into(), "Low end".into());
+        assert_eq!(undo_words(&then, &renamed), "Low end is called Bass again (from before you opened it)");
+        let mut noted = then.clone();
+        noted.note = "Set the song's order".into();
+        assert_eq!(undo_words(&then, &noted), "Set the song's order (from before you opened it)");
+        noted.note = "Drums for 'drumsin' set".into();
+        assert_eq!(undo_words(&then, &noted), "the last change to the song (from before you opened it)");
     }
 
     #[test]

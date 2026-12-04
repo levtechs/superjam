@@ -555,7 +555,7 @@ impl St {
                 let say = if practice { say } else { format!("The next idea you keep gets a {} band.", if self.jam.genre == 0 { "matching" } else { g }) };
                 self.call_say("set_loop", json!({ "style": style }), say);
             }
-            // Before the first idea the start area below has the one Keep button.
+            // Keep is always here, the same button before the first idea and after it.
             let first_screen = view.ideas.is_empty() && self.jam.replace_take.is_none();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let lane = LANES[self.jam.lane].0;
@@ -570,11 +570,9 @@ impl St {
                 let can = !self.jam.keeping && self.has_new_playing();
                 // The small menu beside Keep: how a phrase is kept, and the other place it can go.
                 self.keep_menu(ui, &target, &selected, smart, flip, can && !again);
-                if first_screen {
-                    return;
-                }
                 let label = match (self.jam.keeping, lane, &target) {
                     (true, _, _) => "Keeping…".to_string(),
+                    (false, _, _) if first_screen => "Keep it  (K)".to_string(),
                     (false, _, _) if again => "Keep as the new take  (K)".to_string(),
                     (false, "guitar", None) if smart => "Keep  (K)".to_string(),
                     (false, "guitar", Some(id)) => format!("Keep on {}  (K)", self.keep_name(id)),
@@ -582,12 +580,13 @@ impl St {
                     (false, l, Some(id)) => format!("Keep {l} on {}  (K)", self.keep_name(id)),
                     (false, l, None) => format!("Keep {l} as new idea  (K)"),
                 };
-                let b = egui::Button::new(RichText::new(label).strong().color(Color32::from_gray(20))).fill(BRAND).min_size(vec2(96.0, 24.0));
+                let b = egui::Button::new(RichText::new(label).size(15.0).strong().color(Color32::from_gray(20))).fill(BRAND).min_size(vec2(130.0, 30.0));
                 let smart_what = selected.as_ref().map(|id| format!("Chords become a new idea. A single-note melody goes on top of {} as a lead.\nDrag on the tape to mark another stretch.", self.keep_name(id))).unwrap_or_default();
                 let what = if smart { smart_what.as_str() } else { match (self.jam.select.is_some(), target.is_some()) {
                     (true, true) => "Keeps the stretch you marked, on top of the idea that is looping. Esc clears the mark.",
                     (true, false) => "Keeps the stretch you marked as an idea of its own. Esc clears the mark.",
                     (false, true) => "Keeps the last phrase you played, on top of the idea that is looping.\nDrag on the tape to mark another stretch.",
+                    (false, false) if first_screen => "Keeps the last phrase you played as idea A, with a drummer and a bass player.\nDrag on the tape to mark another stretch.",
                     (false, false) => "Keeps the last phrase you played as an idea of its own.\nDrag on the tape to mark another stretch. Play along with a looping idea to add to it.",
                 } };
                 let r = ui.add_enabled(can, b);
@@ -1595,13 +1594,11 @@ impl St {
                 }
             }
             ui.add_space(gap);
-            // 3. Keep.
+            // 3. Keep: the one Keep button is the orange one at the top right, here and after the first idea,
+            // so this step only points at it.
             let can = has_tape && self.has_new_playing();
-            let r = ui.add_enabled(can, big("3.  Keep it  (K)", can));
-            let r = if can { r.on_hover_text("Keeps the last phrase you played as idea A, with a drummer and a bass player.") } else { r.on_disabled_hover_text("Play something first; then K keeps the last phrase.") };
-            if r.clicked() {
-                self.keep_as(false);
-            }
+            let three = RichText::new("3.  Press K, or Keep it at the top right").size(size - 3.0);
+            ui.label(if can { three.strong() } else { three.weak() });
             ui.add_space(gap + 2.0);
             ui.label(RichText::new("No record button: the last ten minutes you play are kept.").weak());
         });
@@ -1689,5 +1686,40 @@ mod playing_tests {
             *v = 0.2 * (i as f32 * 0.05).sin();
         }
         assert!(sounds_like_playing(&x, rate as u32));
+    }
+}
+
+/// True the first time playing saved in `file` is brought back; false ever after, so "still had playing
+/// you did not keep" is said once per saved take and not on every opening (the file keeps its first date
+/// when it is saved again with the same playing in it). Remembered in the tape folder.
+pub(crate) fn first_time_back(project: &std::path::Path, file: &std::path::Path) -> bool {
+    let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else { return true };
+    let list = super::tape_dir(project).join("said.txt");
+    let said = std::fs::read_to_string(&list).unwrap_or_default();
+    if said.lines().any(|l| l.trim() == stem) {
+        return false;
+    }
+    // The last few are enough: older takes are gone from the folder.
+    let mut keep: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
+    let skip = keep.len().saturating_sub(19);
+    keep.drain(..skip);
+    keep.push(stem);
+    let _ = std::fs::create_dir_all(super::tape_dir(project));
+    let _ = std::fs::write(&list, keep.join("\n") + "\n");
+    true
+}
+
+#[cfg(test)]
+mod said_tests {
+    #[test]
+    fn leftover_playing_is_announced_once() {
+        let dir = std::env::temp_dir().join(format!("sj-said-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let take = super::super::tape_dir(&dir).join("1700000000000.wav");
+        assert!(super::first_time_back(&dir, &take));
+        assert!(!super::first_time_back(&dir, &take));
+        let other = super::super::tape_dir(&dir).join("1700000099000.wav");
+        assert!(super::first_time_back(&dir, &other));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

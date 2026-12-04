@@ -202,7 +202,7 @@ pub fn parse_sounds(d: &Value) -> Vec<Sound> {
     out
 }
 
-/// The band lane a track was made from ("Edit notes as a track"), if it was: it plays that lane's role and
+/// The band lane a track was made from ("Change its notes"), if it was: it plays that lane's role and
 /// its clips carry the lane's name ("drums-verse"). Such a track is drawn where the band row was, in its colour.
 pub fn from_lane(t: &Track) -> Option<&'static str> {
     let lane = song::model::BAND_LANES.iter().find(|l| **l == t.role)?;
@@ -413,6 +413,7 @@ impl St {
         let t = &tv.tracks[i];
         let row_h = geom.map(|g| g.row_h).unwrap_or(super::song::ROW_DEFAULT);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), egui::Sense::hover());
+        self.keep_in_sight(ui, rect, &t.id);
         if !ui.is_rect_visible(rect) {
             return;
         }

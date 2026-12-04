@@ -4,7 +4,7 @@
 //! the faders line up. When the panel is too narrow for the sends, ducking and effects in a row, they fold into
 //! three small menus.
 
-use super::tracks::{TracksView, held_slider, louder_words, pan_short, pan_words, track_colour};
+use super::tracks::{TracksView, held_slider, louder_words, pan_words, track_colour};
 use super::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -36,15 +36,23 @@ struct Cols {
     inline: bool,
     /// Sends, ducking and effects are one "More" menu (a narrow panel).
     one: bool,
-    /// The ducking button's width in a row, the same on every track so the effects after it line up.
-    duck: f32,
+    /// The pan rail's width: narrower in a narrow panel, so the fader keeps its length.
+    pan: f32,
 }
 
 impl Cols {
     /// `inline_need` is the width the widest row's sends, ducking and effects take in a row (0: no row has any).
     /// `names` is the widest name; the name column grows to it (up to 180) while the fader keeps its room.
-    fn new(width: f32, inline_need: f32, duck: f32, names: f32) -> Cols {
+    fn new(width: f32, inline_need: f32, names: f32) -> Cols {
         let least = (width * 0.2).clamp(64.0, 140.0);
+        // A narrow panel (the Mixer under the song at 900 wide): a shorter name and pan keep the fader long enough
+        // to set (at least about 90).
+        if inline_need > 0.0 && width - least - 2.0 * BTN - PAN - 5.0 * GAP - MENUS < FADER_LEAST {
+            let name = (width * 0.21).clamp(60.0, 140.0);
+            let (pan, more) = (30.0, 44.0);
+            let fader = (width - name - 2.0 * BTN - pan - 5.0 * GAP - more).clamp(60.0, FADER_MAX);
+            return Cols { name, fader, extra: more, inline: false, one: true, pan };
+        }
         let want = (names + 8.0).clamp(least, 180.0);
         let rest = 2.0 * BTN + PAN + 5.0 * GAP + if inline_need > 0.0 { MENUS } else { 0.0 };
         let name = if width - want - rest >= FADER_LEAST + 40.0 { want } else { least };
@@ -60,7 +68,7 @@ impl Cols {
         } else {
             MENUS
         };
-        Cols { name, fader: (width - fixed - extra).clamp(60.0, FADER_MAX), extra, inline, one, duck }
+        Cols { name, fader: (width - fixed - extra).clamp(60.0, FADER_MAX), extra, inline, one, pan: PAN }
     }
 }
 
@@ -163,36 +171,44 @@ fn held_level(ui: &mut Ui, w: f32, key: &str, now: f32, tip: &str) -> Option<f32
     f.done.then_some(f.v)
 }
 
-/// Where a track sits, left to right: drag sideways. Answers once, when the person lets go.
-fn held_pan(ui: &mut Ui, key: &str, now: f32) -> Option<f32> {
+/// Where a track sits, left to right: a short rail with a mark in the middle and a dot, dragged sideways
+/// (double-click puts it back in the middle). Answers once, when the person lets go.
+fn held_pan(ui: &mut Ui, w: f32, key: &str, now: f32) -> Option<f32> {
     let id = egui::Id::new(key);
-    let mut v: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(now);
-    let r = ui
-        .add_sized([PAN, 18.0], egui::DragValue::new(&mut v).range(-1.0..=1.0).speed(0.01).custom_formatter(|x, _| pan_short(x as f32)).custom_parser(parse_pan).update_while_editing(false))
-        .on_hover_text("Where it sits, left to right. Drag sideways, or type L30, mid or R30.");
-    if r.dragged() || r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(id, v));
-    } else {
+    let held: Option<f32> = ui.data(|d| d.get_temp(id));
+    let v = held.unwrap_or(now);
+    let (rect, r) = ui.allocate_exact_size(vec2(w, 18.0), egui::Sense::click_and_drag());
+    let r = r.on_hover_text(format!("Sits {}. Drag sideways to move it left or right; double-click puts it in the middle.", pan_words(v)));
+    let p = ui.painter();
+    let weak = ui.visuals().weak_text_color();
+    let y = rect.center().y;
+    let (x0, x1) = (rect.left() + 4.0, rect.right() - 4.0);
+    p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], Stroke::new(2.0, weak.gamma_multiply(0.6)));
+    p.line_segment([egui::pos2(rect.center().x, y - 5.0), egui::pos2(rect.center().x, y + 5.0)], Stroke::new(1.0, weak));
+    let x = x0 + (v + 1.0) * 0.5 * (x1 - x0);
+    let col = if r.hovered() || r.dragged() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+    p.circle_filled(egui::pos2(x, y), 4.5, col);
+    if r.double_clicked() {
         ui.data_mut(|d| d.remove::<f32>(id));
+        return (now.abs() > 1e-3).then_some(0.0);
     }
-    let done = r.drag_stopped() || (r.changed() && !r.dragged());
-    (done && (v - now).abs() > 1e-3).then_some(v)
-}
-
-/// "mid", "L30", "R100" or a number from -100 to 100.
-fn parse_pan(s: &str) -> Option<f64> {
-    let s = s.trim().to_lowercase();
-    if s.is_empty() || s.starts_with('m') || s == "c" || s == "centre" || s == "center" {
-        return Some(0.0);
+    if r.dragged() {
+        let speed = if ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
+        let mut nv = v + r.drag_delta().x / (x1 - x0) * 2.0 * speed;
+        // A little catch in the middle.
+        if nv.abs() < 0.04 {
+            nv = 0.0;
+        }
+        ui.data_mut(|d| d.insert_temp(id, nv.clamp(-1.0, 1.0)));
+        return None;
     }
-    let (sign, rest) = if let Some(r) = s.strip_prefix('l') {
-        (-1.0, r)
-    } else if let Some(r) = s.strip_prefix('r') {
-        (1.0, r)
-    } else {
-        return s.parse::<f64>().ok().map(|x| (x / 100.0).clamp(-1.0, 1.0));
-    };
-    rest.trim().parse::<f64>().ok().map(|x| sign * (x / 100.0).clamp(0.0, 1.0))
+    if r.drag_stopped() || held.is_some() {
+        ui.data_mut(|d| d.remove::<f32>(id));
+        if let Some(h) = held {
+            return ((h - now).abs() > 1e-3).then_some(h);
+        }
+    }
+    None
 }
 
 fn button_w(ui: &Ui, text: &str) -> f32 {
@@ -206,8 +222,8 @@ fn fx_name(f: &Fx) -> String {
 
 fn duck_text(tv: &TracksView, t: &Track) -> String {
     match &t.duck {
-        Some(d) => format!("Ducks under {}", tv.track(&d.by).map(|x| x.name.clone()).unwrap_or_else(|| d.by.clone())),
-        None => "No ducking".into(),
+        Some(d) => format!("Dips under {}", tv.track(&d.by).map(|x| x.name.clone()).unwrap_or_else(|| d.by.clone())),
+        None => "Does not dip".into(),
     }
 }
 
@@ -216,22 +232,18 @@ fn buttons_w(items: &[f32]) -> f32 {
     items.iter().sum::<f32>() + GAP * items.len().saturating_sub(1) as f32
 }
 
-/// The width a track's sends, ducking (`duck` wide) and effects take in a row, with dividers between them.
-fn track_need(ui: &Ui, tv: &TracksView, t: &Track, duck: f32) -> f32 {
+/// The width the extras take in a row when they sit inline: every echo's send button, then one Effects menu
+/// (the same on every track and echo, so the rows line up). 0 when there are no tracks.
+fn inline_need(ui: &Ui, tv: &TracksView) -> f32 {
+    if tv.tracks.is_empty() && tv.buses.is_empty() {
+        return 0.0;
+    }
     let sends: Vec<f32> = tv.buses.iter().map(|b| send_w(ui, &b.name)).collect();
-    let fx: Vec<f32> = t.fx.iter().map(|f| button_w(ui, &fx_name(f))).collect();
-    let mut w = duck;
+    let mut w = button_w(ui, "Effects");
     if !sends.is_empty() {
         w += buttons_w(&sends) + DIVIDER;
     }
-    if !fx.is_empty() {
-        w += buttons_w(&fx) + DIVIDER;
-    }
     w
-}
-
-fn bus_need(ui: &Ui, b: &Bus) -> f32 {
-    buttons_w(&b.fx.iter().map(|f| button_w(ui, &fx_name(f))).collect::<Vec<_>>())
 }
 
 type Act = Option<(String, Value, String, String)>;
@@ -240,8 +252,7 @@ impl St {
     pub(super) fn mixer_panel(&mut self, ui: &mut Ui) {
         let Some(view) = self.view.clone() else { return };
         let tv = view.tracks.clone();
-        let duck = tv.as_ref().map(|tv| tv.tracks.iter().map(|t| button_w(ui, &duck_text(tv, t))).fold(0.0, f32::max)).unwrap_or(0.0);
-        let need = tv.as_ref().map(|tv| tv.tracks.iter().map(|t| track_need(ui, tv, t, duck)).chain(tv.buses.iter().map(|b| bus_need(ui, b))).fold(0.0, f32::max)).unwrap_or(0.0);
+        let need = tv.as_ref().map(|tv| inline_need(ui, tv)).unwrap_or(0.0);
         // Room for the scroll bar, so the rows that scroll line up with the ones above them.
         let name_w = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), egui::TextStyle::Body.resolve(ui.style()), Color32::WHITE).size().x);
         let mut names = name_w("Everything");
@@ -253,32 +264,49 @@ impl St {
         for s in SOURCES {
             names = names.max(name_w(&lane_title(&view, s)));
         }
-        let c = Cols::new(ui.available_width() - 14.0, need, duck, names);
+        let c = Cols::new(ui.available_width() - 14.0, need, names);
 
-        // Always in view, above the rows that scroll: everything together, and what solo is doing.
+        // Always in view, above the rows that scroll: everything together (with "Balance it for me" beside it), and
+        // what solo is doing while something is soloed. One row, so a short Mixer still shows the parts.
         row(ui, |ui| {
             cell(ui, c.name, |ui| ui.add(egui::Label::new(RichText::new("Everything").strong()).truncate()));
             blank(ui, BTN);
             blank(ui, BTN);
             cell(ui, c.fader, |ui| self.group_fader(ui, &view, 1, "master", c.fader, "How loud everything together is. Turn it down when the top bar says it is too loud."));
-        });
-        ui.horizontal(|ui| {
-            ui.set_min_height(20.0);
-            if let Some(solo) = view.solo.clone().filter(|s| !s.is_empty()) {
-                ui.add(egui::Label::new(RichText::new(format!("Only {} can be heard.", the_lane(&view, &solo))).color(DRAFT).small()).truncate());
-                if ui.small_button("Hear everything").clicked() {
-                    self.set_solo("");
-                    let t = after_solo_text(&view);
-                    self.say(t, false);
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let busy = self.busy();
-                if ui.add_enabled(!busy, egui::Button::new("Balance it for me").small()).on_hover_text("Sets each instrument's level the way a band is usually mixed: bass just under the drums, guitar close to them, keys further back, a lead or a voice on top. Your own recorded playing always ends up on top. The numbers are how far each part is turned from how it came in, not how loud it sounds. Undo puts the levels back.").clicked() && self.builder.jobs.send(crate::builder::Job::Balance).is_ok() {
-                    self.busy += 1;
-                }
+            let room = c.pan + c.extra + 2.0 * GAP;
+            let word = if room >= 120.0 { "Balance it for me" } else { "Balance" };
+            cell(ui, room.max(64.0), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let busy = self.busy();
+                    if ui.add_enabled(!busy, egui::Button::new(word).small()).on_hover_text("Balance it for me: sets each instrument's level the way a band is usually mixed: bass just under the drums, guitar close to them, keys further back, a lead or a voice on top. Your own recorded playing always ends up on top. The numbers are how far each part is turned from how it came in, not how loud it sounds. Undo puts the levels back.").clicked() && self.builder.jobs.send(crate::builder::Job::Balance).is_ok() {
+                        self.busy += 1;
+                    }
+                });
             });
         });
+        let soloed: Vec<String> = tv.as_ref().map(|tv| tv.tracks.iter().filter(|t| t.solo).map(|t| t.name.clone()).collect()).unwrap_or_default();
+        let band_solo = view.solo.clone().filter(|s| !s.is_empty());
+        if band_solo.is_some() || !soloed.is_empty() {
+            ui.horizontal(|ui| {
+                let mut names = soloed.clone();
+                if let Some(solo) = &band_solo {
+                    names.insert(0, the_lane(&view, solo));
+                }
+                let list = match names.as_slice() {
+                    [one] => one.clone(),
+                    [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                    [] => String::new(),
+                };
+                ui.add(egui::Label::new(RichText::new(format!("Only {list} can be heard.")).color(DRAFT).small()).truncate());
+                if let Some(_) = &band_solo {
+                    if ui.small_button("Hear everything").clicked() {
+                        self.set_solo("");
+                        let t = after_solo_text(&view);
+                        self.say(t, false);
+                    }
+                }
+            });
+        }
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // The rows in the Song tab's order: each band part that plays (or that the person brought back), with a
@@ -370,7 +398,7 @@ impl St {
             });
             cell(ui, BTN, |ui| {
                 if ui.selectable_label(t.solo, "S").on_hover_text("Hear only this track (and other soloed tracks).").clicked() {
-                    *act = Some(("set_track".into(), json!({ "track": t.id, "solo": !t.solo }), if t.solo { format!("{} is not soloed any more.", t.name) } else { format!("Only {} (and other soloed tracks) can be heard.", t.name) }, format!("soloing {}", t.name)));
+                    *act = Some(("set_track".into(), json!({ "track": t.id, "solo": !t.solo }), solo_words(tv, &t.id, !t.solo), format!("soloing {}", t.name)));
                 }
             });
             cell(ui, c.fader, |ui| {
@@ -378,8 +406,8 @@ impl St {
                     *act = Some(("set_track".into(), json!({ "track": t.id, "level_db": x }), format!("{} is {} now.", t.name, louder_words(t.level_db, x)), format!("the level of {}", t.name)));
                 }
             });
-            cell(ui, PAN, |ui| {
-                if let Some(x) = held_pan(ui, &format!("{key}-pan"), t.pan) {
+            cell(ui, c.pan, |ui| {
+                if let Some(x) = held_pan(ui, c.pan, &format!("{key}-pan"), t.pan) {
                     *act = Some(("set_track".into(), json!({ "track": t.id, "pan": x }), format!("{} sits {} now.", t.name, pan_words(x)), format!("where {} sits", t.name)));
                 }
             });
@@ -568,36 +596,37 @@ fn bus_row(ui: &mut Ui, c: Cols, b: &Bus, act: &mut Act) {
                 *act = Some(("set_bus".into(), json!({ "name": b.name, "level_db": x }), format!("{} is {} now.", b.name, louder_words(b.level_db, x)), format!("the level of {}", b.name)));
             }
         });
-        cell(ui, PAN, |ui| {
-            if let Some(x) = held_pan(ui, &format!("{key}-pan"), b.pan) {
+        cell(ui, c.pan, |ui| {
+            if let Some(x) = held_pan(ui, c.pan, &format!("{key}-pan"), b.pan) {
                 *act = Some(("set_bus".into(), json!({ "name": b.name, "pan": x }), format!("{} sits {} now.", b.name, pan_words(x)), format!("where {} sits", b.name)));
             }
         });
-        if c.extra > 0.0 && !b.fx.is_empty() {
+        if c.extra > 0.0 {
             cell(ui, c.extra, |ui| {
-                let mut flip = |ui: &mut Ui, fi: usize, menu: bool| {
-                    let f = &b.fx[fi];
-                    let name = fx_name(f);
-                    let clicked = if menu { ui.checkbox(&mut !f.bypass, &name).clicked() } else { ui.add(egui::Button::new(&name).selected(!f.bypass)).on_hover_text(format!("Switches {name} on {} off.", b.name)).clicked() };
-                    if clicked {
-                        let mut fx = b.fx.clone();
-                        fx[fi].bypass = !f.bypass;
-                        *act = Some(("set_bus".into(), json!({ "name": b.name, "fx": fx }), fx_said(&name, &b.name, f.bypass), format!("{name} on {}", b.name)));
+                let mut flip = |ui: &mut Ui| {
+                    ui.label(RichText::new("Effects").small().weak());
+                    if b.fx.is_empty() {
+                        ui.label(RichText::new("None on this one.").weak());
+                    }
+                    for fi in 0..b.fx.len() {
+                        let f = &b.fx[fi];
+                        let name = fx_name(f);
+                        if ui.checkbox(&mut !f.bypass, &name).clicked() {
+                            let mut fx = b.fx.clone();
+                            fx[fi].bypass = !f.bypass;
+                            *act = Some(("set_bus".into(), json!({ "name": b.name, "fx": fx }), fx_said(&name, &b.name, f.bypass), format!("{name} on {}", b.name)));
+                        }
                     }
                 };
-                if c.inline {
-                    for fi in 0..b.fx.len() {
-                        flip(ui, fi, false);
-                    }
+                let lit = b.fx.iter().any(|f| !f.bypass);
+                let tip = if b.fx.is_empty() { "No effects on it yet.".to_string() } else { b.fx.iter().map(|f| format!("{}: {}", fx_name(f), if f.bypass { "off" } else { "on" })).collect::<Vec<_>>().join("\n") };
+                // An echo sends nowhere: its row leaves the sends' room empty, so its Effects sits under the tracks'.
+                if c.one {
+                    menu_lit(ui, "More", lit, |ui| flip(ui)).on_hover_text(tip);
                 } else {
-                    if !c.one {
-                        blank(ui, button_w(ui, "Sends") + button_w(ui, "Duck") + GAP);
-                    }
-                    ui.menu_button(if c.one { "More" } else { "Effects" }, |ui| {
-                        for fi in 0..b.fx.len() {
-                            flip(ui, fi, true);
-                        }
-                    });
+                    let skip = if c.inline { c.extra - button_w(ui, "Effects") - GAP } else { button_w(ui, "Sends") };
+                    blank(ui, skip);
+                    menu_lit(ui, "Effects", lit, |ui| flip(ui)).on_hover_text(tip);
                 }
             });
         }
@@ -650,6 +679,39 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
         fx[fi].bypass = !f.bypass;
         Some(("set_track".into(), json!({ "track": t.id, "fx": fx }), fx_said(&name, &t.name, f.bypass), format!("{name} on {}", t.name)))
     };
+    // The effects and the dipping, in one menu that every track has.
+    let fx_on = t.fx.iter().filter(|f| !f.bypass).count();
+    let effects = |ui: &mut Ui, act: &mut Act| {
+        ui.label(RichText::new("Effects").small().weak());
+        if t.fx.is_empty() {
+            ui.label(RichText::new("None on this track.").weak());
+        }
+        for (fi, f) in t.fx.iter().enumerate() {
+            let name = fx_name(f);
+            if ui.checkbox(&mut !f.bypass, &name).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {
+                *act = flip_fx(fi);
+            }
+        }
+        if tv.tracks.len() > 1 || t.duck.is_some() {
+            ui.separator();
+            ui.menu_button(duck_text(tv, t), |ui| {
+                if let Some(a) = duck_menu(ui) {
+                    *act = Some(a);
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text(duck_tip);
+        }
+    };
+    let fx_tip = {
+        let mut lines: Vec<String> = t.fx.iter().map(|f| format!("{}: {}", fx_name(f), if f.bypass { "off" } else { "on" })).collect();
+        if t.duck.is_some() {
+            lines.push(duck_text(tv, t));
+        }
+        if lines.is_empty() { "No effects on this track yet.".to_string() } else { lines.join("\n") }
+    };
+    let lit = fx_on > 0 || t.duck.is_some();
     if c.inline {
         for b in &tv.buses {
             let now = t.sends.get(&b.name).copied();
@@ -664,114 +726,45 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
         if !tv.buses.is_empty() {
             ui.separator();
         }
-        let r = ui.add_sized([c.duck, 18.0], egui::Button::new(duck_text(tv, t)).selected(t.duck.is_some())).on_hover_text(duck_tip);
-        egui::Popup::menu(&r).show(|ui| {
-            if let Some(a) = duck_menu(ui) {
-                *act = Some(a);
-                ui.close();
-            }
-        });
-        if !t.fx.is_empty() {
-            ui.separator();
-        }
-        for (fi, f) in t.fx.iter().enumerate() {
-            let name = fx_name(f);
-            if ui.add(egui::Button::new(&name).selected(!f.bypass)).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {
-                *act = flip_fx(fi);
-            }
-        }
+        menu_lit(ui, "Effects", lit, |ui| effects(ui, act)).on_hover_text(fx_tip);
         return;
     }
-    // Three menus, each lit when it holds something (or, narrow, one "More" menu holding the three).
     let sends_on = tv.buses.iter().filter(|b| t.sends.contains_key(&b.name)).count();
-    let fx_on = t.fx.iter().filter(|f| !f.bypass).count();
+    let sends_menu = |ui: &mut Ui, act: &mut Act| {
+        for b in &tv.buses {
+            let now = t.sends.get(&b.name).copied();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut now.is_some(), &b.name).clicked() {
+                    *act = toggle_send(&b.name, now.is_none());
+                }
+                if let Some(db) = now {
+                    if let Some(a) = send_amount(ui, &b.name, db) {
+                        *act = Some(a);
+                    }
+                }
+            });
+        }
+    };
     if c.one {
-        let lit = sends_on > 0 || t.duck.is_some() || fx_on > 0;
-        menu_lit(ui, "More", lit, |ui| {
+        // Narrow: one "More" menu holding the sends, the effects and the dipping.
+        menu_lit(ui, "More", lit || sends_on > 0, |ui| {
             if !tv.buses.is_empty() {
                 ui.label(RichText::new("Sends").small().weak());
-                for b in &tv.buses {
-                    let now = t.sends.get(&b.name).copied();
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut now.is_some(), &b.name).clicked() {
-                            *act = toggle_send(&b.name, now.is_none());
-                        }
-                        if let Some(db) = now {
-                            if let Some(a) = send_amount(ui, &b.name, db) {
-                                *act = Some(a);
-                            }
-                        }
-                    });
-                }
+                sends_menu(ui, act);
                 ui.separator();
             }
-            if tv.tracks.len() > 1 || t.duck.is_some() {
-                ui.menu_button(duck_text(tv, t), |ui| {
-                    if let Some(a) = duck_menu(ui) {
-                        *act = Some(a);
-                        ui.close();
-                    }
-                })
-                .response
-                .on_hover_text(duck_tip);
-            }
-            if !t.fx.is_empty() {
-                ui.separator();
-                ui.label(RichText::new("Effects").small().weak());
-                for (fi, f) in t.fx.iter().enumerate() {
-                    let name = fx_name(f);
-                    if ui.checkbox(&mut !f.bypass, &name).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {
-                        *act = flip_fx(fi);
-                    }
-                }
-            }
+            effects(ui, act);
         })
-        .on_hover_text("Sends, ducking and effects.");
+        .on_hover_text("Sends, effects and dipping.");
         return;
     }
     if tv.buses.is_empty() {
         blank(ui, button_w(ui, "Sends"));
     } else {
         let tip = if sends_on == 0 { format!("{} goes to no group or echo.", t.name) } else { format!("{} goes to {}.", t.name, tv.buses.iter().filter(|b| t.sends.contains_key(&b.name)).map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ")) };
-        menu_lit(ui, "Sends", sends_on > 0, |ui| {
-            for b in &tv.buses {
-                let now = t.sends.get(&b.name).copied();
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut now.is_some(), &b.name).clicked() {
-                        *act = toggle_send(&b.name, now.is_none());
-                    }
-                    if let Some(db) = now {
-                        if let Some(a) = send_amount(ui, &b.name, db) {
-                            *act = Some(a);
-                        }
-                    }
-                });
-            }
-        })
-        .on_hover_text(tip);
+        menu_lit(ui, "Sends", sends_on > 0, |ui| sends_menu(ui, act)).on_hover_text(tip);
     }
-    if tv.tracks.len() > 1 || t.duck.is_some() {
-        menu_lit(ui, "Duck", t.duck.is_some(), |ui| {
-            if let Some(a) = duck_menu(ui) {
-                *act = Some(a);
-                ui.close();
-            }
-        })
-        .on_hover_text(format!("{}. {duck_tip}", duck_text(tv, t)));
-    } else {
-        blank(ui, button_w(ui, "Duck"));
-    }
-    if !t.fx.is_empty() {
-        menu_lit(ui, "Effects", fx_on > 0, |ui| {
-            for (fi, f) in t.fx.iter().enumerate() {
-                let name = fx_name(f);
-                if ui.checkbox(&mut !f.bypass, &name).on_hover_text(format!("Switches {name} on {} off.", t.name)).clicked() {
-                    *act = flip_fx(fi);
-                }
-            }
-        })
-        .on_hover_text(t.fx.iter().map(|f| format!("{}: {}", fx_name(f), if f.bypass { "off" } else { "on" })).collect::<Vec<_>>().join("\n"));
-    }
+    menu_lit(ui, "Effects", lit, |ui| effects(ui, act)).on_hover_text(fx_tip);
 }
 
 /// The widest a send button gets: its name and an amount.
@@ -829,18 +822,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pan_reads_the_way_it_is_shown() {
-        assert_eq!(parse_pan("mid"), Some(0.0));
-        assert_eq!(parse_pan("L30"), Some(-0.3));
-        assert_eq!(parse_pan("r100"), Some(1.0));
-        assert_eq!(parse_pan("-50"), Some(-0.5));
-        assert_eq!(parse_pan("x"), None);
-        for v in [-1.0f32, -0.3, 0.0, 0.45, 1.0] {
-            assert!((parse_pan(&pan_short(v)).unwrap() as f32 - v).abs() < 0.01, "{v}");
-        }
-    }
-
-    #[test]
     fn the_fader_is_slow_near_zero() {
         for db in [-40.0, -12.0, -3.0, 0.0, 6.0, 12.0] {
             assert!((pos_db(db_pos(db, -40.0, 12.0), -40.0, 12.0) - db).abs() < 0.01, "{db}");
@@ -854,16 +835,27 @@ mod tests {
     fn columns_line_up_and_fit() {
         for w in [300.0, 500.0, 800.0, 1400.0] {
             for need in [0.0, 120.0, 600.0] {
-                let c = Cols::new(w, need, 80.0, 60.0);
-                let total = c.name + 2.0 * BTN + c.fader + PAN + c.extra + 5.0 * GAP;
+                let c = Cols::new(w, need, 60.0);
+                let total = c.name + 2.0 * BTN + c.fader + c.pan + c.extra + 5.0 * GAP;
                 assert!(w < 400.0 || total <= w + 0.5, "{w} {need}: {total}");
                 assert!(c.fader <= FADER_MAX);
                 assert!(!c.inline || c.fader >= FADER_ROOM, "{w} {need}");
             }
         }
-        assert!(!Cols::new(500.0, 300.0, 80.0, 60.0).inline);
-        assert!(!Cols::new(500.0, 300.0, 80.0, 60.0).one);
-        assert!(Cols::new(300.0, 300.0, 80.0, 60.0).one);
-        assert!(Cols::new(1400.0, 300.0, 80.0, 60.0).inline);
+        assert!(!Cols::new(500.0, 300.0, 60.0).inline);
+        assert!(!Cols::new(500.0, 300.0, 60.0).one);
+        assert!(Cols::new(300.0, 300.0, 60.0).one);
+        assert!(Cols::new(1400.0, 300.0, 60.0).inline);
+    }
+}
+
+/// What can be heard after track `id`'s solo becomes `on`: every soloed track by name ("Only Hats and Clap can be
+/// heard."), or that everything plays again.
+fn solo_words(tv: &TracksView, id: &str, on: bool) -> String {
+    let names: Vec<&str> = tv.tracks.iter().filter(|t| if t.id == id { on } else { t.solo }).map(|t| t.name.as_str()).collect();
+    match names.as_slice() {
+        [] => "The solo is off. Everything can be heard again (except what is muted).".to_string(),
+        [one] => format!("Only {one} can be heard. Click S again to hear everything."),
+        [rest @ .., last] => format!("Only {} and {last} can be heard.", rest.join(", ")),
     }
 }

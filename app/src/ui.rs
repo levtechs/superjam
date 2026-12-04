@@ -7,6 +7,7 @@ mod playit;
 mod takes;
 mod remote;
 mod song;
+pub(crate) use song::undo_words;
 mod roll;
 pub mod tracks;
 mod editor;
@@ -310,6 +311,7 @@ impl App {
             }
         }
         if let Some((secs, ms, file)) = restored {
+            let say = jam::first_time_back(&app.st.project, &file);
             app.st.jam.scan_all = true;
             app.st.jam.restored_end = Some(app.st.remote.tape.available().1);
             app.st.restored = Some(file);
@@ -321,7 +323,9 @@ impl App {
                 sj::session::project_name(&app.st.project),
                 crate::widgets::ago(ms)
             );
-            app.st.say(if was.is_empty() { back } else { format!("{was} {back}") }, false);
+            if say {
+                app.st.say(if was.is_empty() { back } else { format!("{was} {back}") }, false);
+            }
         }
         if let (Some(path), true) = (&opts.input_wav, app.st.manual.is_some()) {
             let audio = render::sources::load_wav_mono(path, rate)?;

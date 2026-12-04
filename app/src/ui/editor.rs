@@ -151,7 +151,7 @@ impl Editor {
             track: track.into(),
             section: section.into(),
             clip: String::new(),
-            snap: TPQ / 4,
+            snap: TPQ,
             px_beat: 0.0,
             left_t: 0.0,
             row_h: 0.0,
@@ -205,6 +205,10 @@ impl Editor {
                 _ => m,
             });
             self.centre = Some(if lo <= hi { ((lo as u16 + hi as u16) / 2) as u8 } else { 60 });
+            // Drum hits are short and sit on sixteenths; other notes start a beat long, on the beat.
+            if t.sound.starts_with("kit") || self.notes.iter().any(|n| matches!(n.key, Key::Row(_))) {
+                self.snap = TPQ / 4;
+            }
         }
         for n in &self.notes {
             if let Key::Pitch(k) = n.key {
@@ -526,7 +530,7 @@ impl St {
                     }
                 });
             }
-            ui.label("Snap");
+            ui.label("Notes").on_hover_text("How long a note is when you click one in, and the steps notes start on and move by.");
             let shown = SNAPS.iter().find(|s| s.1 == ed.snap).map(|s| s.0).unwrap_or("1/16");
             egui::ComboBox::from_id_salt("editor-snap").selected_text(shown).width(90.0).show_ui(ui, |ui| {
                 for (w, v) in SNAPS {
@@ -608,7 +612,7 @@ impl St {
         } else if is_kit {
             (nv.height() / rows.len() as f32).clamp(16.0, ROW_MAX)
         } else {
-            16.0
+            14.0
         };
         // Pinch or Cmd + wheel: wider or narrower beats. Option + pinch or Option + wheel: taller or shorter rows.
         // Swiping moves around.
@@ -700,13 +704,14 @@ impl St {
                 pg.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(if c_line { 1.0 } else { 0.5 }, if c_line { Color32::from_gray(70) } else { v.faint_bg_color }));
                 let kr = Rect::from_min_size(pos2(kx, r.top()), vec2(KEYS_W - 2.0, row_h));
                 let on = lit.contains(k);
-                let hovered = hover.is_some_and(|h| kr.contains(h) && nv.y_range().contains(h.y));
+                // The key is named under the pointer, on the keys or anywhere along its row in the grid.
+                let hovered = hover.is_some_and(|h| nv.y_range().contains(h.y) && r.y_range().contains(h.y) && (kr.contains(h) || nv.x_range().contains(h.x)));
                 match k {
                     Key::Pitch(n) => piano_key(&pkeys, kr, *n, on, hovered, colour),
                     Key::Row(_) => {
                         let bg = if on { crate::widgets::dim(colour, 0.6) } else if hovered { Color32::from_gray(64) } else { Color32::from_gray(48) };
                         pkeys.rect_filled(kr.shrink2(vec2(0.0, 0.5)), 2.0, bg);
-                        pkeys.text(kr.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, k.label(), egui::FontId::proportional(11.0), v.text_color());
+                        pkeys.text(kr.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, k.label(), egui::FontId::proportional(11.0), if on { Color32::WHITE } else { v.text_color() });
                     }
                 }
                 // The row's name: right-click for a sound file of its own; a file dropped on it goes there.
@@ -806,7 +811,6 @@ impl St {
                         ed.drag = Some(if pos.x > r.right() - 6.0_f32.min(r.width() / 3.0) { Drag::Resize { idx: i } } else { Drag::Move { idx: i, grab: tick_of(pos.x) - ed.notes[i].at } });
                         let n = &ed.notes[i];
                         hear = Some((n.key.clone(), n.vel, n.len));
-                        ed.last_len = n.len.max(1);
                     }
                 }
             }
@@ -855,10 +859,10 @@ impl St {
                         Some(i) => ed.selected = Some(i),
                         None => {
                             let row = (((pos.y - grid.top()) / row_h).floor() as usize).min(rows.len() - 1);
+                            // As long as the Notes box says, starting on that step (a beat lands on a beat).
+                            // With the steps off: as long as the last note stretched (a beat at first).
                             let at = snap_down(tick_of(pos.x), ed.snap).max(0);
-                            // As long as the last note drawn or picked up (a quarter at first), so a click
-                            // writes a note that can be seen and heard, not a sliver.
-                            let len = ed.last_len.max(1);
+                            let len = if ed.snap > 1 { ed.snap } else { ed.last_len.max(1) };
                             ed.notes.push(Note { at, len, key: rows[row].clone(), vel: 100, glide: 0 });
                             said = ed.notes.last().map(|n| format!("Added {}", note_words(n, sec)));
                             hear = Some((rows[row].clone(), 100, len));
@@ -1112,17 +1116,17 @@ impl St {
         if commit_notes {
             if ed.notes.is_empty() {
                 if t.parts.get(&section).is_some_and(|c| c.iter().any(|c| c.id() == ed.clip)) {
-                    self.track_call("remove_clip", json!({ "track": track, "section": section, "clip": ed.clip }), format!("{name} plays nothing in {part} now."), format!("removing {name}'s notes in {part}"));
+                    self.track_call("remove_clip", json!({ "track": track, "section": section, "clip": ed.clip }), format!("{name} plays nothing in {part} now."), format!("the notes of {name} in {part}"));
                 }
             } else {
                 let mut notes = ed.notes.clone();
                 notes.sort_by(|a, b| a.at.cmp(&b.at).then(a.key.cmp(&b.key)));
-                self.track_call("set_clip", notes_args(&track, &section, &ed.clip, &notes), said.map(|s| format!("{s} ({name}, {part}).")).unwrap_or_else(|| format!("Changed {name}'s notes in {part}.")), format!("{name}'s notes in {part}"));
+                self.track_call("set_clip", notes_args(&track, &section, &ed.clip, &notes), said.as_ref().map(|s| format!("{s} ({name}, {part}).")).unwrap_or_else(|| format!("Changed the notes of {name} in {part}.")), if said.is_some() { format!("a note of {name} in {part}") } else { format!("the notes of {name} in {part}") });
             }
         }
         if let Some(i) = commit_audio {
             if let Some(a) = ed.audio.get(i) {
-                self.track_call("set_clip", audio_args(&track, &section, a), format!("Changed {name}'s recording in {part}."), format!("{name}'s recording in {part}"));
+                self.track_call("set_clip", audio_args(&track, &section, a), format!("Changed the recording of {name} in {part}."), format!("the recording of {name} in {part}"));
             }
         }
         if let Some(i) = remove_curve {
@@ -1215,7 +1219,16 @@ fn note_words(n: &Note, sec: &SecInfo) -> String {
     let bar = sec.bar_ticks().max(1);
     let at = n.at.max(0);
     let beat = at % bar;
-    let pos = if beat % TPQ == 0 { format!("{}.{}", at / bar + 1, beat / TPQ + 1) } else { format!("{}.{} and a bit", at / bar + 1, beat / TPQ + 1) };
+    // "beat 4 of bar 1", "beat 2 and a half of bar 3": the bar.beat numbers mean nothing to a guitarist.
+    let (b, part) = (beat / TPQ + 1, beat % TPQ);
+    let frac = match part * 4 {
+        0 => "",
+        x if x == TPQ => " and a quarter",
+        x if x == 2 * TPQ => " and a half",
+        x if x == 3 * TPQ => " and three quarters",
+        _ => " and a bit",
+    };
+    let pos = format!("beat {b}{frac} of bar {}", at / bar + 1);
     let what = match &n.key {
         Key::Pitch(k) => song::theory::key_name(*k),
         Key::Row(r) => r.clone(),

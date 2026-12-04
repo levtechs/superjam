@@ -621,7 +621,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, whole_free: None, before: false, before_song: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: Vec::new(), prebuild: None, prebuilt_for: None, before: false, before_song: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.load_history();
         b.run(job_rx);
     })?;
@@ -695,11 +695,14 @@ struct Builder {
     /// A keep's undo record, until the keep's answer gives it a name.
     kept_undo: Option<KeepUndo>,
     song_view: Option<(u64, Arc<SongView>)>,
-    /// The whole song's sound, by `whole_key`.
-    whole_loops: Option<(u64, Arc<Loops>)>,
-    /// The song's own tracks and buses one by one, for the whole-song loops they were made with (by the loops'
-    /// address): the mixer plays their mute, solo, level and pan at once from these.
-    whole_free: Option<(usize, Arc<Vec<render::mix::FreeStem>>)>,
+    /// The whole song's sound by `whole_key`, newest first, with the song's own tracks and buses one by one (the
+    /// mixer plays their mute, solo, level and pan at once from these). Two while an agent's song draft waits
+    /// (its version and the one before it, so "Before the changes" only swaps them), else one.
+    whole_loops: Vec<Whole>,
+    /// The version before an agent's waiting draft, being made on its own thread: (its whole_key, the answer).
+    prebuild: Option<(u64, Receiver<anyhow::Result<Whole>>)>,
+    /// The last version a prebuild was started for, so a failed one is not tried again and again.
+    prebuilt_for: Option<u64>,
     /// Playing the accepted song instead of the agent's waiting change.
     before: bool,
     /// The song heard while `before` is on (the one before the agent's changes).
@@ -953,7 +956,8 @@ impl Builder {
                         Ok(())
                     });
                 }
-                Ok(Job::Refresh) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Job::Refresh) => {}
+                Err(RecvTimeoutError::Timeout) => self.prepare_before(),
             }
             self.look();
         }
@@ -1467,8 +1471,13 @@ impl Builder {
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age.as_secs() < 6 * 3600);
-            if let Some(parent) = song.as_ref().map(|s| s.parent).filter(|&p| p > 0 && recent) {
-                self.record("the last change to the song (from before you opened it)".into(), None, Step::Song { before: parent, draft: None });
+            if let Some((now, parent)) = song.as_ref().map(|s| (s, s.parent)).filter(|&(_, p)| p > 0 && recent) {
+                // Say what Undo will take back, read from the version it goes back to.
+                let label = match song::store::read_version(&self.ctx.session.dir, parent) {
+                    Some(then) => crate::ui::undo_words(&then, now),
+                    None => "the last change to the song (from before you opened it)".to_string(),
+                };
+                self.record(label, None, Step::Song { before: parent, draft: None });
             }
         }
         let earlier: Option<song::Song> = if self.before && self.whole {
@@ -1499,7 +1508,7 @@ impl Builder {
         }
         // Opening a project: show the song at once and let the sound follow.
         if let (true, Some(s), true) = (self.whole, &song, self.key.is_empty()) {
-            if self.whole_loops.as_ref().map(|w| w.0) != Some(whole_key(s)) {
+            if !self.whole_loops.iter().any(|w| w.0 == whole_key(s)) {
                 if let Some(sv) = self.song_view(s) {
                     let frames = (sv.total_s * render::RATE as f64) as usize;
                     let ph = Arc::new(Loops {
@@ -1521,7 +1530,7 @@ impl Builder {
             }
         }
         if let (true, Some(s), false) = (self.whole, &song, self.key.is_empty()) {
-            let stale = self.whole_loops.as_ref().filter(|w| w.0 != whole_key(s)).map(|w| w.1.clone());
+            let stale = if self.whole_loops.iter().any(|w| w.0 == whole_key(s)) { None } else { self.whole_loops.first().map(|w| w.1.clone()) };
             if let Some(old) = stale {
                 if let Ok(view) = self.view(&st, &old, song.as_ref(), "updating") {
                     self.send(Event::Updated { view });
@@ -1553,7 +1562,7 @@ impl Builder {
                     return;
                 }
                 let t_mix = std::time::Instant::now();
-                let free = self.whole_free.as_ref().filter(|(p, _)| *p == Arc::as_ptr(&loops) as usize).map(|f| f.1.clone());
+                let free = self.whole_loops.iter().find(|w| Arc::ptr_eq(&w.1, &loops)).map(|w| w.2.clone());
                 let built = self.ctx.setup(&st).and_then(|setup| Mix::new(loops, &setup)).map(|mut m| {
                     if let Some(f) = free {
                         m.set_free(f);
@@ -1655,7 +1664,7 @@ impl Builder {
         render::sources::write_wav(path, &x, render::RATE)?;
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let secs = x.l.len() as f64 / render::RATE as f64;
-        let mut text = format!("The song is saved as \"{name}\" ({}:{:02}). \"Show the file\" opens its folder.", (secs / 60.0) as u32, (secs % 60.0) as u32);
+        let mut text = format!("The song is saved as \"{name}\" ({}:{:02}), in the project's exports folder (File > Show in Finder).", (secs / 60.0) as u32, (secs % 60.0) as u32);
         // The file runs on past the last bar while the final notes ring out: say so, or the length looks wrong.
         if let Ok(perf) = song::perform(&song) {
             let tail = secs - perf.end_s;
@@ -1787,35 +1796,74 @@ impl Builder {
 
     fn whole_song(&mut self, song: &song::Song) -> anyhow::Result<Arc<Loops>> {
         let wk = whole_key(song);
-        if let Some((k, l)) = &self.whole_loops {
-            if *k == wk {
-                return Ok(l.clone());
+        if let Some(i) = self.whole_loops.iter().position(|w| w.0 == wk) {
+            let w = self.whole_loops.remove(i);
+            let l = w.1.clone();
+            self.whole_loops.insert(0, w);
+            return Ok(l);
+        }
+        // Already being made on its own thread ("Before the changes" pressed early): wait for that one.
+        let w = match self.prebuild.take() {
+            Some((k, rx)) if k == wk => rx.recv().map_err(|_| anyhow::anyhow!("the earlier version could not be made")).and_then(|r| r),
+            other => {
+                self.prebuild = other;
+                make_whole(song, &mut self.stems, &self.ctx.session.dir)
             }
-        }
-        let t0 = std::time::Instant::now();
-        let perf = song::perform(song)?;
-        let t1 = std::time::Instant::now();
-        let mut tracks = song::render::stems_cached_in(song, &perf, render::RATE, &mut self.stems, Some(&self.ctx.session.dir))?;
-        // The song's own tracks, mixed to one stereo stem the mixer adds to the master (none for a song without).
-        let dir = self.ctx.session.dir.clone();
-        let resolve = move |id: &str| sj::song_tools::track_block(&dir, id);
-        let mut free = Vec::new();
-        match song::render::add_tracks_live(song, &perf, &mut tracks, Some(&resolve)) {
-            Ok(f) => free = f.map(|f| f.live).unwrap_or_default(),
-            Err(e) => {
-                eprintln!("the song's tracks could not be rendered: {e:#}");
-                tracks.truncate(render::sources::SOURCES.len());
-            }
-        }
-        if std::env::var_os("SJ_TRACE").is_some() {
-            eprintln!("timing: whole song: perform {} ms, band and tracks {} ms", t1.duration_since(t0).as_millis(), t1.elapsed().as_millis());
-        }
-        let first = perf.placed.first().context("the song has no sections in its order")?;
-        let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
-        let l = Arc::new(Loops { rate: render::RATE, frames: tracks.iter().map(|t| t.l.len()).max().unwrap_or(0), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
-        self.whole_loops = Some((wk, l.clone()));
-        self.whole_free = Some((Arc::as_ptr(&l) as usize, Arc::new(free)));
+        }?;
+        let l = w.1.clone();
+        self.whole_loops.insert(0, w);
+        self.whole_loops.truncate(self.whole_keep());
         Ok(l)
+    }
+
+    /// How many whole-song sounds to hold: two while an agent's song draft waits (so the person can switch
+    /// between it and the version before it at once) and the window uses under a third of the Mac's memory (the
+    /// share at which an `sj` process stops itself), else one.
+    fn whole_keep(&self) -> usize {
+        let waiting = song::draft::path(&self.ctx.session.dir).exists();
+        if waiting && song::guard::footprint() < song::guard::physical() / 3 { 2 } else { 1 }
+    }
+
+    /// While nothing else is happening and an agent's song draft waits: make the version before it on its own
+    /// thread, so that "Before the changes" only swaps the two. A finished one is put in place here too.
+    fn prepare_before(&mut self) {
+        if let Some((k, rx)) = self.prebuild.take() {
+            match rx.try_recv() {
+                Ok(Ok(w)) => {
+                    if self.whole_keep() > 1 && !self.whole_loops.iter().any(|x| x.0 == k) {
+                        self.whole_loops.truncate(1);
+                        self.whole_loops.push(w);
+                    }
+                }
+                Ok(Err(e)) => eprintln!("the version before the agent's changes could not be made ahead: {e:#}"),
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.prebuild = Some((k, rx)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+            return;
+        }
+        if !self.whole || self.before || self.whole_keep() < 2 {
+            return;
+        }
+        let dir = self.ctx.session.dir.clone();
+        let Ok(Some((_, Some(mut old)))) = song::draft::pending(&dir) else { return };
+        if old.order.is_empty() {
+            return;
+        }
+        old.dir = Some(dir.clone());
+        old.fill_played_bpm();
+        let wk = whole_key(&old);
+        if self.prebuilt_for == Some(wk) || self.whole_loops.iter().any(|w| w.0 == wk) {
+            return;
+        }
+        self.prebuilt_for = Some(wk);
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new().name("before-the-changes".into()).spawn(move || {
+            let mut stems = song::render::StemCache::default();
+            let _ = tx.send(make_whole(&old, &mut stems, &dir));
+        });
+        if spawned.is_ok() {
+            self.prebuild = Some((wk, rx));
+        }
     }
 
     /// The song laid out in time. Worked out once per song version.
@@ -3056,6 +3104,37 @@ mod failed_call_tests {
 
 /// What the whole song's sound is made from: its version, and for a song with tracks the files those read
 /// (the library, samples, blocks), so editing one of them makes the sound again.
+/// A whole song's sound: (its whole_key, the loops, the song's own tracks and buses one by one).
+type Whole = (u64, Arc<Loops>, Arc<Vec<render::mix::FreeStem>>);
+
+/// Renders the whole song: the band through `stems` (the window's cache of band parts), the song's own tracks
+/// through the shared piece caches.
+fn make_whole(song: &song::Song, stems: &mut song::render::StemCache, dir: &std::path::Path) -> anyhow::Result<Whole> {
+    let wk = whole_key(song);
+    let t0 = std::time::Instant::now();
+    let perf = song::perform(song)?;
+    let t1 = std::time::Instant::now();
+    let mut tracks = song::render::stems_cached_in(song, &perf, render::RATE, stems, Some(dir))?;
+    // The song's own tracks, mixed to one stereo stem the mixer adds to the master (none for a song without).
+    let d = dir.to_path_buf();
+    let resolve = move |id: &str| sj::song_tools::track_block(&d, id);
+    let mut free = Vec::new();
+    match song::render::add_tracks_live(song, &perf, &mut tracks, Some(&resolve)) {
+        Ok(f) => free = f.map(|f| f.live).unwrap_or_default(),
+        Err(e) => {
+            eprintln!("the song's tracks could not be rendered: {e:#}");
+            tracks.truncate(render::sources::SOURCES.len());
+        }
+    }
+    if std::env::var_os("SJ_TRACE").is_some() {
+        eprintln!("timing: whole song: perform {} ms, band and tracks {} ms", t1.duration_since(t0).as_millis(), t1.elapsed().as_millis());
+    }
+    let first = perf.placed.first().context("the song has no sections in its order")?;
+    let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
+    let l = Arc::new(Loops { rate: render::RATE, frames: tracks.iter().map(|t| t.l.len()).max().unwrap_or(0), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
+    Ok((wk, l, Arc::new(free)))
+}
+
 fn whole_key(song: &song::Song) -> u64 {
     match song::track_render::inputs_stamp(song) {
         0 => song.rev,
