@@ -425,19 +425,38 @@ class _CurveB:
         return self
 
 
+def _named_apart(chain: list) -> list:
+    """Blocks used twice in one chain get names ('bell', 'bell 2') so curves can tell them apart."""
+    seen: set = set()
+    out = []
+    for b in chain:
+        b = dict(b)
+        label = b.get("name") or b["block"]
+        if label in seen:
+            n = 2
+            while f"{b['block']} {n}" in seen:
+                n += 1
+            label = b["name"] = f"{b['block']} {n}"
+        seen.add(label)
+        out.append(b)
+    return out
+
+
 class _Owner:
     """What tracks and buses share: blocks, sends, curves, ducking."""
 
     def fx(self, block: str, slider: float | None = None, name: str | None = None, **options):
-        """Add a block to the chain (in order). See sj.fx()."""
+        """Add a block to the chain (in order). See sj.fx(). The same block twice: the second is called
+        '<block> 2' (curves say 'fx:bell 2.freq') unless you give it a name."""
         self._fx.append(fx(block, slider, name, **options))
+        self._fx = _named_apart(self._fx)
         self._set["fx"] = self._fx
         return self
 
     def _chain(self, k, v) -> bool:
         """`fx=[...]` replaces the whole chain, `sends={bus: db}` all sends."""
         if k == "fx":
-            self._fx = [b if isinstance(b, dict) else fx(b) for b in v]
+            self._fx = _named_apart([b if isinstance(b, dict) else fx(b) for b in v])
             self._set["fx"] = self._fx
         elif k == "sends":
             self._sends = {b: float(d) for b, d in dict(v).items()}
@@ -463,6 +482,10 @@ class _Owner:
         """A setting that moves over time: 'level' (dB), 'pan' (-1..1), 'send:<bus>' (dB), 'fx:<block>' (its
         slider), 'fx:<block>.<option>' (an option, in its unit) or 'sound:<control>' (an instrument control,
         e.g. 'sound:cutoff'). Inside a section with a curve the curve rules; elsewhere the plain setting holds."""
+        # Asking twice for the same setting gives the same curve, so two ramps in one section become one curve.
+        for c in self._curves:
+            if c.param == param:
+                return c
         c = _CurveB(self, param)
         self._curves.append(c)
         return c
@@ -834,7 +857,7 @@ class Song:
             if v is not None:
                 t._set[k] = v
         if fx is not None:
-            t._fx = list(fx)
+            t._fx = _named_apart([b if isinstance(b, dict) else globals()["fx"](b) for b in fx])
             t._set["fx"] = t._fx
         return t
 
@@ -844,7 +867,7 @@ class Song:
         if b is None:
             b = self._buses[name] = Bus(self, name)
         if fx is not None:
-            b._fx = list(fx)
+            b._fx = _named_apart([x if isinstance(x, dict) else globals()["fx"](x) for x in fx])
             b._set["fx"] = b._fx
         if level_db is not None:
             b._set["level_db"] = level_db
@@ -856,7 +879,7 @@ class Song:
         """The master chain everything plays through (before SuperJam's safety limiter). `fx=` replaces the
         blocks an agent put there before; the person's own master blocks stay. level_db runs from -24 to 12."""
         if fx is not None:
-            self._master["fx"] = list(fx)
+            self._master["fx"] = _named_apart([x if isinstance(x, dict) else globals()["fx"](x) for x in fx])
         if level_db is not None:
             self._master["level_db"] = level_db
 
