@@ -266,3 +266,40 @@ fn a_preview_note_plays_while_stopped() {
     assert_eq!(*heard.last().unwrap(), (0.0, 0.0));
     remote.empty_trash();
 }
+
+/// A free track muted, brought back and turned down through `Msg::FreeGains` is heard in the very next buffer,
+/// without waiting for a new mixer.
+#[test]
+fn free_track_gains_are_heard_within_one_buffer() {
+    use render::mix::{FreeStem, Mix, Packed, Setup};
+    use std::sync::Arc;
+    let frames = RATE as usize * 4;
+    let tone: Vec<f32> = (0..frames).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
+    let st = kit::Stem { l: tone.clone(), r: tone.clone() };
+    let mut tracks = vec![kit::Stem::default(); render::sources::SOURCES.len()];
+    tracks.push(st.clone());
+    let loops = Arc::new(render::sources::Loops { rate: RATE, frames, bpm: 120.0, beats: 8.0, tracks, about: String::new() });
+    let mut mix = Mix::new(loops, &Setup::default()).unwrap();
+    let stem = FreeStem { id: "t1".into(), bus: false, level_db: 0.0, pan: 0.0, level_moves: false, pan_moves: false, heard: true, sound: Packed::pack(&st, &[(0, frames)], |_| 1.0) };
+    mix.set_free(Arc::new(vec![stem]));
+    let (mut core, mut remote) = engine::new(RATE);
+    remote.send(Msg::Swap(Box::new(mix))).ok().unwrap();
+    remote.send(Msg::Play(true)).ok().unwrap();
+    let mut buf = vec![0.0f32; BUF * 2];
+    let rms = |b: &[f32]| (b.iter().map(|x| x * x).sum::<f32>() / b.len() as f32).sqrt();
+    for _ in 0..20 {
+        core.fill(&mut buf, 2);
+    }
+    let on = rms(&buf);
+    assert!(on > 0.1, "{on}");
+    let mut g = [[0.0f32; 2]; engine::MAX_FREE];
+    remote.send(Msg::FreeGains(g)).ok().unwrap();
+    core.fill(&mut buf, 2);
+    // It slides down over about 3 ms (no click), then is silent for the rest of the buffer.
+    assert!(rms(&buf[BUF + 64..]) < 1e-3, "muted, still {}", rms(&buf[BUF + 64..]));
+    assert!(worst_step(&buf.chunks(2).map(|f| f[0]).collect::<Vec<_>>()) < 0.02);
+    g[0] = [0.5, 0.5];
+    remote.send(Msg::FreeGains(g)).ok().unwrap();
+    core.fill(&mut buf, 2);
+    assert!((rms(&buf[BUF + 64..]) - on * 0.5).abs() < on * 0.05, "half: {} against {on}", rms(&buf[BUF + 64..]));
+}

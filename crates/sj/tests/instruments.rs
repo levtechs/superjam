@@ -29,10 +29,13 @@ fn make_keep_and_play_an_instrument() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut ctx = Ctx::new(Session::open(Some(dir.clone())).unwrap());
 
-    // Refused: too loud, an octave off, and one that never stops ringing.
+    // Kept with a warning: too loud (the track level fixes it).
     let loud = SYNTH.replace("* 0.2)", "* 1.5)");
     let o = sj::tools::call(&mut ctx, "create_instrument", &json!({"name": "Loud", "code": loud}), None);
-    assert!(o.is_error && o.text.contains("peaks at"), "{}", o.text);
+    assert!(!o.is_error && o.text.contains("loud: a 4-note chord"), "{}", o.text);
+    let o = sj::tools::call(&mut ctx, "reject_instrument", &json!({"id": "loud"}), None);
+    assert!(!o.is_error, "{}", o.text);
+    // Refused: an octave off, and one that never stops ringing.
     let octave = SYNTH.replace("os.sawtooth(freq) +", "os.sawtooth(freq * 2) +").replace("os.sawtooth(freq * 1.004)", "os.sawtooth(freq * 2.008)");
     let o = sj::tools::call(&mut ctx, "create_instrument", &json!({"name": "Octave", "code": octave}), None);
     assert!(o.is_error && o.text.contains("cents from the asked"), "{}", o.text);
@@ -41,7 +44,7 @@ fn make_keep_and_play_an_instrument() {
     assert!(o.is_error && o.text.contains("4 s after"), "{}", o.text);
     let o = sj::tools::call(&mut ctx, "create_instrument", &json!({"name": "Broken", "code": "process = ;"}), None);
     assert!(o.is_error && o.text.contains("does not compile"), "{}", o.text);
-    assert!(!dir.join("instruments/loud").exists() && !dir.join("instruments/broken").exists());
+    assert!(!dir.join("instruments/broken").exists());
 
     // Made as a draft.
     let o = call(&mut ctx, "create_instrument", json!({"name": "Soft saw", "description": "two detuned saws, gently filtered", "code": SYNTH, "range": ["C2", "C6"]}));

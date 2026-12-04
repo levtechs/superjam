@@ -19,11 +19,11 @@ use crate::builder::{BlockView, Event, Handle, Job, LogLine, View};
 use crate::engine::{self, Core, Input, Msg, Output, Remote};
 use crate::widgets::{self, BAD, BRAND, DRAFT, dim, pct, target_colour, target_title};
 use egui::{Color32, RichText, Stroke, Ui, vec2};
-use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use egui_dock::{DockArea, DockState, Node, NodeIndex, Style, TabViewer};
 use render::mix::Mix;
 use render::sources::{DRUM_BUSES, SOURCES, TARGETS};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,18 @@ struct Edit {
     at: Instant,
 }
 
+/// Mute, solo, level and pan of a free track or bus, as the person last set them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FreeEdit {
+    pub mute: bool,
+    pub solo: bool,
+    pub level_db: f32,
+    pub pan: f32,
+    /// When the person set it (seconds since the program started): one the song never shows (the change failed
+    /// or was undone at once) is let go after a while.
+    pub at: f64,
+}
+
 pub struct St {
     /// Play was asked for while the sound was being prepared.
     pub play_when_ready: bool,
@@ -102,6 +114,11 @@ pub struct St {
     pub problem: Option<String>,
     audio_note: Option<String>,
     waiting: Option<Box<Mix>>,
+    /// The song's own tracks and buses one by one in the newest mixer sent to the engine (see `push_free`).
+    free: std::sync::Arc<Vec<render::mix::FreeStem>>,
+    /// Mute, solo, level and pan the person set on a free track or bus (by (is a bus, id or name)) that the song
+    /// on screen does not show yet: heard at once, until the song catches up.
+    pub(crate) free_edits: BTreeMap<(bool, String), FreeEdit>,
     last: Instant,
     load: f32,
     busy: u32,
@@ -138,6 +155,8 @@ pub struct St {
     seq_done: u64,
     /// The loop range the engine was last told, and whether the song stops at its end.
     pub(crate) view_range: (Option<(usize, usize)>, bool),
+    /// Space in the Editor: its clip playing alone (or with the band), round its bars.
+    pub(crate) clip_play: Option<editor::ClipPlay>,
     /// A panel to bring to the front (or open) after this frame.
     pub(crate) want_panel: Option<Tab>,
     /// A loop choice the person made that the background thread has not shown back yet.
@@ -239,6 +258,9 @@ pub struct App {
     visited: bool,
     /// The start page's lists, read from disk at most once a second rather than every frame.
     home_lists: Option<(std::time::Instant, Vec<sj::session::Project>, Vec<sj::session::Project>)>,
+    /// How wide the Blocks column was before the note editor came to the front and narrowed it, to give back
+    /// when the editor goes behind or closes.
+    blocks_was: Option<f32>,
 }
 
 impl App {
@@ -378,6 +400,7 @@ impl App {
             home_ui: home::Home::default(),
             visited: false,
             home_lists: None,
+            blocks_was: None,
             st: St {
                 project,
                 want_project: None,
@@ -402,6 +425,8 @@ impl App {
                 problem: None,
                 audio_note,
                 waiting: None,
+                free: Default::default(),
+                free_edits: BTreeMap::new(),
                 last: Instant::now(),
                 load: 0.0,
                 busy: 0,
@@ -424,6 +449,7 @@ impl App {
                 kept_mark: false,
                 seq_done: 0,
                 view_range: (None, false),
+                clip_play: None,
                 want_panel: None,
                 sel_want: None,
                 sel_copy: 0,
@@ -485,7 +511,13 @@ impl App {
             if let Some(at) = self.dock.find_tab(&Tab::Song) {
                 let _ = self.dock.set_active_tab(at);
                 let (surface, node) = (at.surface, at.node);
-                let [_, below] = self.dock[surface].split_below(node, 0.26, vec![tab]);
+                // The note editor takes most of the column (the song keeps ~30%, two or three tracks), and the
+                // row under the song (Mixer, Agents) gives way so the notes have room on a small screen.
+                let editor = matches!(tab, Tab::Editor);
+                if editor && let Some(p) = node.parent() && let Node::Vertical(v) = &mut self.dock[surface][p] && node.is_left() {
+                    v.fraction = v.fraction.max(0.8);
+                }
+                let [_, below] = self.dock[surface].split_below(node, if editor { 0.4 } else { 0.26 }, vec![tab]);
                 self.dock.set_focused_node_and_surface(egui_dock::NodePath { surface, node: below });
                 return;
             }
@@ -520,6 +552,42 @@ impl App {
             Tab::Mixer | Tab::Agents => {
                 self.dock.main_surface_mut().split_below(root, 0.62, vec![tab]);
             }
+        }
+    }
+
+    /// While the note editor is in front, a Blocks column beside it is narrowed to about 200 points (the notes
+    /// need the width); it gets its width back when the editor goes behind or closes.
+    fn fit_blocks(&mut self) {
+        const NARROW: f32 = 200.0;
+        let front = self.dock.find_tab(&Tab::Editor).is_some_and(|at| self.dock[at.surface][at.node].get_leaf().is_some_and(|l| l.active == at.tab));
+        let Some(at) = self.dock.find_tab(&Tab::Blocks) else {
+            self.blocks_was = None;
+            return;
+        };
+        let Some(parent) = at.node.parent() else { return };
+        let tree = &mut self.dock[at.surface];
+        // Only a column of its own, side by side with the rest.
+        let alone = tree[at.node].get_leaf().is_some_and(|l| l.tabs.len() == 1);
+        let Node::Horizontal(split) = &mut tree[parent] else { return };
+        if !alone || split.rect.width() <= NARROW * 2.0 {
+            return;
+        }
+        let w = split.rect.width();
+        match (front, self.blocks_was) {
+            (true, None) => {
+                let was = split.fraction;
+                let narrow = if at.node.is_right() { 1.0 - NARROW / w } else { NARROW / w };
+                let wider = if at.node.is_right() { narrow > was } else { narrow < was };
+                if wider {
+                    self.blocks_was = Some(was);
+                    split.fraction = narrow;
+                }
+            }
+            (false, Some(was)) => {
+                split.fraction = was;
+                self.blocks_was = None;
+            }
+            _ => {}
         }
     }
 
@@ -645,10 +713,15 @@ impl App {
         // focused" would swallow K and Space after every click, and Space would press that button again:
         // take Space before any widget sees it.
         let typing = typing_now(&ctx);
-        if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
-            // With the editor in front (or under the pointer), Space loops the part it shows.
+        let space = |m| !typing && ctx.input_mut(|i| i.consume_key(m, egui::Key::Space));
+        // Shift first: a plain Space would take Shift+Space too.
+        let band = space(egui::Modifiers::SHIFT);
+        let plain = !band && space(egui::Modifiers::NONE);
+        if plain || band {
+            // With the editor in front (or under the pointer), Space plays only the clip it shows; Shift+Space
+            // plays it with the band.
             let in_editor = matches!(self.dock.find_active_focused(), Some((_, Tab::Editor)));
-            self.st.space(in_editor);
+            self.st.space(in_editor, band);
         }
         if !typing && ctx.input(|i| i.key_pressed(egui::Key::Home)) {
             // Home goes back to the start, as in a DAW (the toolbar button goes first when room is short).
@@ -697,9 +770,16 @@ impl App {
         // The take and "Play it yourself" are panels that come and go with what they show.
         self.follow(Tab::Take, takes::is_open(&ctx));
         self.follow(Tab::PlayIt, playit::is_open(&ctx));
+        self.fit_blocks();
         egui::CentralPanel::default().show(ui, |ui| {
             DockArea::new(&mut self.dock)
-                .style(Style::from_egui(ui.style()))
+                .style({
+                    // A panel can be pulled down to a strip (the Mixer under an open note editor on a
+                    // small screen), not just to 175 points.
+                    let mut s = Style::from_egui(ui.style());
+                    s.separator.extra = 70.0;
+                    s
+                })
                 .show_leaf_collapse_buttons(false)
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut Viewer { st: &mut self.st });
@@ -791,7 +871,7 @@ fn write_tape(snap: TapeSnap) -> TapeOut {
     let TapeSnap { x, from, rate, restored_end, old_ms, dir } = snap;
     let loud = |v: &f32| v.abs() >= 0.01;
     let (Some(a), Some(b)) = (x.iter().position(loud), x.iter().rposition(loud)) else { return TapeOut::Nothing };
-    if b - a < rate as usize / 2 {
+    if b - a < rate as usize / 2 || !jam::sounds_like_playing(&x[a..=b], rate) {
         return TapeOut::Nothing;
     }
     // What is left is all from last time: leave its file as it is.
@@ -863,7 +943,7 @@ fn restore_tape(project: &std::path::Path, core: &mut Core, rate: u32) -> Option
         hound::SampleFormat::Int => r.samples::<i16>().flatten().map(|v| v as f32 / 32768.0).collect(),
         hound::SampleFormat::Float => r.samples::<f32>().flatten().collect(),
     };
-    if x.is_empty() {
+    if x.is_empty() || !jam::sounds_like_playing(&x, rate) {
         return None;
     }
     let keep = (crate::engine::TAPE_SECONDS * rate as f64) as usize;
@@ -1296,6 +1376,11 @@ impl St {
         let _ = self.remote.send(Msg::Play(false));
     }
 
+    /// The output's peak meter now (both sides), for timing runs.
+    pub fn out_meter(&self) -> f32 {
+        self.meter[0].max(self.meter[1])
+    }
+
     pub fn toggle_play(&mut self) {
         if self.preparing() {
             // Not ready yet: play as soon as it is (pressing again cancels).
@@ -1575,10 +1660,103 @@ impl St {
 
     fn send_waiting(&mut self) {
         if let Some(mix) = self.waiting.take() {
-            if let Err(Msg::Swap(m)) = self.remote.send(Msg::Swap(mix)) {
-                self.waiting = Some(m);
+            let free = mix.free.clone();
+            match self.remote.send(Msg::Swap(mix)) {
+                Err(Msg::Swap(m)) => self.waiting = Some(m),
+                _ => {
+                    self.free = free;
+                    self.push_free();
+                }
             }
         }
+    }
+
+    /// A free track's or bus's mute, solo, level or pan as the person just set it: heard at once (the tool call
+    /// that keeps it in the song follows).
+    pub(crate) fn free_edit(&mut self, bus: bool, id: &str, f: impl FnOnce(&mut FreeEdit)) {
+        let cur = self.free_state(bus, id);
+        let e = self.free_edits.entry((bus, id.to_string())).or_insert(cur);
+        f(e);
+        e.at = started().elapsed().as_secs_f64();
+        self.push_free();
+    }
+
+    /// A set_track or set_bus call about to go out: its mute, solo, level and pan are heard at once.
+    pub(crate) fn live_free(&mut self, tool: &str, args: &serde_json::Value) {
+        let (bus, id) = match tool {
+            "set_track" => (false, args.get("track")),
+            "set_bus" => (true, args.get("name")),
+            _ => return,
+        };
+        let Some(id) = id.and_then(|v| v.as_str()).map(String::from) else { return };
+        let (b, f, n) = (|k: &str| args.get(k).and_then(|v| v.as_bool()), |k: &str| args.get(k).and_then(|v| v.as_f64()).map(|x| x as f32), args.as_object().map(|o| o.len()).unwrap_or(0));
+        if n == 0 || !(b("mute").is_some() || b("solo").is_some() || f("level_db").is_some() || f("pan").is_some()) {
+            return;
+        }
+        self.free_edit(bus, &id, |e| {
+            if let Some(x) = b("mute") {
+                e.mute = x;
+            }
+            if let Some(x) = b("solo") {
+                e.solo = x;
+            }
+            if let Some(x) = f("level_db") {
+                e.level_db = x;
+            }
+            if let Some(x) = f("pan") {
+                e.pan = x;
+            }
+        });
+    }
+
+    /// A free track's or bus's settings as the song on screen has them, with the person's newer ones on top.
+    fn free_state(&self, bus: bool, id: &str) -> FreeEdit {
+        if let Some(e) = self.free_edits.get(&(bus, id.to_string())) {
+            return *e;
+        }
+        let tv = self.view.as_ref().and_then(|v| v.tracks.as_ref());
+        let shown = if bus {
+            tv.and_then(|t| t.buses.iter().find(|b| b.name == id)).map(|b| FreeEdit { mute: b.mute, solo: false, level_db: b.level_db, pan: b.pan, at: 0.0 })
+        } else {
+            tv.and_then(|t| t.tracks.iter().find(|x| x.id == id)).map(|x| FreeEdit { mute: x.mute, solo: x.solo, level_db: x.level_db, pan: x.pan, at: 0.0 })
+        };
+        shown.unwrap_or_default()
+    }
+
+    /// Sends the engine the gain of each free track and bus now (relative to how the newest mixer has them).
+    fn push_free(&mut self) {
+        // SJ_NO_LIVE=1: the old way (heard only after the re-render), for timing the difference.
+        if std::env::var_os("SJ_NO_LIVE").is_some() {
+            return;
+        }
+        // Settings the song on screen now shows are no longer the person's alone.
+        let now = started().elapsed().as_secs_f64();
+        let shown: Vec<(bool, String)> = self.free_edits.keys().filter(|(b, id)| {
+            let e = self.free_edits[&(*b, id.clone())];
+            if now - e.at > 30.0 {
+                return true;
+            }
+            let tv = self.view.as_ref().and_then(|v| v.tracks.as_ref());
+            if *b {
+                tv.and_then(|t| t.buses.iter().find(|x| &x.name == id)).is_some_and(|x| x.mute == e.mute && x.level_db == e.level_db && x.pan == e.pan)
+            } else {
+                tv.and_then(|t| t.tracks.iter().find(|x| &x.id == id)).is_some_and(|x| x.mute == e.mute && x.solo == e.solo && x.level_db == e.level_db && x.pan == e.pan)
+            }
+        }).cloned().collect();
+        for k in shown {
+            self.free_edits.remove(&k);
+        }
+        if self.free.is_empty() {
+            return;
+        }
+        let any_solo = self.view.as_ref().and_then(|v| v.tracks.as_ref()).map(|t| t.tracks.iter().any(|x| self.free_state(false, &x.id).solo)).unwrap_or(false);
+        let mut g = [[0.0f32; 2]; crate::engine::MAX_FREE];
+        for (i, f) in self.free.iter().enumerate().take(crate::engine::MAX_FREE) {
+            let e = self.free_state(f.bus, &f.id);
+            let heard = !e.mute && (f.bus || !any_solo || e.solo) && self.clip_only().is_none_or(|t| f.bus || t == f.id);
+            g[i] = f.gain(heard, e.level_db, e.pan);
+        }
+        let _ = self.remote.send(Msg::FreeGains(g));
     }
 
     fn slider_value(&self, b: &BlockView) -> f32 {
@@ -1623,10 +1801,15 @@ impl St {
                 view.gains_db[i] = e.value;
             }
         }
-        let (gain, audible) = view.levels();
+        let (gain, mut audible) = view.levels();
+        if self.clip_only().is_some() {
+            // Space in the Editor: only the clip it shows is heard.
+            audible = [false; SOURCES.len()];
+        }
         let group = |i: usize, name: &str| pedal::db_to_lin(self.edits.get(&key_gain(name)).map(|e| e.value).unwrap_or(view.group_db[i]));
         let (drums, master) = (group(0, "drums"), group(1, "master"));
         let _ = self.remote.send(Msg::Levels { gain, audible, drums, master });
+        self.push_free();
     }
 
     /// A strip under the toolbar while an agent's song changes wait for a decision.
@@ -1950,7 +2133,9 @@ impl St {
             };
             if v.whole {
                 let looping = v.section.as_ref().map(|id| song::section_label(v, id));
+                let clip = self.clip_play_label();
                 let (text, tip) = match &looping {
+                    _ if clip.is_some() => (RichText::new(clip.unwrap_or_default()).color(BRAND).strong(), "Space in the Editor plays the clip it shows, round its bars. Space stops."),
                     Some(name) => (RichText::new(format!("Looping {name}")).color(BRAND).strong(), "Play goes round this part. Click to play the song on through instead."),
                     None => (RichText::new("Song").weak(), "Play plays the song through. Click a part's name in Song (or Loop on an idea) to loop it."),
                 };
@@ -2314,12 +2499,13 @@ pub(crate) fn after_solo_text(view: &View) -> String {
     }
 }
 
-/// Reads a level typed into a fader: "-6", "+3.5", "-6 dB".
-fn parse_db(t: &str) -> Option<f64> {
-    t.trim().trim_end_matches("dB").trim().trim_start_matches('+').parse::<f64>().ok()
-}
-
 /// Whether a text field (a name, chords, a number being typed) has the keyboard.
 fn typing_now(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.focused()).is_some_and(|f| egui::text_edit::TextEditState::load(ctx, f).is_some())
+}
+
+/// When the window started, for timing the person's edits.
+fn started() -> &'static std::time::Instant {
+    static T: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T.get_or_init(std::time::Instant::now)
 }

@@ -1662,3 +1662,32 @@ fn idea_move(view: &View, iv: &IdeaView) -> Option<(String, crate::builder::KeyF
     let f = crate::builder::key_fit(&iv.chords, &main).filter(|f| f.shift != 0 && f.outside.len() <= 1)?;
     Some((main, f))
 }
+
+/// True when the sound has real playing in it: at least a second, in all, of tenth-of-a-second stretches
+/// loud enough to be an instrument or a voice. Room noise, a knock or a cable touch does not count, so a
+/// project nobody played in never says it has playing left over.
+pub(crate) fn sounds_like_playing(x: &[f32], rate: u32) -> bool {
+    let w = (rate as usize / 10).max(1);
+    let loud = x.chunks(w).filter(|c| c.len() == w && (c.iter().map(|v| v * v).sum::<f32>() / w as f32).sqrt() >= 0.03).count();
+    loud >= 10
+}
+
+#[cfg(test)]
+mod playing_tests {
+    use super::sounds_like_playing;
+
+    #[test]
+    fn a_knock_in_room_noise_is_not_playing() {
+        let rate = 48000;
+        let mut x: Vec<f32> = (0..rate * 9).map(|i| 0.001 * ((i * 7919 % 13) as f32 - 6.0) / 6.0).collect();
+        for v in &mut x[rate * 3..rate * 3 + rate / 5] {
+            *v = 0.25;
+        }
+        assert!(!sounds_like_playing(&x, rate as u32));
+        // Two seconds of a strummed chord is.
+        for (i, v) in x[rate * 5..rate * 7].iter_mut().enumerate() {
+            *v = 0.2 * (i as f32 * 0.05).sin();
+        }
+        assert!(sounds_like_playing(&x, rate as u32));
+    }
+}

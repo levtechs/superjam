@@ -42,8 +42,12 @@ struct Cols {
 
 impl Cols {
     /// `inline_need` is the width the widest row's sends, ducking and effects take in a row (0: no row has any).
-    fn new(width: f32, inline_need: f32, duck: f32) -> Cols {
-        let name = (width * 0.2).clamp(64.0, 140.0);
+    /// `names` is the widest name; the name column grows to it (up to 180) while the fader keeps its room.
+    fn new(width: f32, inline_need: f32, duck: f32, names: f32) -> Cols {
+        let least = (width * 0.2).clamp(64.0, 140.0);
+        let want = (names + 8.0).clamp(least, 180.0);
+        let rest = 2.0 * BTN + PAN + 5.0 * GAP + if inline_need > 0.0 { MENUS } else { 0.0 };
+        let name = if width - want - rest >= FADER_LEAST + 40.0 { want } else { least };
         let fixed = name + 2.0 * BTN + PAN + 5.0 * GAP;
         let inline = inline_need > 0.0 && width - fixed - inline_need >= FADER_ROOM;
         let one = inline_need > 0.0 && !inline && width - fixed - MENUS < FADER_LEAST;
@@ -81,16 +85,82 @@ fn row(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// A fader that fills its cell, the value after it in dB.
-/// Too narrow for both: the fader fills the cell and its value is left out (the cell cuts it off).
-fn fader_width(ui: &mut Ui, w: f32) {
-    ui.spacing_mut().slider_width = if w < 120.0 { (w - 4.0).max(30.0) } else { w - 64.0 };
+/// Where 0 dB sits along a fader: three quarters of the way up, as on a desk.
+const UNITY: f32 = 0.75;
+
+/// A fader position (0 to 1) as dB. Below 0 dB the scale bends, so the last few dB before 0 take the most room
+/// (a short drag near 0 is a small change); above 0 it is straight.
+fn pos_db(pos: f32, lo: f32, hi: f32) -> f32 {
+    let pos = pos.clamp(0.0, 1.0);
+    if pos >= UNITY { hi * (pos - UNITY) / (1.0 - UNITY) } else { lo * ((UNITY - pos) / UNITY).powf(1.6) }
+}
+
+fn db_pos(db: f32, lo: f32, hi: f32) -> f32 {
+    if db >= 0.0 { UNITY + (1.0 - UNITY) * (db / hi).min(1.0) } else { UNITY - UNITY * (db / lo).clamp(0.0, 1.0).powf(1.0 / 1.6) }
+}
+
+/// What a fader did this frame: `v` is the value to show (it follows the drag), `done` is set once, when the
+/// person lets go (or double-clicks it back to 0).
+struct Fade {
+    v: f32,
+    done: bool,
+}
+
+/// A level fader `w` wide (the value after it when there is room), from `lo` to `hi` dB. Drag it; hold Shift
+/// to move it finely; double-click for 0. The value it is being dragged to is kept under `key` until let go.
+fn fader(ui: &mut Ui, key: &str, now: f32, lo: f32, hi: f32, w: f32, tip: &str) -> Fade {
+    let id = egui::Id::new(("fader", key));
+    let held: Option<f32> = ui.data(|d| d.get_temp(id));
+    let mut v = held.unwrap_or(now);
+    let text_w = if w < 120.0 { 0.0 } else { 60.0 };
+    let rail_w = (w - text_w - 4.0).max(30.0);
+    let (rect, r) = ui.allocate_exact_size(vec2(rail_w, ROW_H), egui::Sense::click_and_drag());
+    let r = r.on_hover_text(format!("{tip}\nDrag; hold Shift to move it finely. Double-click for 0.")).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    let mut done = false;
+    let inner = rect.shrink2(vec2(7.0, 0.0));
+    if r.dragged() {
+        let fine = ui.input(|i| i.modifiers.shift);
+        let dx = r.drag_delta().x / inner.width().max(1.0) * if fine { 0.15 } else { 1.0 };
+        if dx != 0.0 {
+            v = pos_db(db_pos(v, lo, hi) + dx, lo, hi);
+        }
+        ui.data_mut(|d| d.insert_temp(id, v));
+    } else if held.is_some() {
+        ui.data_mut(|d| d.remove::<f32>(id));
+    }
+    if r.drag_stopped() {
+        done = true;
+    }
+    if r.double_clicked() {
+        v = 0.0;
+        done = true;
+    }
+    v = (v * 10.0).round() / 10.0;
+    if ui.is_rect_visible(rect) {
+        let vis = ui.visuals();
+        let y = rect.center().y;
+        let p = |pos: f32| inner.left() + inner.width() * pos;
+        let rail = egui::Rect::from_min_max(egui::pos2(inner.left(), y - 2.0), egui::pos2(inner.right(), y + 2.0));
+        ui.painter().rect_filled(rail, 2.0, vis.widgets.inactive.bg_fill);
+        let at = p(db_pos(v, lo, hi));
+        let fill = egui::Rect::from_min_max(rail.min, egui::pos2(at, rail.max.y));
+        ui.painter().rect_filled(fill, 2.0, vis.selection.bg_fill);
+        // A tick at 0, where most levels end up.
+        let z = p(UNITY);
+        ui.painter().line_segment([egui::pos2(z, y - 6.0), egui::pos2(z, y + 6.0)], egui::Stroke::new(1.0, vis.weak_text_color()));
+        let knob = if r.hovered() || r.dragged() { vis.widgets.hovered.fg_stroke.color } else { vis.widgets.inactive.fg_stroke.color };
+        ui.painter().circle_filled(egui::pos2(at, y), 6.0, knob);
+    }
+    if text_w > 0.0 {
+        ui.add_sized([text_w, ROW_H], egui::Label::new(RichText::new(format!("{v:+.1} dB")).monospace().small()));
+    }
+    Fade { v, done: done && (v - now).abs() > 1e-3 }
 }
 
 /// A track's or bus's level: answers once, when the person lets go.
 fn held_level(ui: &mut Ui, w: f32, key: &str, now: f32, tip: &str) -> Option<f32> {
-    fader_width(ui, w);
-    held_slider(ui, key, now, -40.0..=12.0, tip, |v| format!("{v:+.1} dB"))
+    let f = fader(ui, key, now, -40.0, 12.0, w, tip);
+    f.done.then_some(f.v)
 }
 
 /// Where a track sits, left to right: drag sideways. Answers once, when the person lets go.
@@ -148,7 +218,7 @@ fn buttons_w(items: &[f32]) -> f32 {
 
 /// The width a track's sends, ducking (`duck` wide) and effects take in a row, with dividers between them.
 fn track_need(ui: &Ui, tv: &TracksView, t: &Track, duck: f32) -> f32 {
-    let sends: Vec<f32> = tv.buses.iter().map(|b| button_w(ui, &b.name)).collect();
+    let sends: Vec<f32> = tv.buses.iter().map(|b| send_w(ui, &b.name)).collect();
     let fx: Vec<f32> = t.fx.iter().map(|f| button_w(ui, &fx_name(f))).collect();
     let mut w = duck;
     if !sends.is_empty() {
@@ -173,7 +243,17 @@ impl St {
         let duck = tv.as_ref().map(|tv| tv.tracks.iter().map(|t| button_w(ui, &duck_text(tv, t))).fold(0.0, f32::max)).unwrap_or(0.0);
         let need = tv.as_ref().map(|tv| tv.tracks.iter().map(|t| track_need(ui, tv, t, duck)).chain(tv.buses.iter().map(|b| bus_need(ui, b))).fold(0.0, f32::max)).unwrap_or(0.0);
         // Room for the scroll bar, so the rows that scroll line up with the ones above them.
-        let c = Cols::new(ui.available_width() - 14.0, need, duck);
+        let name_w = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), egui::TextStyle::Body.resolve(ui.style()), Color32::WHITE).size().x);
+        let mut names = name_w("Everything");
+        if let Some(tv) = &tv {
+            for n in tv.tracks.iter().map(|t| t.name.as_str()).chain(tv.buses.iter().map(|b| b.name.as_str())) {
+                names = names.max(name_w(n));
+            }
+        }
+        for s in SOURCES {
+            names = names.max(name_w(target_title(s)));
+        }
+        let c = Cols::new(ui.available_width() - 14.0, need, duck, names);
 
         // Always in view, above the rows that scroll: everything together, and what solo is doing.
         row(ui, |ui| {
@@ -250,6 +330,7 @@ impl St {
             ui.data_mut(|d| d.insert_temp(key, name));
         });
         if let Some((tool, args, say, label)) = act {
+            self.live_free(&tool, &args);
             self.track_call(&tool, args, say, label);
         }
     }
@@ -342,12 +423,12 @@ impl St {
     /// The level of the whole kit (0) or of everything (1).
     fn group_fader(&mut self, ui: &mut Ui, view: &View, i: usize, name: &'static str, w: f32, hint: &str) {
         let key = key_gain(name);
-        let mut db = self.edits.get(&key).map(|e| e.value).unwrap_or(view.group_db[i]);
-        let before = db;
-        fader_width(ui, w);
-        let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1).update_while_editing(false)).on_hover_text(hint);
-        if r.drag_stopped() || (r.changed() && !r.dragged()) {
-            let new = (db * 10.0).round() / 10.0;
+        let now = self.edits.get(&key).map(|e| e.value).unwrap_or(view.group_db[i]);
+        let before = now;
+        let f = fader(ui, &format!("group-{name}"), now, -24.0, 6.0, w, hint);
+        let db = f.v;
+        if f.done {
+            let new = db;
             let old = view.group_db[i];
             let what = if name == "master" { "everything" } else { name };
             self.mix_change(format!("making {what} {}", if new > old { "louder" } else { "quieter" }), |me| {
@@ -406,7 +487,7 @@ impl St {
         }
         let name = target_title(s).to_lowercase();
         row(ui, |ui| {
-            cell(ui, c.name, |ui| ui.add(egui::Label::new(RichText::new(&title).color(if quiet { ui.visuals().weak_text_color() } else { target_colour(s) })).truncate()).on_hover_text(hint.clone()));
+            cell(ui, c.name, |ui| ui.add(egui::Label::new(RichText::new(&title).color(if quiet { ui.visuals().weak_text_color() } else { target_colour(s) })).truncate()).on_hover_text(format!("{title}\n{hint}")));
             cell(ui, BTN, |ui| {
                 if ui.selectable_label(muted, "M").on_hover_text("Mute: silence this. Click again to bring it back.").clicked() {
                     self.set_mute(&[s], !muted);
@@ -420,10 +501,10 @@ impl St {
                 }
             });
             cell(ui, c.fader, |ui| {
-                fader_width(ui, c.fader);
-                let r = ui.add(egui::Slider::new(&mut db, -24.0..=6.0).custom_formatter(|v, _| format!("{v:+.1} dB")).custom_parser(parse_db).max_decimals(1).update_while_editing(false)).on_hover_text("How loud this is. Higher is louder; 6 more is about twice as loud.");
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    let new = (db * 10.0).round() / 10.0;
+                let f = fader(ui, &format!("lane-{s}"), db, -24.0, 6.0, c.fader, "How loud this is. Higher is louder; 6 more is about twice as loud.");
+                db = f.v;
+                if f.done {
+                    let new = db;
                     let old = view.gains_db[i];
                     self.mix_change(format!("making the {name} {}", if new > old { "louder" } else { "quieter" }), |me| {
                         me.call("set_mix", json!({ "target": s, "level_db": new }));
@@ -549,19 +630,12 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
     if c.inline {
         for b in &tv.buses {
             let now = t.sends.get(&b.name).copied();
-            let r = ui.add(egui::Button::new(&b.name).selected(now.is_some())).on_hover_text(match now {
-                Some(db) => format!("{} goes to {} ({db:+.0} dB). Click to stop; right-click for how much.", t.name, b.name),
-                None => format!("Click to send some of {} to {}.", t.name, b.name),
-            });
-            if r.clicked() {
-                *act = toggle_send(&b.name, now.is_none());
-            }
-            if let Some(db) = now {
-                r.context_menu(|ui| {
-                    if let Some(a) = send_amount(ui, &b.name, db) {
-                        *act = Some(a);
-                    }
-                });
+            if let Some(a) = send_button(ui, &format!("{key}-send-{}", b.name), &t.name, &b.name, now, &toggle_send, &|db| {
+                let mut sends = t.sends.clone();
+                sends.insert(b.name.clone(), db);
+                set_sends(sends, format!("Changed how much of {} goes to {}.", t.name, b.name), &b.name)
+            }) {
+                *act = Some(a);
             }
         }
         if !tv.buses.is_empty() {
@@ -677,6 +751,48 @@ fn track_extras(ui: &mut Ui, c: Cols, tv: &TracksView, t: &Track, key: &str, act
     }
 }
 
+/// The widest a send button gets: its name and an amount.
+fn send_w(ui: &Ui, bus: &str) -> f32 {
+    button_w(ui, &format!("{bus} -40"))
+}
+
+/// One send in a row: a button with the echo's name and, when on, how much goes there. Click switches it;
+/// drag it sideways for more or less (Shift: finely).
+fn send_button(ui: &mut Ui, key: &str, track: &str, bus: &str, now: Option<f32>, toggle: &dyn Fn(&str, bool) -> Act, amount: &dyn Fn(f32) -> Act) -> Act {
+    let id = egui::Id::new(("send", key));
+    let held: Option<f32> = ui.data(|d| d.get_temp(id));
+    let shown = held.or(now);
+    let text = match shown {
+        Some(db) => format!("{bus} {db:+.0}"),
+        None => bus.to_string(),
+    };
+    let sense = if now.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+    let r = ui.add_sized([send_w(ui, bus), 18.0], egui::Button::new(text).selected(now.is_some()).sense(sense)).on_hover_text(match now {
+        Some(db) => format!("{track} goes to {bus} ({db:+.0} dB). Drag sideways for more or less (hold Shift to go finely); click to stop."),
+        None => format!("Click to send some of {track} to {bus}."),
+    });
+    let r = if now.is_some() { r.on_hover_cursor(egui::CursorIcon::ResizeHorizontal) } else { r };
+    if let Some(db) = now {
+        if r.dragged() {
+            let fine = ui.input(|i| i.modifiers.shift);
+            let v = (shown.unwrap_or(db) + r.drag_delta().x * if fine { 0.03 } else { 0.15 }).clamp(-40.0, 6.0);
+            ui.data_mut(|d| d.insert_temp(id, v));
+        }
+        if r.drag_stopped() {
+            ui.data_mut(|d| d.remove::<f32>(id));
+            let v = (shown.unwrap_or(db) * 2.0).round() / 2.0;
+            if (v - db).abs() > 1e-3 {
+                return amount(v);
+            }
+            return None;
+        }
+    }
+    if r.clicked() {
+        return toggle(bus, now.is_none());
+    }
+    None
+}
+
 /// A menu button drawn lit (like a pressed button) when what it holds is in use.
 fn menu_lit(ui: &mut Ui, text: &str, lit: bool, f: impl FnOnce(&mut Ui)) -> egui::Response {
     let text = if lit { RichText::new(text).color(ui.visuals().selection.stroke.color) } else { RichText::new(text) };
@@ -702,19 +818,29 @@ mod tests {
     }
 
     #[test]
+    fn the_fader_is_slow_near_zero() {
+        for db in [-40.0, -12.0, -3.0, 0.0, 6.0, 12.0] {
+            assert!((pos_db(db_pos(db, -40.0, 12.0), -40.0, 12.0) - db).abs() < 0.01, "{db}");
+        }
+        // A tenth of the fader just under 0 is a few dB, not a dozen.
+        let step = -pos_db(UNITY - 0.1, -40.0, 12.0);
+        assert!(step > 1.0 && step < 5.0, "{step}");
+    }
+
+    #[test]
     fn columns_line_up_and_fit() {
         for w in [300.0, 500.0, 800.0, 1400.0] {
             for need in [0.0, 120.0, 600.0] {
-                let c = Cols::new(w, need, 80.0);
+                let c = Cols::new(w, need, 80.0, 60.0);
                 let total = c.name + 2.0 * BTN + c.fader + PAN + c.extra + 5.0 * GAP;
                 assert!(w < 400.0 || total <= w + 0.5, "{w} {need}: {total}");
                 assert!(c.fader <= FADER_MAX);
                 assert!(!c.inline || c.fader >= FADER_ROOM, "{w} {need}");
             }
         }
-        assert!(!Cols::new(500.0, 300.0, 80.0).inline);
-        assert!(!Cols::new(500.0, 300.0, 80.0).one);
-        assert!(Cols::new(300.0, 300.0, 80.0).one);
-        assert!(Cols::new(1400.0, 300.0, 80.0).inline);
+        assert!(!Cols::new(500.0, 300.0, 80.0, 60.0).inline);
+        assert!(!Cols::new(500.0, 300.0, 80.0, 60.0).one);
+        assert!(Cols::new(300.0, 300.0, 80.0, 60.0).one);
+        assert!(Cols::new(1400.0, 300.0, 80.0, 60.0).inline);
     }
 }

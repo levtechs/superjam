@@ -373,6 +373,11 @@ fn main() {
                         Some(r) => (true, r),
                         None => (false, rest),
                     };
+                    // "Shift+Space" holds Shift.
+                    let (shift, rest) = match rest.strip_prefix("Shift+") {
+                        Some(r) => (true, r),
+                        None => (false, rest),
+                    };
                     let k = match rest {
                         "Space" => egui::Key::Space,
                         "Enter" => egui::Key::Enter,
@@ -380,7 +385,9 @@ fn main() {
                         "Tab" => egui::Key::Tab,
                         other => egui::Key::from_name(other).ok_or_else(|| format!("no such key '{other}'"))?,
                     };
-                    if cmd {
+                    if shift {
+                        h.key_press_modifiers(egui::Modifiers::SHIFT, k);
+                    } else if cmd {
                         h.key_press_modifiers(egui::Modifiers::COMMAND, k);
                     } else {
                         h.key_press(k);

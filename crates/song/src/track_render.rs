@@ -35,6 +35,8 @@ pub struct FreeMix {
     pub ducks: Vec<DuckMeter>,
     /// For each of `tracks`, the stretches that hold sound (frames); outside them the track is silent.
     pub(crate) sounding: Vec<Arc<Vec<(usize, usize)>>>,
+    /// Only from `render_live`: each track and bus straight to the master on its own, for the player.
+    pub live: Vec<render::mix::FreeStem>,
 }
 
 /// How a track or bus with `duck` is pushed down: the gain the duck applies (0 dB = untouched), per place a
@@ -1604,19 +1606,26 @@ pub fn audition(track: &Track, dir: Option<&Path>, key: Key, vel: u8, dur_s: f64
 }
 
 pub fn render(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>) -> Result<Option<FreeMix>> {
-    render_keeping(song, perf, rate, resolve, true)
+    render_keeping(song, perf, rate, resolve, true, false)
 }
 
 /// `render` without keeping each track's sound: every track is added into the mix and let go as soon as it is
 /// made, so only a few tracks are in memory at once (`FreeMix::tracks` comes back empty). For playing.
 pub fn render_mix(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>) -> Result<Option<FreeMix>> {
-    render_keeping(song, perf, rate, resolve, false)
+    render_keeping(song, perf, rate, resolve, false, false)
+}
+
+/// `render_mix` for playing in the window: also each track and bus that goes straight to the master on its own
+/// (`FreeMix::live`), kept small, so the player can mute, solo and move it at once (`render::mix::FreeStem`).
+/// Muted buses are made too (not mixed), so unmuting one is heard at once.
+pub fn render_live(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>) -> Result<Option<FreeMix>> {
+    render_keeping(song, perf, rate, resolve, false, true)
 }
 
 /// How many tracks are made at once (each one runs its own pieces on every core).
 const TRACKS_AT_ONCE: usize = 4;
 
-fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>, keep: bool) -> Result<Option<FreeMix>> {
+fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Resolve>, keep: bool, live: bool) -> Result<Option<FreeMix>> {
     if song.tracks.is_empty() {
         return Ok(None);
     }
@@ -1631,6 +1640,34 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
     let any_solo = song.tracks.iter().any(|t| t.solo);
     let empty = || Stem { l: vec![0.0; frames], r: vec![0.0; frames] };
     let bus_index = |name: &str| song.buses.iter().position(|b| b.name == name);
+    // The fade at the end of a song that fades, as a gain per frame (the mix gets it below; a stem kept for the
+    // player gets it as it is packed).
+    let fade = (song.ending == "fade").then(|| {
+        let r = rate as f64;
+        let fade_s = 8f64.min(perf.end_s * 0.3);
+        (((perf.end_s - fade_s) * r) as usize, (perf.end_s * r) as usize)
+    });
+    let fade_gain = move |i: usize| match fade {
+        Some((a, b)) if i >= a => {
+            if i >= b {
+                0.0
+            } else {
+                (1.0 - (i - a) as f32 / (b - a) as f32).powi(2)
+            }
+        }
+        _ => 1.0,
+    };
+    let to_master = |out: &str| matches!(out, "master" | "") || bus_index(out).is_none();
+    let live_stem = |id: &str, bus: bool, level_db: f32, pan: f32, curves: &BTreeMap<String, Vec<Curve>>, heard: bool, st: &Stem, w: &[(usize, usize)]| render::mix::FreeStem {
+        id: id.to_string(),
+        bus,
+        level_db,
+        pan,
+        level_moves: has_curve(curves, "level"),
+        pan_moves: has_curve(curves, "pan"),
+        heard,
+        sound: render::mix::Packed::pack(st, w, fade_gain),
+    };
     struct Sum {
         master: Stem,
         inputs: Vec<Option<Stem>>,
@@ -1640,12 +1677,13 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
         waiting: BTreeMap<usize, Posted>,
         added: usize,
         err: Option<anyhow::Error>,
+        live: Vec<Option<render::mix::FreeStem>>,
     }
-    let sum = Mutex::new(Sum { master: empty(), inputs: song.buses.iter().map(|_| None).collect(), kept: song.tracks.iter().map(|_| None).collect(), notes: song.tracks.iter().map(|_| Vec::new()).collect(), waiting: BTreeMap::new(), added: 0, err: None });
+    let sum = Mutex::new(Sum { master: empty(), inputs: song.buses.iter().map(|_| None).collect(), kept: song.tracks.iter().map(|_| None).collect(), notes: song.tracks.iter().map(|_| Vec::new()).collect(), waiting: BTreeMap::new(), added: 0, err: None, live: song.tracks.iter().map(|_| None).collect() });
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for _ in 0..TRACKS_AT_ONCE.min(song.tracks.len()) {
-            let (ctx, sum, next, empty, bus_index) = (&ctx, &sum, &next, &empty, &bus_index);
+            let (ctx, sum, next, empty, bus_index, to_master, live_stem) = (&ctx, &sum, &next, &empty, &bus_index, &to_master, &live_stem);
             sc.spawn(move || loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(t) = song.tracks.get(i) else { break };
@@ -1654,7 +1692,13 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
                 }
                 let mut notes = Vec::new();
                 let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_track(t, ctx, &mut notes)));
+                // Packed here, outside the lock, so the tracks being made at once pack side by side.
+                let packed = match (&made, live && to_master(&t.out)) {
+                    (Ok(Ok((s, w))), true) => Some(live_stem(&t.id, false, t.level_db, t.pan, &t.curves, !(t.mute || (any_solo && !t.solo)), s, w)),
+                    _ => None,
+                };
                 let mut g = sum.lock().unwrap();
+                g.live[i] = packed;
                 let got = match made {
                     Ok(Ok(x)) => x,
                     Ok(Err(e)) => {
@@ -1699,7 +1743,8 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
             });
         }
     });
-    let Sum { mut master, mut inputs, kept, notes: by_track, err, .. } = sum.into_inner().unwrap();
+    let Sum { mut master, mut inputs, kept, notes: by_track, err, live: track_live, .. } = sum.into_inner().unwrap();
+    let mut live_stems: Vec<render::mix::FreeStem> = track_live.into_iter().flatten().collect();
     if let Some(e) = err {
         return Err(e);
     }
@@ -1724,10 +1769,16 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
     for i in bus_order(&song.buses)? {
         let b = &song.buses[i];
         let Some(mut st) = inputs[i].take() else { continue };
-        if b.mute {
+        if b.mute && !(live && to_master(&b.out)) {
             continue;
         }
         channel_strip(&mut st, &b.fx, &b.curves, b.level_db, b.pan, b.duck.as_ref(), &ctx, &b.name)?;
+        if live && to_master(&b.out) {
+            live_stems.push(live_stem(&b.name, true, b.level_db, b.pan, &b.curves, !b.mute, &st, &[(0, frames)]));
+        }
+        if b.mute {
+            continue;
+        }
         match bus_index(&b.out) {
             Some(j) if b.out != "master" => add_scaled(inputs[j].get_or_insert_with(empty), &st, &Err(1.0)),
             _ => add_scaled(&mut master, &st, &Err(1.0)),
@@ -1754,7 +1805,7 @@ fn render_keeping(song: &Song, perf: &Performance, rate: u32, resolve: Option<Re
     if let Some(d) = disk::dir(&ctx) {
         disk::prune(&d);
     }
-    Ok(Some(FreeMix { stereo: master, tracks, notes, buses: bus_out, ducks, sounding }))
+    Ok(Some(FreeMix { stereo: master, tracks, notes, buses: bus_out, ducks, sounding, live: live_stems }))
 }
 
 /// Each track's peak and its loudness in every place a section plays (before mute and solo).

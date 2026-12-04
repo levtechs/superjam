@@ -38,6 +38,7 @@ kick.pattern("drop-1", "x... x... x... x...", "kick", vel=115)
 
 clap = song.track("Clap", sound=hits).send("Verb", -12)
 clap.pattern("drop-1", "....x.......x...", "clap")
+clap.feel(vary=0.1, loose=3)                           # played, not pasted: each hit a little different
 
 bass = song.track("Wobble", sound="wobble", role="bass").duck(by="Kick", depth=0.8, release="1/8")
 for pos, name in song.chords_of("drop-1"):
@@ -54,8 +55,9 @@ fx = song.track("Build FX", fx=[sj.fx("filter", mode=0)])
 fx.audio(sj.at("build-1", 1), "out/riser-8bar.wav", fade_in=0)
 fx.curve("fx:filter.cutoff").ramp(sj.at("build-1", 1), sj.at("drop-1", 1), 200, 12000, "exp")
 
+song.reference("happy.mp3")                            # the record you are aiming at (the original, or one in the style)
 print(song.submit(note="build and first drop"))        # one draft the person can keep, part by part
-print(song.render())                                   # measure it: loudness, bands, clipping, per section
+print(song.render())                                   # measure it: loudness, bands, punch, movement, against the reference
 ```
 
 ## Time
@@ -86,6 +88,7 @@ number. `role` (drums, bass, guitar, keys, lead, voice, fx; anything else gives 
 | `t.fx(block, slider, **options)`, `t.send(bus, db)`, `t.duck(by=track, depth, release)` | Effects, sends, ducking |
 | `t.curve(param).set(pos, v)` / `.ramp(start, end, from, to, "lin"|"exp")` | Change over time |
 | `t.curve(param).lfo(start, end, every="1/8", shape="tri", lo, hi, phase=0)` | Wobble in time with the song |
+| `t.feel(vary=0.08, loose=0, rows=None)` | Played, not pasted: each note's velocity moves by up to `vary` and its start by up to `loose` ms; the same on every run. `rows` limits it (`["hat", "clap"]`) |
 | `t.clear(section)` | Empty the track in that section (before writing it again) |
 | `t.set(level_db=, pan=, sound=, out=, fx=[...], sends={bus: db}, ...)` | Change settings; `fx=` replaces the chain |
 
@@ -184,6 +187,14 @@ For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for 
   A part of your draft they left out when keeping is treated the same: re-running does not bring it back.
 - `song.render()` returns SuperJam's numbers: loudness per section and per track, bands, clipping, a picture path.
   Fix the music by changing the script (a note, a level, a curve), not by processing the WAV.
+- **Compare with a real record.** `song.reference("/abs/or/relative/song.mp3")` once, and every `song.render()`
+  adds "Against '<name>', yours minus its": octave bands, loudness, punch (how far hits stand above the body) and
+  movement (how much the loudness changes over the song). Without one, the band line compares with a smooth
+  average curve, which most real records are not; do not chase that line hard. A good remix reference is the
+  original song or a track in the style you were asked for.
+- **Make it breathe.** Real records move: quiet parts are quiet so the big parts hit (movement 4 LU or more is
+  common in dance music; under 2.5 sounds flat). Give repeated hits `t.feel(...)` and 2-4 recordings per
+  hat or clap (`alt` in `sj.kit`), and vary sends and velocities between sections instead of one level for all.
 - `song.export("/abs/path/song.wav", loudness=-9)` writes the finished WAV.
 - `song.summary()` lists what the change holds; `song.change()` is the JSON itself (the `apply_song_change` format).
 - **whole_song=True** means the script is the whole song. Sections, tracks and buses it does not name are removed
@@ -192,7 +203,8 @@ For a filter sweep, put the filter at slider 1 and move `fx:filter.cutoff`; for 
   them in the window or leave them out by giving your sections new names. With `whole_song=False` the script only
   adds and changes.
 - Render WAVs: SuperJam keeps the last 3 automatic renders. To keep one for your own analysis, name it:
-  `song.render(name="check-2")` keeps `<project>/renders/check-2.wav`. Before writing your own analysis, try
+  `song.render(name="check-2")` keeps it (the answer gives its path, in SuperJam's cache folder; the last 5 named
+  renders stay). Before writing your own analysis, try
   `sj call measure_tracks` (loudness per track and section, bands, what masks what).
 - `sj call measure_tracks '{"by":"bar","section":["drop-1"],"tracks":["Kick","Sub"]}'`: loudness per bar per track, all of them together, and the low end (under 120 Hz) per bar.
 - `sj call measure_tracks '{"bands":"low","section":"drop-1"}'`: the low end in 1/3 octaves (25-250 Hz) per track and

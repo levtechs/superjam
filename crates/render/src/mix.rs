@@ -79,6 +79,14 @@ pub struct Mix {
     /// Whether the song's own tracks (the extra entry after `SOURCES` in the loops, already
     /// mixed) are heard: with no solo or the master soloed.
     pub free_audible: bool,
+    /// The song's own tracks and buses that go straight to the master, one by one, so muting, soloing or moving
+    /// one is heard at once: what is played is the mixed tracks plus each one times (its gain now minus the gain it
+    /// was mixed with). Set by `set_free`; empty without.
+    pub free: Arc<Vec<FreeStem>>,
+    /// The gain each of `free` has now, per side (as mixed: `FreeStem::mixed`).
+    free_now: Vec<[f32; 2]>,
+    /// Where each gain is on its way to `free_now` (a change slides over about 3 ms, so it does not click).
+    free_cur: Vec<[f32; 2]>,
     bl: Vec<f32>,
     br: Vec<f32>,
     dl: Vec<f32>,
@@ -157,6 +165,9 @@ impl Mix {
             limiter: Limiter::default(),
             limit: true,
             free_audible: matches!(setup.solo.as_deref(), None | Some("master")),
+            free: Arc::new(Vec::new()),
+            free_now: Vec::new(),
+            free_cur: Vec::new(),
             bl: vec![0.0; MAX_BLOCK],
             br: vec![0.0; MAX_BLOCK],
             dl: vec![0.0; MAX_BLOCK],
@@ -168,6 +179,21 @@ impl Mix {
     pub fn set_levels(&mut self, gain: [f32; SOURCES.len()], audible: [bool; SOURCES.len()]) {
         self.gain = gain;
         self.audible = audible;
+    }
+
+    /// Gives the mixer the song's tracks one by one (see `free`). Not on the audio thread.
+    pub fn set_free(&mut self, free: Arc<Vec<FreeStem>>) {
+        self.free_now = free.iter().map(|f| f.mixed()).collect();
+        self.free_cur = self.free_now.clone();
+        self.free = free;
+    }
+
+    /// The gain of each of `free` now, in its order (from `FreeStem::gain`); missing ones keep theirs. Safe on
+    /// the audio thread.
+    pub fn set_free_gains(&mut self, g: &[[f32; 2]]) {
+        for (d, s) in self.free_now.iter_mut().zip(g) {
+            *d = *s;
+        }
     }
 
     /// Changes the whole kit's and the whole mix's level while playing. Safe on the audio thread.
@@ -385,6 +411,29 @@ impl Mix {
                         p = lo;
                     }
                 }
+                // A track or bus whose gain moved since it was mixed: add the difference.
+                let gstep = 1.0 / (self.loops.rate as f32 * 0.003);
+                for ((f, now), cur) in self.free.iter().zip(&self.free_now).zip(self.free_cur.iter_mut()) {
+                    let m = f.mixed();
+                    if *cur == m && *now == m {
+                        continue;
+                    }
+                    let (mut p, mut lg) = (self.pos, lg0);
+                    for k in 0..len {
+                        if lg != lt {
+                            lg = toward(lg, lt, ls);
+                        }
+                        cur[0] = toward(cur[0], now[0], gstep);
+                        cur[1] = toward(cur[1], now[1], gstep);
+                        let (a, b) = f.sound.at(p);
+                        ol[k] += a * (cur[0] - m[0]) * lg;
+                        or[k] += b * (cur[1] - m[1]) * lg;
+                        p += 1;
+                        if p == hi || p >= end {
+                            p = lo;
+                        }
+                    }
+                }
             }
             self.master.process(ol, or);
             if self.master_gain != 1.0 {
@@ -519,4 +568,151 @@ pub fn run_block(
 
 fn toward(x: f32, target: f32, step: f32) -> f32 {
     if x < target { (x + step).min(target) } else { (x - step).max(target) }
+}
+
+/// Frames in one piece of a `Packed` sound.
+pub const PACK_FRAMES: usize = 4096;
+
+/// A long stereo sound kept small: pieces of `PACK_FRAMES` frames, 16 bits a sample against the piece's own peak,
+/// one channel when both sides are the same, nothing for a silent piece. Reading a frame never allocates.
+#[derive(Default)]
+pub struct Packed {
+    pub frames: usize,
+    pieces: Vec<Option<Piece>>,
+}
+
+struct Piece {
+    scale: f32,
+    mono: bool,
+    /// Mono: one value a frame; stereo: left, right, left, ...
+    data: Box<[i16]>,
+}
+
+impl Packed {
+    /// `st` times `gain(frame)`, read only inside `sounding` (frames; elsewhere it is silence).
+    pub fn pack(st: &Stem, sounding: &[(usize, usize)], gain: impl Fn(usize) -> f32) -> Packed {
+        let frames = st.l.len().min(st.r.len());
+        let n = frames.div_ceil(PACK_FRAMES);
+        let mut pieces: Vec<Option<Piece>> = (0..n).map(|_| None).collect();
+        for (k, slot) in pieces.iter_mut().enumerate() {
+            let (a, b) = (k * PACK_FRAMES, ((k + 1) * PACK_FRAMES).min(frames));
+            if !sounding.iter().any(|&(x, y)| x < b && y > a) {
+                continue;
+            }
+            let g: Vec<f32> = (a..b).map(&gain).collect();
+            let (l, r) = (&st.l[a..b], &st.r[a..b]);
+            let peak = l.iter().chain(r).zip(g.iter().chain(&g)).fold(0f32, |m, (v, g)| m.max((v * g).abs()));
+            if peak == 0.0 || !peak.is_finite() {
+                continue;
+            }
+            let scale = peak / 32767.0;
+            let q = |v: f32| (v / scale).round().clamp(-32767.0, 32767.0) as i16;
+            let mono = l == r;
+            let data: Box<[i16]> = if mono {
+                l.iter().zip(&g).map(|(v, g)| q(v * g)).collect()
+            } else {
+                l.iter().zip(r).zip(&g).flat_map(|((a, b), g)| [q(a * g), q(b * g)]).collect()
+            };
+            *slot = Some(Piece { scale, mono, data });
+        }
+        Packed { frames, pieces }
+    }
+
+    /// The frame at `p` (left, right); silence past the end.
+    #[inline]
+    pub fn at(&self, p: usize) -> (f32, f32) {
+        match self.pieces.get(p / PACK_FRAMES) {
+            Some(Some(pc)) => {
+                let i = p % PACK_FRAMES;
+                if pc.mono {
+                    let v = pc.data.get(i).copied().unwrap_or(0) as f32 * pc.scale;
+                    (v, v)
+                } else {
+                    (pc.data.get(2 * i).copied().unwrap_or(0) as f32 * pc.scale, pc.data.get(2 * i + 1).copied().unwrap_or(0) as f32 * pc.scale)
+                }
+            }
+            _ => (0.0, 0.0),
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.pieces.iter().flatten().map(|p| p.data.len() * 2).sum()
+    }
+}
+
+/// One of the song's own tracks (or a bus) going straight to the master, as it was mixed: after its blocks, duck,
+/// level and pan, before mute and solo. With the settings it was mixed with, so a later gain is played as a
+/// difference to those.
+pub struct FreeStem {
+    /// Track id, or bus name for a bus.
+    pub id: String,
+    pub bus: bool,
+    pub level_db: f32,
+    pub pan: f32,
+    /// A curve moves the level (or pan): then the fader does not, and only mute and solo are heard at once.
+    pub level_moves: bool,
+    pub pan_moves: bool,
+    /// Whether it was in the mix (not muted, not left out by a solo).
+    pub heard: bool,
+    pub sound: Packed,
+}
+
+/// Constant-power pan with the middle at full level on both sides (-1 left .. 1 right), as the tracks are panned.
+pub fn pan_gains(p: f32) -> (f32, f32) {
+    let a = (p.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+    (a.cos() * std::f32::consts::SQRT_2, a.sin() * std::f32::consts::SQRT_2)
+}
+
+impl FreeStem {
+    /// The gain it was mixed with, per side.
+    pub fn mixed(&self) -> [f32; 2] {
+        if self.heard { [1.0, 1.0] } else { [0.0, 0.0] }
+    }
+
+    /// The gain to play it with now, relative to how it was mixed: `heard` from mute and solo now, with the
+    /// fader at `level_db` and the pan at `pan`.
+    pub fn gain(&self, heard: bool, level_db: f32, pan: f32) -> [f32; 2] {
+        if !heard {
+            return [0.0, 0.0];
+        }
+        let lv = if self.level_moves { 1.0 } else { 10f32.powf((level_db - self.level_db) / 20.0) };
+        let (mut l, mut r) = (lv, lv);
+        if !self.pan_moves && pan != self.pan {
+            let (a0, b0) = pan_gains(self.pan);
+            let (a1, b1) = pan_gains(pan);
+            // A side that was silent when mixed cannot be brought back here; it waits for the next mix.
+            if a0 > 1e-3 {
+                l *= a1 / a0;
+            }
+            if b0 > 1e-3 {
+                r *= b1 / b0;
+            }
+        }
+        [l, r]
+    }
+}
+
+#[cfg(test)]
+mod free_tests {
+    use super::*;
+
+    #[test]
+    fn packed_reads_back_close_and_silent_where_nothing_sounds() {
+        let n = 3 * PACK_FRAMES + 100;
+        let st = Stem { l: (0..n).map(|i| (i as f32 * 0.01).sin() * 0.5).collect(), r: (0..n).map(|i| (i as f32 * 0.01).sin() * 0.5).collect() };
+        let p = Packed::pack(&st, &[(0, PACK_FRAMES)], |_| 1.0);
+        assert!((p.at(100).0 - st.l[100]).abs() < 1e-4);
+        assert_eq!(p.at(2 * PACK_FRAMES), (0.0, 0.0));
+        assert_eq!(p.at(n + 10), (0.0, 0.0));
+    }
+
+    #[test]
+    fn gains_are_relative_to_how_it_was_mixed() {
+        let f = FreeStem { id: "t".into(), bus: false, level_db: -6.0, pan: 0.0, level_moves: false, pan_moves: false, heard: true, sound: Packed::default() };
+        assert_eq!(f.gain(true, -6.0, 0.0), [1.0, 1.0]);
+        assert_eq!(f.gain(false, -6.0, 0.0), [0.0, 0.0]);
+        assert!((f.gain(true, 0.0, 0.0)[0] - 2.0).abs() < 0.01);
+        let g = f.gain(true, -6.0, -1.0);
+        assert!(g[1] < 1e-3 && (g[0] - std::f32::consts::SQRT_2).abs() < 1e-3);
+    }
 }

@@ -15,6 +15,9 @@ mod brand {
 mod widgets {
     pub use superjam_app::widgets::*;
 }
+mod tracks {
+    pub use superjam_app::ui::tracks::*;
+}
 #[path = "../src/ui/home.rs"]
 mod home;
 use home::{Home, HomeAction};
@@ -168,7 +171,10 @@ fn the_home_page_lists_projects_and_makes_new_ones() {
     h.run();
     h.get_by_label("Agent song");
     shot(&mut h, "62-home-unlisted");
-    h.get_by_label("List").click();
+    // Listing is in the card's right-click menu.
+    h.get_by_label("Agent song").click_secondary();
+    h.run();
+    h.get_by_label("List under Recent").click();
     h.run();
     match h.state_mut().last.take() {
         Some(HomeAction::List(dir, true)) => assert_eq!(dir.canonicalize().unwrap(), outside.canonicalize().unwrap()),

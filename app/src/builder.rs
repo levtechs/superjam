@@ -500,6 +500,11 @@ pub struct DraftView {
     pub sections: Vec<String>,
     /// False when there was no song before these changes.
     pub can_go_back: bool,
+    /// True when there is an earlier song with parts in its order to play instead, so
+    /// "Hear it before" can play something different.
+    pub can_compare: bool,
+    /// The person's own edits the agent's latest change left alone (paths like "track:Kick/drop-1").
+    pub kept_theirs: Vec<String>,
     /// The first part whose chords changed under something the person recorded: (part, take id, lane).
     pub clash: Option<(String, String, String)>,
 }
@@ -594,6 +599,11 @@ pub struct Handle {
 /// Starts the thread. `wake` is called after every event so the window redraws.
 pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static) -> anyhow::Result<Handle> {
     let session = Session::open(session)?;
+    // A song an agent made before the person looked is where the person starts: what agents change next is a draft
+    // against it, not against an empty song.
+    if let Err(e) = song::draft::adopt(&session.dir) {
+        eprintln!("superjam: could not take the song as it is: {e:#}");
+    }
     let (jobs, job_rx) = channel::<Job>();
     let (ev_tx, events) = channel::<Event>();
     let working = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -611,7 +621,7 @@ pub fn start(session: Option<PathBuf>, wake: impl Fn() + Send + Clone + 'static)
         let _ = jam::keep_warm();
     });
     std::thread::Builder::new().name("superjam-builder".into()).spawn(move || {
-        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, before: false, before_song: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
+        let mut b = Builder { ctx: Ctx::new(session), tx: ev_tx, wake: Box::new(wake), key: String::new(), rev: None, log_len: 0, overview: None, said: String::new(), whole: false, stamp: (None, None, None), undos: Vec::new(), redos: Vec::new(), mix_before: None, renames: Vec::new(), history_saved: String::new(), kept_undo: None, song_view: None, whole_loops: None, whole_free: None, before: false, before_song: None, env_cache: None, stems: song::render::StemCache::default(), working: flag, answer: None };
         b.load_history();
         b.run(job_rx);
     })?;
@@ -687,6 +697,9 @@ struct Builder {
     song_view: Option<(u64, Arc<SongView>)>,
     /// The whole song's sound, by `whole_key`.
     whole_loops: Option<(u64, Arc<Loops>)>,
+    /// The song's own tracks and buses one by one, for the whole-song loops they were made with (by the loops'
+    /// address): the mixer plays their mute, solo, level and pan at once from these.
+    whole_free: Option<(usize, Arc<Vec<render::mix::FreeStem>>)>,
     /// Playing the accepted song instead of the agent's waiting change.
     before: bool,
     /// The song heard while `before` is on (the one before the agent's changes).
@@ -722,8 +735,13 @@ impl Builder {
                     self.before = on;
                     self.rev = None;
                     self.look();
-                    let text = if self.before { "Playing the song as it was before your agent's changes." } else { "Playing the song with your agent's changes." };
-                    self.send(Event::Called { name: "before".into(), text: text.into(), is_error: false });
+                    // Say what actually plays: look() turns `before` off when there is no earlier song.
+                    let (text, is_error) = match (on, self.before) {
+                        (true, true) => ("Now playing the song as it was before your agent's changes.", false),
+                        (true, false) => ("There is no earlier version to compare with: the song as it is now is the only one.", true),
+                        (false, _) => ("Now playing the song with your agent's changes.", false),
+                    };
+                    self.send(Event::Called { name: "before".into(), text: text.into(), is_error });
                 }
                 Ok(Job::Call { name, args, undo }) => {
                     // Any change by the person: what plays is the song as it is now.
@@ -1134,7 +1152,8 @@ impl Builder {
         self.send(Event::CanUndo(Some(label)));
     }
 
-    /// Where the undo history is kept, so Undo still works after the project is closed and opened again.
+    /// Where this opening's undo history is written (for looking into after a problem; it is not
+    /// read back when the project is opened again).
     fn history_path(&self) -> PathBuf {
         self.ctx.session.dir.join("undo.json")
     }
@@ -1154,26 +1173,13 @@ impl Builder {
         }
     }
 
-    /// Reads the undo history the project was last closed with. Each step checks that the song is
-    /// as it left it before it takes anything back, so a change made since (by an agent, say)
-    /// is never undone by mistake.
+    /// Undo starts empty each time a project is opened: it takes back only what was done since.
+    /// A history kept from an earlier opening took back changes the person did not remember
+    /// making (a level set by a script, a part an agent had changed since), so the file the last
+    /// opening left behind is dropped rather than read.
     fn load_history(&mut self) {
-        let Ok(text) = std::fs::read_to_string(self.history_path()) else {
-            return;
-        };
-        #[derive(serde::Deserialize)]
-        struct History {
-            #[serde(default)]
-            undos: Vec<Undoable>,
-            #[serde(default)]
-            redos: Vec<Redoable>,
-        }
-        if let Ok(h) = serde_json::from_str::<History>(&text) {
-            self.undos = h.undos;
-            self.redos = h.redos;
-            self.history_saved = text;
-            self.tell_undo_redo();
-        }
+        let _ = std::fs::remove_file(self.history_path());
+        self.tell_undo_redo();
     }
 
     /// Tells the window what Undo and Redo would do next.
@@ -1547,7 +1553,13 @@ impl Builder {
                     return;
                 }
                 let t_mix = std::time::Instant::now();
-                let built = self.ctx.setup(&st).and_then(|setup| Mix::new(loops, &setup));
+                let free = self.whole_free.as_ref().filter(|(p, _)| *p == Arc::as_ptr(&loops) as usize).map(|f| f.1.clone());
+                let built = self.ctx.setup(&st).and_then(|setup| Mix::new(loops, &setup)).map(|mut m| {
+                    if let Some(f) = free {
+                        m.set_free(f);
+                    }
+                    m
+                });
                 match built {
                     Ok(mix) => {
                         if std::env::var_os("SJ_TRACE").is_some() {
@@ -1787,9 +1799,13 @@ impl Builder {
         // The song's own tracks, mixed to one stereo stem the mixer adds to the master (none for a song without).
         let dir = self.ctx.session.dir.clone();
         let resolve = move |id: &str| sj::song_tools::track_block(&dir, id);
-        if let Err(e) = song::render::add_tracks(song, &perf, &mut tracks, Some(&resolve)) {
-            eprintln!("the song's tracks could not be rendered: {e:#}");
-            tracks.truncate(render::sources::SOURCES.len());
+        let mut free = Vec::new();
+        match song::render::add_tracks_live(song, &perf, &mut tracks, Some(&resolve)) {
+            Ok(f) => free = f.map(|f| f.live).unwrap_or_default(),
+            Err(e) => {
+                eprintln!("the song's tracks could not be rendered: {e:#}");
+                tracks.truncate(render::sources::SOURCES.len());
+            }
         }
         if std::env::var_os("SJ_TRACE").is_some() {
             eprintln!("timing: whole song: perform {} ms, band and tracks {} ms", t1.duration_since(t0).as_millis(), t1.elapsed().as_millis());
@@ -1798,6 +1814,7 @@ impl Builder {
         let beats: f64 = perf.placed.iter().map(|p| p.len_s * p.tempo / 60.0).sum();
         let l = Arc::new(Loops { rate: render::RATE, frames: tracks.iter().map(|t| t.l.len()).max().unwrap_or(0), bpm: first.tempo, beats, tracks, about: format!("the whole song '{}'", song.title) });
         self.whole_loops = Some((wk, l.clone()));
+        self.whole_free = Some((Arc::as_ptr(&l) as usize, Arc::new(free)));
         Ok(l)
     }
 
@@ -2352,6 +2369,8 @@ impl Builder {
                 changes: draft_words(old.as_ref(), cur, &ideas_of),
                 sections: old.as_ref().map(|o| song::draft::changed_sections(o, cur)).unwrap_or_else(|| cur.sections.iter().map(|s| s.id.clone()).collect()),
                 can_go_back: d["accepted_rev"].as_u64().unwrap_or(0) != 0,
+                can_compare: old.as_ref().is_some_and(|o| !o.order.is_empty()),
+                kept_theirs: song::draft::kept_notes(&self.ctx.session.dir).filter(|k| k.rev == cur.rev).map(|k| k.paths).unwrap_or_default(),
                 clash: old.as_ref().and_then(|o| {
                     cur.sections.iter().find_map(|s| {
                         let before = o.sections.iter().find(|x| x.id == s.id)?;

@@ -109,7 +109,7 @@ fn projects_are_made_and_switched_and_song_changes_wait_for_a_decision() {
     wait(&mut h, "the second draft to show", |a| a.st.view.as_ref().is_some_and(|v| v.song_draft.is_some()));
     shot(&mut h, "32-song-draft-again");
     assert!(app(&h).st.view.as_ref().unwrap().song_draft.as_ref().unwrap().can_go_back);
-    h.get_by_label("Undo song changes").click();
+    h.get_by_label("Don't keep").click();
     wait(&mut h, "the draft to be undone", |a| a.st.view.as_ref().is_some_and(|v| v.song_draft.is_none()));
     let song = song::store::load(&second).unwrap().unwrap();
     assert!(song.section("verse").unwrap().bass.is_none(), "the bass the agent added is gone again");

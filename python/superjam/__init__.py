@@ -10,6 +10,7 @@ Read README.md beside this file for the whole API.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -467,6 +468,13 @@ class _Owner:
         return c
 
 
+def _feel_rand(track, section, clip, at, key):
+    """Two numbers from -1 to 1 that depend only on the note's track, section, clip, place and key."""
+    h = hashlib.blake2b(f"{track}|{section}|{clip}|{at}|{key}".encode(), digest_size=8).digest()
+    a, b = int.from_bytes(h[:4], "little"), int.from_bytes(h[4:], "little")
+    return a / 0x7FFFFFFF - 1.0, b / 0x7FFFFFFF - 1.0
+
+
 class Track(_Owner):
     def __init__(self, song: "Song", name: str):
         self.song, self.name = song, name
@@ -479,6 +487,23 @@ class Track(_Owner):
         self._clip_sound: dict[tuple, str] = {}
         self._cleared: set[str] = set()
         self._auto: dict[str, int] = {}
+        self._feel: dict | None = None
+
+    def feel(self, vary: float = 0.08, loose: float = 0.0, rows=None):
+        """Makes the track sound played instead of pasted: every note's velocity moves by up to `vary` (0.08 = 8%) and
+        its start by up to `loose` milliseconds, early or late. Only `rows` (kit rows or note names) when given.
+        The changes are the same on every run (they come from the track, section, place and key), so re-running
+        your script does not change the notes. Hats, shakers, claps and played parts want it; a club kick usually
+        stays steady. Give hat and clap rows 2-4 recordings (`alt` in sj.kit) as well.
+
+            hats.feel(vary=0.12, loose=4)
+            drums.feel(vary=0.1, rows=["hat", "open-hat", "clap"])"""
+        if not 0 <= vary <= 0.5:
+            raise SuperJamError(f"track '{self.name}': feel vary runs from 0 to 0.5 (got {vary})")
+        if not 0 <= loose <= 30:
+            raise SuperJamError(f"track '{self.name}': feel loose runs from 0 to 30 ms (got {loose})")
+        self._feel = {"vary": float(vary), "loose": float(loose), "rows": None if rows is None else {str(r) for r in rows}}
+        return self
 
     def set(self, **settings):
         """Change settings: sound, role, out, level_db, pan, mute, solo, color, rename; fx=[...] replaces the chain,
@@ -989,8 +1014,13 @@ class Song:
                         if not isinstance(key, str) or not key:
                             raise SuperJamError(f"track '{t.name}': '{key}' is not a note or a kit row")
                         k = key
-                    n = [self._ticks(pos, f"note {key} on '{t.name}'"), max(1, int(round(ln.resolve(s["meter"])))), k,
-                         max(1, min(127, vel))]
+                    at = self._ticks(pos, f"note {key} on '{t.name}'")
+                    if t._feel and (t._feel["rows"] is None or str(key) in t._feel["rows"]):
+                        u1, u2 = _feel_rand(t.name, sid, cid, at, k)
+                        vel = vel * (1 + t._feel["vary"] * u1)
+                        if t._feel["loose"]:
+                            at = max(0, at + int(round(t._feel["loose"] / 1000 * s["tempo"] / 60 * TPQ * u2)))
+                    n = [at, max(1, int(round(ln.resolve(s["meter"])))), k, max(1, min(127, int(round(vel))))]
                     if glide:
                         n.append({"glide": int(round(glide.resolve(s["meter"])))})
                     notes.append(n)
@@ -1076,13 +1106,24 @@ class Song:
             a["over"] = list(over)
         return _call("apply_song_change", a)
 
-    def render(self, sections: list[str] | None = None, name: str | None = None, **extra) -> str:
+    def reference(self, path):
+        """A finished record to compare every later render() with, instead of pink noise: octave balance, loudness,
+        punch, width and how much the loudness moves, yours against it. For a remix, the original song; otherwise
+        a finished song in the style you are aiming for."""
+        self._reference = str(Path(path).expanduser().resolve())
+        return self
+
+    def render(self, sections: list[str] | None = None, name: str | None = None, reference=None, **extra) -> str:
         """render_song: SuperJam renders the song (draft included) and answers with measurements per section and per
         track and a picture path. Use it to check, then change numbers and submit again. Give `name` to keep the WAV as
-        renders/<name>.wav (automatic renders are pruned to the last 3); other render_song arguments (stems=True, ...) pass through."""
+        renders/<name>.wav (automatic renders are pruned to the last 3); `reference` (or song.reference(...) once)
+        compares the mix with a finished record; other render_song arguments (stems=True, ...) pass through."""
         if _dry():
             raise SuperJamError("render needs a project: run the script with `sj run`")
         a = {"as": self.as_, **extra}
+        ref = reference if reference is not None else getattr(self, "_reference", None)
+        if ref:
+            a["reference"] = str(Path(ref).expanduser().resolve())
         if sections:
             a["sections"] = sections
         if name:

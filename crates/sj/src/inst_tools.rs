@@ -38,7 +38,7 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "create_instrument",
-            description: "Makes a new instrument for this project from a Faust program (get_guide(\"Making instruments\") has the contract and starting programs). The program takes no input and has controls freq (Hz), gain (0..1) and gate (1 while the key is down); every note gets its own voice (16 at most). It is kept only when the checks pass: it compiles, sounds at three pitches across its range within 25 cents of the asked note, no NaN, a 4-note chord at full strength peaks under -0.5 dBFS, notes stop within 4 s of release, one voice costs under 2% of real time. A kept one is a draft the person keeps or discards; a song part plays it with set_part instrument \"custom:<id>\".",
+            description: "Makes a new instrument for this project from a Faust program (get_guide(\"Making instruments\") has the contract and starting programs). The program takes no input and has controls freq (Hz), gain (0..1) and gate (1 while the key is down); every note gets its own voice (16 at most). It is kept only when the checks pass: it compiles, makes sound, no NaN, notes stop within 4 s of release, one voice costs under 2% of real time, and where a clear pitch is heard it is within 25 cents of the asked note. A noisy or growling sound without a clear pitch and a loud one are kept with a warning, not refused. A kept one is a draft the person keeps or discards; a song part plays it with set_part instrument \"custom:<id>\".",
             schema: schema(
                 json!({
                     "name": {"type": "string", "description": "A short name the person sees, like 'Warm pad'."},
@@ -229,7 +229,7 @@ fn checks(c: &Custom, range: [u8; 2], info: &pedal::FaustInfo) -> Checked {
                 pitches.push(json!({"note": nm, "hz": f, "want_hz": want, "cents": ce, "level_db": level, "release_s": st.longest_release_s}));
             }
             None => {
-                fails.push(format!("{nm} has no clear pitch between half a second and a quarter in (a noise or a chord instead of a note): the fundamental must be at `freq`"));
+                warnings.push(format!("{nm} has no clear pitch a quarter to half a second in (noisy, a chord, or a growl that moves): fine for an effect or a growl; for a bass or a lead, make the fundamental follow `freq`"));
                 pitches.push(json!({"note": nm, "hz": null, "want_hz": want, "level_db": level}));
             }
         }
@@ -248,7 +248,7 @@ fn checks(c: &Custom, range: [u8; 2], info: &pedal::FaustInfo) -> Checked {
     let chord_name = chord.iter().map(|k| key_name(*k)).collect::<Vec<_>>().join("+");
     lines.push(format!("chord {chord_name} at full strength: peak {:.1} dBFS", db(pk)));
     if pk > CLIP {
-        fails.push(format!("a 4-note chord ({chord_name}) at full strength peaks at {:+.1} dBFS, over -0.5: multiply the output by about {:.2}", db(pk), 0.7 / pk));
+        warnings.push(format!("loud: a 4-note chord ({chord_name}) at full strength peaks at {:+.1} dBFS: give its track a level about {:.0} dB lower, or multiply the output by about {:.2}", db(pk), db(pk) + 3.0, 0.7 / pk));
     } else if db(pk) < -30.0 {
         warnings.push(format!("quiet: the full-strength chord peaks at only {:.0} dBFS; the part's level will need raising (or multiply the output by about {:.1})", db(pk), 0.5 / pk.max(1e-6)));
     }

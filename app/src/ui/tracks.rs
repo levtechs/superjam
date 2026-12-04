@@ -265,7 +265,6 @@ pub struct TracksUi {
     /// The draft the ticks were made for.
     pub ticks_for: u64,
     add_name: String,
-    add_sound: String,
     rename: String,
     /// Band parts the person brought back with "+ Track" while they are still empty (this session only).
     pub band_shown: std::collections::BTreeSet<String>,
@@ -341,14 +340,6 @@ impl St {
             ui.set_min_width(260.0);
             ui.label(RichText::new("A new track, empty: write its notes or have your agent fill it.").weak().small());
             let r = ui.add(egui::TextEdit::singleline(&mut self.tracks_ui.add_name).hint_text("its name, like Pad or Shaker").desired_width(240.0));
-            let sounds: Vec<Sound> = tv.map(|t| t.sounds.clone()).unwrap_or_default();
-            let shown = if self.tracks_ui.add_sound.is_empty() { "no sound yet (pick one later)".to_string() } else { tv.map(|t| t.sound_label(&self.tracks_ui.add_sound)).unwrap_or_default() };
-            egui::ComboBox::from_id_salt("add-track-sound").selected_text(shown).width(240.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.tracks_ui.add_sound, String::new(), "no sound yet");
-                for s in &sounds {
-                    ui.selectable_value(&mut self.tracks_ui.add_sound, s.name.clone(), &s.label);
-                }
-            });
             let name = self.tracks_ui.add_name.trim().to_string();
             let taken = tv.is_some_and(|t| t.tracks.iter().any(|x| x.name.eq_ignore_ascii_case(&name)));
             if taken {
@@ -356,12 +347,8 @@ impl St {
             }
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.add_enabled(!name.is_empty() && !taken, egui::Button::new("Add the track")).clicked() || (enter && !name.is_empty() && !taken) {
-                let mut args = json!({ "name": name });
-                if !self.tracks_ui.add_sound.is_empty() {
-                    args["sound"] = json!(self.tracks_ui.add_sound);
-                }
-                let next = if self.tracks_ui.add_sound.is_empty() { "Pick its sound in the Editor, then click to write a note." } else { "Click in the Editor to write its first note." };
-                self.track_call("add_track", args, format!("Added the track {name}. {next}"), format!("adding the track {name}"));
+                // Its sound is picked in the Editor, which opens on it next.
+                self.track_call("add_track", json!({ "name": name }), format!("Added the track {name}. Pick its sound in the Editor, then click to write a note."), format!("adding the track {name}"));
                 self.tracks_ui.open_new = Some(name.clone());
                 self.tracks_ui.add_name.clear();
                 ui.close();
@@ -428,10 +415,12 @@ impl St {
         let (id, name) = (t.id.clone(), t.name.clone());
         if ui.put(mr, egui::Button::selectable(t.mute, RichText::new("M").small())).on_hover_text(format!("Mute: silence {name}. Click again to bring it back.")).clicked() {
             let on = !t.mute;
+            self.free_edit(false, &id, |e| e.mute = on);
             self.track_call("set_track", json!({ "track": id, "mute": on }), if on { format!("Muted: {name}.") } else { format!("Back: {name}.") }, format!("muting {name}"));
         }
         if ui.put(sr, egui::Button::selectable(t.solo, RichText::new("S").small())).on_hover_text(format!("Solo: hear only {name} (and other soloed tracks). Click again to hear everything.")).clicked() {
             let on = !t.solo;
+            self.free_edit(false, &id, |e| e.solo = on);
             self.track_call("set_track", json!({ "track": id, "solo": on }), if on { format!("Only {name} (and other soloed tracks) can be heard.") } else { format!("{name} is not soloed any more.") }, format!("soloing {name}"));
         }
         // The cells: one per part in playing order.
@@ -455,7 +444,7 @@ impl St {
             cells.push((cell, s.id.clone()));
             let clips = t.parts.get(&s.id).map(|c| c.as_slice()).unwrap_or(&[]);
             let curves = t.curves.get(&s.id).map(|c| c.as_slice()).unwrap_or(&[]);
-            let editing = self.tracks_ui.editor.as_ref().is_some_and(|e| e.track == t.id && e.section == s.id);
+            let editing = self.editor_open().is_some_and(|e| e.track == t.id && e.section == s.id);
             lp.rect_filled(cell, 2.0, if clips.is_empty() && curves.is_empty() { Color32::from_white_alpha(4) } else { dim(colour, 0.10 * alpha) });
             if editing {
                 lp.rect_stroke(cell, 2.0, Stroke::new(1.5, BRAND), egui::StrokeKind::Inside);
@@ -547,11 +536,15 @@ impl St {
         }
         if cells_resp.clicked() {
             match hover_cell.clone().filter(|sec| second_click(ui, &cells_resp, &format!("{}/{sec}", t.id))) {
-                Some(sec) => self.open_editor(&t.id, &sec),
+                // A double-click opens the editor and leaves the playhead where it was.
+                Some(sec) => {
+                    self.cell_seek_back(ui.ctx());
+                    self.open_editor(&t.id, &sec);
+                }
                 // One click moves the playhead there.
                 None => {
                     if let Some(p) = cells_resp.interact_pointer_pos() {
-                        self.seek_song(g.left_s + ((p.x - lanes.left()) / g.pps.max(1e-3)) as f64);
+                        self.cell_seek(ui.ctx(), g.left_s + ((p.x - lanes.left()) / g.pps.max(1e-3)) as f64);
                     }
                 }
             }

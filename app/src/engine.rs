@@ -21,6 +21,10 @@ const N: usize = SOURCES.len();
 pub const TAPE_SECONDS: f64 = 600.0;
 
 /// A change for the audio thread.
+/// Most of the song's own tracks and buses whose mute, solo and level are heard at once (the rest wait for the
+/// next mix).
+pub const MAX_FREE: usize = 64;
+
 pub enum Msg {
     /// Go round this stretch (start, end in frames), or play everything with `None`.
     /// `stop_at_end`: with no range, stop when the end is reached (a song), instead of going round.
@@ -30,6 +34,9 @@ pub enum Msg {
     Slider { chain: u8, block: u8, value: f32 },
     Opt { chain: u8, block: u8, option: u8, value: f32 },
     Levels { gain: [f32; N], audible: [bool; N], drums: f32, master: f32 },
+    /// The gain of each of the song's own tracks and buses now, in the order of the newest mixer's `free`
+    /// (see `render::mix::FreeStem::gain`). Heard within one buffer.
+    FreeGains([[f32; 2]; MAX_FREE]),
     Play(bool),
     /// Jump to a place in the loop, in frames.
     Seek(usize),
@@ -330,6 +337,11 @@ impl Core {
                     if let Some(m) = self.newest() {
                         m.set_levels(gain, audible);
                         m.set_group_levels(drums, master);
+                    }
+                }
+                Msg::FreeGains(g) => {
+                    if let Some(m) = self.newest() {
+                        m.set_free_gains(&g);
                     }
                 }
                 Msg::Play(on) => self.play = on,

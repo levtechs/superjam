@@ -725,16 +725,27 @@ pub fn add_tracks(song: &Song, perf: &Performance, stems: &mut Vec<Stem>, resolv
     add_tracks_keeping(song, perf, stems, resolve, false)
 }
 
+/// `add_tracks` for the window's player: the `FreeMix` also holds each track and bus straight to the master on its
+/// own (`live`), to give the mixer (`Mix::set_free`) so mute, solo, level and pan are heard at once.
+pub fn add_tracks_live(song: &Song, perf: &Performance, stems: &mut Vec<Stem>, resolve: Option<crate::track_render::Resolve>) -> Result<Option<crate::track_render::FreeMix>> {
+    let Some(free) = crate::track_render::render_live(song, perf, render::RATE, resolve)? else { return Ok(None) };
+    Ok(Some(put_free(free, perf, stems)))
+}
+
 fn add_tracks_keeping(song: &Song, perf: &Performance, stems: &mut Vec<Stem>, resolve: Option<crate::track_render::Resolve>, keep: bool) -> Result<Option<crate::track_render::FreeMix>> {
     let made = if keep { crate::track_render::render(song, perf, render::RATE, resolve)? } else { crate::track_render::render_mix(song, perf, render::RATE, resolve)? };
-    let Some(mut free) = made else { return Ok(None) };
+    let Some(free) = made else { return Ok(None) };
+    Ok(Some(put_free(free, perf, stems)))
+}
+
+fn put_free(mut free: crate::track_render::FreeMix, perf: &Performance, stems: &mut Vec<Stem>) -> crate::track_render::FreeMix {
     let frames = (perf.total_s * render::RATE as f64).ceil() as usize;
     let mut st = std::mem::take(&mut free.stereo);
     st.l.resize(frames, 0.0);
     st.r.resize(frames, 0.0);
     stems.truncate(SOURCES.len());
     stems.push(st);
-    Ok(Some(free))
+    free
 }
 
 /// `render_song`, with a way to find the blocks the tracks' fx name (None: tracks with fx fail with a note).

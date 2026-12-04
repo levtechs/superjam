@@ -13,6 +13,12 @@ const TPQ: i64 = song::TPQ as i64;
 const KEYS_W: f32 = 84.0;
 const VEL_H: f32 = 44.0;
 const CURVE_H: f32 = 54.0;
+/// The "how hard" strip folded, when the panel is short.
+const VEL_THIN: f32 = 16.0;
+/// The thin lane under the setting lanes where a new moving setting starts.
+const ADD_H: f32 = 16.0;
+/// The bar numbers over the grid.
+const RULER_H: f32 = 13.0;
 /// Row heights Option + pinch goes between.
 const ROW_MIN: f32 = 8.0;
 const ROW_MAX: f32 = 36.0;
@@ -105,6 +111,38 @@ pub struct Editor {
     drawn: bool,
     /// What was looping before Space in the editor looped this part, to go back to when it stops.
     restore: Option<Option<String>>,
+    /// How long a clicked note is (ticks): the last length drawn or used, a quarter at first.
+    last_len: i64,
+    /// The editor's own playhead in the part (ticks), put there with a click on the bar numbers.
+    cursor: Option<i64>,
+}
+
+/// How an editor was zoomed and scrolled, kept per track and part while the window is open.
+#[derive(Clone, Copy)]
+struct ViewKept {
+    px_beat: f32,
+    left_t: f32,
+    row_h: f32,
+    scroll_y: f32,
+}
+
+fn kept_id(track: &str, section: &str, clip: &str) -> egui::Id {
+    egui::Id::new(("editor-view", track, section, clip))
+}
+
+/// Space in the editor: only this clip plays (or with the band), round its bars.
+#[derive(Clone, Debug)]
+pub(crate) struct ClipPlay {
+    pub track: String,
+    pub section: String,
+    pub name: String,
+    pub band: bool,
+    /// The frame where the part (tick 0) starts.
+    zero: usize,
+    /// Frames the clip runs over in the song.
+    range: (usize, usize),
+    /// The loop the window had set, seen when this started (a change there means it was put back).
+    seen: (Option<(usize, usize)>, bool),
 }
 
 impl Editor {
@@ -137,6 +175,8 @@ impl Editor {
             hovered: false,
             drawn: false,
             restore: None,
+            last_len: TPQ,
+            cursor: None,
         }
     }
 
@@ -164,6 +204,9 @@ impl Editor {
                 _ => m,
             });
             self.centre = Some(if lo <= hi { ((lo as u16 + hi as u16) / 2) as u8 } else { 60 });
+            if let Some(n) = self.notes.last() {
+                self.last_len = n.len.max(1);
+            }
         }
         for n in &self.notes {
             if let Key::Pitch(k) = n.key {
@@ -234,6 +277,7 @@ impl St {
         while let Some(v) = audition::ready() {
             let _ = self.remote.send(crate::engine::Msg::Preview(v));
         }
+        self.keep_clip_play();
         // A track the person just added opens in the editor, on the part that loops (or the first), so the
         // first note is one click away.
         if let Some(name) = self.tracks_ui.open_new.clone()
@@ -278,12 +322,25 @@ impl St {
         self.tracks_ui.editor = Some(Editor::band_drums(section));
     }
 
-    /// Space: with the editor in front or under the pointer, loops its part (with the band, as it sounds in the
-    /// song); otherwise plays or stops as usual.
-    pub(super) fn space(&mut self, editor_focused: bool) {
+    /// Space: with the editor in front or under the pointer, plays only the clip it shows, round its bars, from
+    /// its first bar (or the editor's playhead); `band` (Shift+Space) plays it with the other tracks. A band-drums
+    /// editor loops its part. Space again stops. Elsewhere, plays or stops as usual.
+    pub(super) fn space(&mut self, editor_focused: bool, band: bool) {
+        if self.clip_play.is_some() {
+            if self.playing || self.play_when_ready {
+                self.toggle_play();
+            }
+            return self.end_clip_play();
+        }
         let Some(ed) = self.tracks_ui.editor.as_mut() else { return self.toggle_play() };
         if !(editor_focused || ed.hovered) {
             return self.toggle_play();
+        }
+        if !ed.band_drums {
+            if self.playing {
+                return self.toggle_play();
+            }
+            return self.start_clip_play(band);
         }
         let section = ed.section.clone();
         if self.playing {
@@ -306,6 +363,71 @@ impl St {
             ed.restore = None;
         }
         self.toggle_play();
+    }
+
+    /// Plays the editor's clip alone (or with the band), round the bars its notes are in.
+    fn start_clip_play(&mut self, band: bool) {
+        let Some(ed) = self.tracks_ui.editor.as_ref() else { return };
+        let Some(v) = self.view.as_ref() else { return };
+        let nth = if v.section.as_deref() == Some(ed.section.as_str()) { self.sel_copy } else { 0 };
+        let (Some(song), Some(tv)) = (v.song.as_ref(), v.tracks.as_ref()) else { return };
+        let (Some(s), Some(sec)) = (super::song::copy_of(song, &ed.section, nth).or_else(|| super::song::copy_of(song, &ed.section, 0)), tv.secs.get(&ed.section)) else { return };
+        let ticks = sec.ticks().max(1);
+        let bar = sec.bar_ticks().max(1);
+        // The clip's bars: from the bar of its first note to the end of the bar of its last; the whole part when empty.
+        let (mut a, mut b) = (0, ticks);
+        if let (Some(first), Some(last)) = (ed.notes.iter().map(|n| n.at).min(), ed.notes.iter().map(|n| n.at + n.len).max()) {
+            a = snap_down(first.max(0), bar);
+            b = (((last + bar - 1) / bar) * bar).clamp(a + bar, ticks.max(a + bar));
+        }
+        let start = ed.cursor.filter(|c| *c >= a && *c < b).unwrap_or(a);
+        let rate = v.rate.max(1) as f64;
+        let per_tick = 60.0 / (s.tempo.max(1.0) * TPQ as f64);
+        let frame = |t: i64| (((s.start_s + t as f64 * per_tick) * rate) as usize).min(v.frames);
+        let range = (frame(a), frame(b).max(frame(a) + 1));
+        let name = tv.track(&ed.track).map(|t| t.name.clone()).unwrap_or_default();
+        let _ = self.remote.send(crate::engine::Msg::Range { range: Some(range), stop_at_end: false });
+        let _ = self.remote.send(crate::engine::Msg::Seek(frame(start)));
+        self.clip_play = Some(ClipPlay { track: ed.track.clone(), section: ed.section.clone(), name: name.clone(), band, range, zero: frame(0), seen: self.view_range });
+        self.push_levels();
+        self.toggle_play();
+        let bars = (b - a) / bar;
+        let bars = if bars == 1 { "1 bar".to_string() } else { format!("{bars} bars") };
+        self.say(&if band { format!("Playing {name}'s clip with the band, round its {bars}. Space stops.") } else { format!("Playing only {name}'s clip, round its {bars}. Shift+Space plays it with the band; Space stops.") }, false);
+    }
+
+    /// Back to the song's own loop and every track heard.
+    pub(crate) fn end_clip_play(&mut self) {
+        if self.clip_play.take().is_none() {
+            return;
+        }
+        if let Some(v) = self.view.as_ref() {
+            let _ = self.remote.send(crate::engine::Msg::Range { range: v.range, stop_at_end: v.whole });
+            self.view_range = (v.range, v.whole);
+        }
+        self.push_levels();
+    }
+
+    /// The top bar's words while a clip plays alone.
+    pub(crate) fn clip_play_label(&self) -> Option<String> {
+        self.clip_play.as_ref().map(|c| if c.band { format!("Playing {}'s clip + band", c.name) } else { format!("Playing {}'s clip", c.name) })
+    }
+
+    /// While a clip plays alone: the free track heard, if any other is to be silent (`None`: all as usual).
+    pub(crate) fn clip_only(&self) -> Option<&str> {
+        self.clip_play.as_ref().filter(|c| !c.band).map(|c| c.track.as_str())
+    }
+
+    /// After each frame: a clip playing alone ends when play stops; its loop wins over the song's.
+    fn keep_clip_play(&mut self) {
+        let Some(cp) = self.clip_play.as_mut() else { return };
+        if !self.playing && !self.play_when_ready {
+            return self.end_clip_play();
+        }
+        if self.view_range != cp.seen {
+            cp.seen = self.view_range;
+            let _ = self.remote.send(crate::engine::Msg::Range { range: Some(cp.range), stop_at_end: false });
+        }
     }
 
     /// The Editor panel: the notes of the track (or the band's drums) the person double-clicked.
@@ -422,7 +544,10 @@ impl St {
                 }
             }
             if ed.notes.is_empty() && ed.audio.is_empty() {
-                ui.label(RichText::new("Click in the grid to add a note. Drag it to move it, drag its end to make it longer, right-click to remove it.").weak().small());
+                ui.add(egui::Label::new(RichText::new("Click to add a note; drag it or its end; right-click removes it.").weak().small()).truncate());
+            } else {
+                let n = ed.notes.len();
+                ui.label(RichText::new(if n == 1 { "1 note".to_string() } else { format!("{n} notes") }).weak().small());
             }
         });
         let mut rows: Vec<Key> = if is_kit {
@@ -444,12 +569,19 @@ impl St {
         let mut remove_curve: Option<usize> = None;
         // A note to hear: its key, how hard and how long (ticks).
         let mut hear: Option<(Key, u8, i64)> = None;
+        // What the last change to the notes was, in words, for the status line.
+        let mut said: Option<String> = None;
         // Where the playhead is in this part, when this part is the one looping.
-        let play_tick = self.view.as_ref().filter(|v| v.section.as_deref() == Some(ed.section.as_str())).and_then(|v| {
+        let clip_tick = self.clip_play.as_ref().filter(|c| c.track == ed.track && c.section == ed.section).and_then(|c| {
+            let at = self.playhead();
+            let rate = self.view.as_ref()?.rate.max(1) as f64;
+            (at >= c.zero).then(|| ((at - c.zero) as f64 / rate * sec.tempo / 60.0 * TPQ as f64) as i64)
+        });
+        let play_tick = if self.clip_play.is_some() { clip_tick } else { None }.or_else(|| self.view.as_ref().filter(|v| self.clip_play.is_none() && v.section.as_deref() == Some(ed.section.as_str())).and_then(|v| {
             let (a, b) = v.range?;
             let at = self.playhead();
             (at >= a && at < b).then(|| ((at - a) as f64 / v.rate.max(1) as f64 * sec.tempo / 60.0 * TPQ as f64) as i64)
-        });
+        }));
         // A sound file for a row (from its menu), and what a file dropped now would go to.
         let mut file_act: Option<(super::tracks::FileTo, String)> = None;
         let mut drop_to: Option<super::tracks::FileTo> = None;
@@ -457,12 +589,17 @@ impl St {
         // line for a recording's settings and "make a setting move". The names on the left never scroll.
         let curves_h = ed.curves.len() as f32 * CURVE_H;
         let audio_h = if ed.audio.is_empty() { 0.0 } else { 30.0 };
-        let footer = 34.0 + if ed.audio.is_empty() { 0.0 } else { 40.0 * ed.audio.len() as f32 };
-        let below = VEL_H + audio_h + curves_h + 8.0;
-        let total_h = (ui.available_height() - footer).max(below + 120.0);
+        let footer = if ed.audio.is_empty() { 0.0 } else { 40.0 * ed.audio.len() as f32 };
+        // When the panel is short the "how hard" strip folds to a thin bar, so the notes keep the room.
+        let vel_h = if ui.available_height() - footer < 330.0 { VEL_THIN } else { VEL_H };
+        let below = vel_h + audio_h + curves_h + ADD_H + 8.0;
+        // The panel's own height, however short: the rows give way first, never the strips under them.
+        let total_h = (ui.available_height() - footer).max(below + RULER_H + 40.0);
         let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width().max(KEYS_W + 80.0), total_h), Sense::hover());
         let lanes_l = outer.left() + KEYS_W;
-        let nv = Rect::from_min_max(pos2(lanes_l, outer.top()), pos2(outer.right(), outer.bottom() - below));
+        // A thin ruler with the bar numbers on top: a click there puts the editor's playhead (where Space starts).
+        let ruler = Rect::from_min_max(pos2(lanes_l, outer.top()), pos2(outer.right(), outer.top() + RULER_H));
+        let nv = Rect::from_min_max(pos2(lanes_l, ruler.bottom()), pos2(outer.right(), outer.bottom() - below));
         let ticks = sec.ticks().max(TPQ);
         let lanes_w = (outer.right() - lanes_l - 2.0).max(40.0);
         let fit = lanes_w / ticks as f32;
@@ -470,7 +607,7 @@ impl St {
         let mut row_h = if ed.row_h > 0.0 {
             ed.row_h
         } else if is_kit {
-            (nv.height() / rows.len() as f32).clamp(16.0, 26.0)
+            (nv.height() / rows.len() as f32).clamp(16.0, ROW_MAX)
         } else {
             16.0
         };
@@ -501,6 +638,16 @@ impl St {
             }
             ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
         }
+        // Opened again: the zoom and place it had last time.
+        let kid = kept_id(&ed.track, &ed.section, &ed.clip);
+        if ed.centre.is_some()
+            && let Some(k) = ui.data(|d| d.get_temp::<ViewKept>(kid))
+        {
+            ed.centre = None;
+            (ed.px_beat, ed.left_t, ed.row_h, ed.scroll_y) = (k.px_beat, k.left_t, k.row_h, k.scroll_y);
+            row_h = if k.row_h > 0.0 { k.row_h } else { row_h };
+            px_tick = if k.px_beat <= 0.0 { fit } else { (k.px_beat / TPQ as f32).max(fit) };
+        }
         if let Some(c) = ed.centre.take() {
             let i = rows.iter().position(|k| *k == Key::Pitch(c)).unwrap_or(0) as f32;
             ed.scroll_y = (i + 0.5) * row_h - nv.height() / 2.0;
@@ -519,7 +666,7 @@ impl St {
         let grid_w = ticks as f32 * px_tick;
         {
             let grid = Rect::from_min_size(pos2(lanes_l - ed.left_t * px_tick, nv.top() - ed.scroll_y), vec2(grid_w, rows.len() as f32 * row_h));
-            let vel = Rect::from_min_size(pos2(grid.left(), nv.bottom() + 4.0), vec2(grid_w, VEL_H - 4.0));
+            let vel = Rect::from_min_size(pos2(grid.left(), nv.bottom() + 4.0), vec2(grid_w, vel_h - 4.0));
             let audio_r = Rect::from_min_size(vel.left_bottom() + vec2(0.0, 4.0), vec2(grid_w, audio_h - 4.0));
             let x_of = |tick: i64| grid.left() + tick as f32 * px_tick;
             let tick_of = |x: f32| ((x - grid.left()) / px_tick).round() as i64;
@@ -607,7 +754,7 @@ impl St {
                 let x = x_of(tk);
                 p.line_segment([pos2(x, nv.top()), pos2(x, vel.bottom())], Stroke::new(if strong { 1.2 } else { 0.5 }, if strong { Color32::from_gray(110) } else { Color32::from_gray(60) }));
                 if strong {
-                    p.text(pos2(x + 2.0, nv.top()), egui::Align2::LEFT_TOP, format!("{}", tk / bar + 1), egui::FontId::proportional(9.0), v.weak_text_color());
+                    p.text(pos2(x + 2.0, ruler.top()), egui::Align2::LEFT_TOP, format!("{}", tk / bar + 1), egui::FontId::proportional(9.0), v.weak_text_color());
                 }
                 tk += TPQ;
             }
@@ -629,6 +776,19 @@ impl St {
                 let x = x_of(pt);
                 p.line_segment([pos2(x, nv.top()), pos2(x, vel.bottom())], Stroke::new(1.5, Color32::WHITE));
             }
+            // The editor's own playhead: a click on the bar numbers puts it, a second click there takes it away.
+            let rresp = ui.interact(ruler, ui.id().with("editor-ruler"), Sense::click()).on_hover_text("Click to start from here when Space plays the clip.");
+            if rresp.clicked()
+                && let Some(pos) = rresp.interact_pointer_pos()
+            {
+                let at = snap_down(tick_of(pos.x), ed.snap.max(1)).clamp(0, ticks - 1);
+                ed.cursor = if ed.cursor == Some(at) { None } else { Some(at) };
+            }
+            if let Some(c) = ed.cursor {
+                let x = x_of(c);
+                p.line_segment([pos2(x, nv.top()), pos2(x, nv.bottom())], Stroke::new(1.0, BRAND));
+                p.add(egui::Shape::convex_polygon(vec![pos2(x - 5.0, ruler.top()), pos2(x + 5.0, ruler.top()), pos2(x, ruler.bottom())], BRAND, Stroke::NONE));
+            }
             p.rect_stroke(vel, 0.0, Stroke::new(0.5, Color32::from_gray(70)), egui::StrokeKind::Inside);
             pk.text(pos2(kx + 4.0, vel.center().y), egui::Align2::LEFT_CENTER, "How hard", egui::FontId::proportional(10.0), v.weak_text_color());
 
@@ -647,6 +807,7 @@ impl St {
                         ed.drag = Some(if pos.x > r.right() - 6.0_f32.min(r.width() / 3.0) { Drag::Resize { idx: i } } else { Drag::Move { idx: i, grab: tick_of(pos.x) - ed.notes[i].at } });
                         let n = &ed.notes[i];
                         hear = Some((n.key.clone(), n.vel, n.len));
+                        ed.last_len = n.len.max(1);
                     }
                 }
             }
@@ -675,10 +836,16 @@ impl St {
                 }
             }
             if resp.drag_stopped() && matches!(ed.drag, Some(Drag::Move { .. } | Drag::Resize { .. })) {
-                if let Some(Drag::Resize { idx }) = ed.drag
-                    && let Some(n) = ed.notes.get(idx)
-                {
-                    hear = Some((n.key.clone(), n.vel, n.len));
+                match ed.drag {
+                    Some(Drag::Resize { idx }) => {
+                        if let Some(n) = ed.notes.get(idx) {
+                            hear = Some((n.key.clone(), n.vel, n.len));
+                            ed.last_len = n.len.max(1);
+                            said = Some(format!("{} is {} long now", note_words(n, sec), len_words(n.len)));
+                        }
+                    }
+                    Some(Drag::Move { idx, .. }) => said = ed.notes.get(idx).map(|n| format!("Moved a note to {}", note_words(n, sec))),
+                    _ => {}
                 }
                 ed.drag = None;
                 commit_notes = true;
@@ -690,8 +857,11 @@ impl St {
                         None => {
                             let row = (((pos.y - grid.top()) / row_h).floor() as usize).min(rows.len() - 1);
                             let at = snap_down(tick_of(pos.x), ed.snap).max(0);
-                            let len = if ed.snap > 1 { ed.snap } else { TPQ / 4 };
+                            // As long as the last note drawn or picked up (a quarter at first), so a click
+                            // writes a note that can be seen and heard, not a sliver.
+                            let len = ed.last_len.max(1);
                             ed.notes.push(Note { at, len, key: rows[row].clone(), vel: 100, glide: 0 });
+                            said = ed.notes.last().map(|n| format!("Added {}", note_words(n, sec)));
                             hear = Some((rows[row].clone(), 100, len));
                             ed.selected = Some(ed.notes.len() - 1);
                             commit_notes = true;
@@ -701,6 +871,7 @@ impl St {
             }
             if resp.secondary_clicked() {
                 if let Some(i) = resp.interact_pointer_pos().and_then(|pos| hit(pos, &ed.notes)) {
+                    said = Some(format!("Took out {}", note_words(&ed.notes[i], sec)));
                     ed.notes.remove(i);
                     ed.selected = None;
                     commit_notes = true;
@@ -708,6 +879,7 @@ impl St {
             }
             if let Some(i) = ed.selected {
                 if ui.input(|inp| inp.key_pressed(egui::Key::Delete) || inp.key_pressed(egui::Key::Backspace)) && !super::typing_now(ui.ctx()) && i < ed.notes.len() {
+                    said = Some(format!("Took out {}", note_words(&ed.notes[i], sec)));
                     ed.notes.remove(i);
                     ed.selected = None;
                     commit_notes = true;
@@ -749,6 +921,7 @@ impl St {
                 if vresp.drag_stopped() || vresp.clicked() {
                     if let Some(n) = ed.notes.get(idx) {
                         hear = Some((n.key.clone(), n.vel, n.len));
+                        said = Some(format!("{} plays {}% as hard as it can now", note_words(n, sec), (n.vel as u32 * 100 + 63) / 127));
                     }
                     ed.drag = None;
                     commit_notes = true;
@@ -881,16 +1054,23 @@ impl St {
                     }
                 }
             }
-        }
-        ed.left_t = ed.left_t.max(0.0);
-        // Below the grid: the recordings' settings and adding a moving setting.
-        for i in 0..ed.audio.len() {
-            if audio_strip(ui, &mut ed.audio[i]) {
-                commit_audio = Some(i);
+
+            // Under the setting lanes: a thin lane where a new one starts. Hover shows a "+"; a click (or a
+            // drag) offers the settings that can move.
+            let add = Rect::from_min_size(pos2(lanes_l, audio_r.bottom() + 4.0 + curves_h), vec2(lanes.width(), ADD_H - 2.0));
+            let aresp = ui.interact(add, ui.id().with("editor-add-move"), Sense::click_and_drag()).on_hover_text("Make a setting (how loud, left-right, an effect) rise and fall through the part.");
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&aresp));
+            if aresp.hovered() || open {
+                p.rect_filled(add, 2.0, v.faint_bg_color);
+                p.text(pos2(add.left() + 6.0, add.center().y), egui::Align2::LEFT_CENTER, "+  make a setting move", egui::FontId::proportional(10.0), v.text_color());
+            } else {
+                p.text(pos2(add.left() + 6.0, add.center().y), egui::Align2::LEFT_CENTER, "+", egui::FontId::proportional(11.0), v.weak_text_color());
             }
-        }
-        ui.horizontal(|ui| {
-            ui.menu_button("Make a setting move", |ui| {
+            pk.text(pos2(kx + 4.0, add.center().y), egui::Align2::LEFT_CENTER, "Moves", egui::FontId::proportional(10.0), v.weak_text_color());
+            if aresp.drag_started() {
+                egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&aresp));
+            }
+            egui::Popup::menu(&aresp).show(|ui| {
                 let mut params: Vec<String> = vec!["level".into(), "pan".into()];
                 params.extend(tv.buses.iter().map(|b| format!("send:{}", b.name)));
                 params.extend(t.fx.iter().map(|f| format!("fx:{}", f.label())));
@@ -905,13 +1085,16 @@ impl St {
                     }
                 }
             });
-            let n = ed.notes.len();
-            ui.label(RichText::new(match n {
-                0 => "No notes yet.".to_string(),
-                1 => "1 note.".to_string(),
-                n => format!("{n} notes."),
-            }).weak());
-        });
+        }
+        ed.left_t = ed.left_t.max(0.0);
+        let kept = ViewKept { px_beat: ed.px_beat, left_t: ed.left_t, row_h: ed.row_h, scroll_y: ed.scroll_y };
+        ui.data_mut(|d| d.insert_temp(kid, kept));
+        // Below the grid: the recordings' settings and adding a moving setting.
+        for i in 0..ed.audio.len() {
+            if audio_strip(ui, &mut ed.audio[i]) {
+                commit_audio = Some(i);
+            }
+        }
 
         if let Some((key, vel, len)) = hear {
             let secs = len.max(1) as f64 * 60.0 / (sec.tempo.max(1.0) * TPQ as f64);
@@ -935,7 +1118,7 @@ impl St {
             } else {
                 let mut notes = ed.notes.clone();
                 notes.sort_by(|a, b| a.at.cmp(&b.at).then(a.key.cmp(&b.key)));
-                self.track_call("set_clip", notes_args(&track, &section, &ed.clip, &notes), format!("Changed {name}'s notes in {part}."), format!("{name}'s notes in {part}"));
+                self.track_call("set_clip", notes_args(&track, &section, &ed.clip, &notes), said.map(|s| format!("{s} ({name}, {part}).")).unwrap_or_else(|| format!("Changed {name}'s notes in {part}.")), format!("{name}'s notes in {part}"));
             }
         }
         if let Some(i) = commit_audio {
@@ -1028,6 +1211,35 @@ pub(crate) mod audition {
 }
 
 /// The arguments of `set_clip` for a notes clip.
+/// A note in words: "C4 at 2.1" (bar 2, beat 1 of the part), or a drum's name.
+fn note_words(n: &Note, sec: &SecInfo) -> String {
+    let bar = sec.bar_ticks().max(1);
+    let at = n.at.max(0);
+    let beat = at % bar;
+    let pos = if beat % TPQ == 0 { format!("{}.{}", at / bar + 1, beat / TPQ + 1) } else { format!("{}.{} and a bit", at / bar + 1, beat / TPQ + 1) };
+    let what = match &n.key {
+        Key::Pitch(k) => song::theory::key_name(*k),
+        Key::Row(r) => r.clone(),
+    };
+    format!("{what} at {pos}")
+}
+
+/// A note's length in beats: "1 beat", "2 beats", "1/2 beat", "3/4 beat".
+fn len_words(len: i64) -> String {
+    let len = len.max(1);
+    if len % TPQ == 0 {
+        let b = len / TPQ;
+        return if b == 1 { "1 beat".into() } else { format!("{b} beats") };
+    }
+    let g = gcd(len, TPQ);
+    let (a, b) = (len / g, TPQ / g);
+    if a > b { format!("{}/{} beats", a, b) } else { format!("{a}/{b} beat") }
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { a.abs().max(1) } else { gcd(b, a % b) }
+}
+
 pub fn notes_args(track: &str, section: &str, clip: &str, notes: &[Note]) -> Value {
     json!({ "track": track, "section": section, "clip": clip, "notes": notes })
 }

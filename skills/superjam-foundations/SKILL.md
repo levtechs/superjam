@@ -175,10 +175,19 @@ package and run it with `sj run`. It is the same timeline you would write in num
 ## 8. Working without ears
 
 Work in rounds: change, render, read, fix. The first `render_song` of a big song makes everything (tens of
-seconds for 30 tracks); after that SuperJam keeps each track's sound in the project's `tmp/pieces` folder and
-makes only what changed, so the next render takes a few seconds, even from a new `sj` process. It returns
-the loudness of each section, each part's level, a Tracks block (each track's peak and loudness per section), the
-balance against pink noise, warnings, the WAV path and a picture. When the master's safety limiter eats the
+seconds for 30 tracks); after that SuperJam keeps each track's sound in its cache folder
+(`~/Library/Caches/SuperJam`) and makes only what changed, so the next render takes a few seconds, even from a new
+`sj` process. It returns the loudness of each section, each part's level, a Tracks block (each track's peak and
+loudness per section), the balance against a smooth average curve, warnings, the WAV path and a picture.
+
+**Aim at a real record, not the average curve.** Pass `reference` (an absolute path to an MP3, WAV, FLAC...; in a
+song script `song.reference(path)` once) and every render adds "Against '<name>', yours minus its": octave bands,
+loudness, punch and movement (how much the loudness changes over the song). For a remix the original is a good
+reference; otherwise a released track in the asked style. The average-curve line alone misleads: real records are
+not flat, and chasing it with master EQ makes a mix dull and boomy. Watch movement: quiet parts quiet so the big
+parts hit (dance music often moves 4 LU or more; under 2.5 sounds flat). Repeated hits pasted at one velocity
+sound programmed: give hats, claps and played parts `feel` (song scripts: `t.feel(vary=0.1, loose=3)`) and 2-4
+recordings per hat or clap (`alt`). When the master's safety limiter eats the
 difference between sections, a Contrast line says how much and how far to lower the master. `measure_tracks` goes
 further per track: bands, width, crest and which tracks fight in the same band; `by: "bar"` gives loudness per bar
 and `bands: "low"` shows which tracks share the low end. Open the picture (on the command line, read the PNG path it prints). It is a spectrogram with the section borders, one lane per part showing where it actually

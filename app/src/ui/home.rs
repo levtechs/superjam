@@ -42,8 +42,20 @@ struct Thumb {
     blocks: Vec<Placed>,
     /// Which of `LANES` play anywhere in the song.
     used: u8,
+    /// Free tracks (what agents make), busiest first, at most `TRACK_ROWS`; drawn under the band lanes.
+    tracks: Vec<TrackRow>,
     seconds: f64,
 }
+
+/// One free track in the picture: its colour, and whether it plays in each placed section.
+#[derive(Clone, Debug)]
+struct TrackRow {
+    colour: Color32,
+    on: Vec<bool>,
+}
+
+/// Rows in a song picture, band lanes and tracks together: more would be too thin to read.
+const TRACK_ROWS: usize = 8;
 
 #[derive(Clone, Debug)]
 struct Placed {
@@ -112,7 +124,7 @@ impl Home {
                     });
                     ui.add_space(8.0);
                     if self.unlisted {
-                        ui.label(egui::RichText::new("Projects your agent made. List one to keep it under Recent.").weak());
+                        ui.label(egui::RichText::new("Projects put aside, by you or an agent. Right-click one to list it under Recent.").weak());
                         ui.add_space(8.0);
                         let unlisted: Vec<&sj::session::Project> = unlisted.iter().collect();
                         self.grid(ui, &unlisted, false, &mut action);
@@ -239,14 +251,20 @@ impl Home {
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, projects: &[&sj::session::Project], listed: bool, action: &mut Option<HomeAction>) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
-            for p in projects {
-                if let Some(a) = self.card(ui, p, listed) {
-                    *action = Some(a);
+        // Rows of cards laid out here, each row top-aligned, so no card can sit lower than its neighbour.
+        let gap = 14.0;
+        let per_row = (((ui.available_width() + gap) / (CARD.x + gap)).floor() as usize).max(1);
+        ui.spacing_mut().item_spacing.y = gap;
+        for row in projects.chunks(per_row) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for p in row {
+                    if let Some(a) = self.card(ui, p, listed) {
+                        *action = Some(a);
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     fn card(&mut self, ui: &mut egui::Ui, p: &sj::session::Project, listed: bool) -> Option<HomeAction> {
@@ -289,12 +307,6 @@ impl Home {
         painter.galley(Pos2::new(x, tile.max.y + 31.0), meta, visuals.weak_text_color());
 
         let mut action = None;
-        if !listed {
-            let at = Rect::from_min_size(Pos2::new(tile.max.x - 58.0, tile.min.y + 6.0), Vec2::new(52.0, 24.0));
-            if ui.put(at, egui::Button::new("List")).on_hover_text("Show this project under Recent").clicked() {
-                action = Some(HomeAction::List(p.dir.clone(), true));
-            }
-        }
         if resp.clicked() && action.is_none() {
             action = Some(HomeAction::Open(p.dir.clone()));
         }
@@ -420,7 +432,34 @@ fn read_thumb(dir: &Path) -> Option<Thumb> {
         return None;
     }
     let seconds = blocks.iter().map(|b| b.seconds).sum();
-    Some(Thumb { blocks, used, seconds })
+    Some(Thumb { tracks: track_rows(&s, used.count_ones() as usize), blocks, used, seconds })
+}
+
+/// The busiest free tracks (the most placed sections with something in them), in the song's own order.
+fn track_rows(s: &song::Song, band_rows: usize) -> Vec<TrackRow> {
+    let plays = |t: &song::tracks::Track, id: &str| {
+        t.parts.get(id).is_some_and(|clips| {
+            clips.iter().any(|c| match c {
+                song::tracks::Clip::Notes(n) => !n.notes.is_empty(),
+                song::tracks::Clip::Audio(_) => true,
+            })
+        })
+    };
+    let placed: Vec<&str> = s.order.iter().filter(|id| s.sections.iter().any(|x| &x.id == *id)).map(|id| id.as_str()).collect();
+    let mut rows: Vec<(usize, usize, TrackRow)> = s
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let on: Vec<bool> = placed.iter().map(|id| plays(t, id)).collect();
+            (i, on.iter().filter(|x| **x).count(), TrackRow { colour: super::tracks::track_colour(t), on })
+        })
+        .filter(|(_, n, _)| *n > 0)
+        .collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    rows.truncate(TRACK_ROWS.saturating_sub(band_rows));
+    rows.sort_by_key(|r| r.0);
+    rows.into_iter().map(|r| r.2).collect()
 }
 
 /// The song laid out left to right: one column per placed section, as wide as it lasts,
@@ -428,29 +467,36 @@ fn read_thumb(dir: &Path) -> Option<Thumb> {
 fn paint_song(painter: &egui::Painter, tile: Rect, t: &Thumb) {
     let inner = tile.shrink2(Vec2::new(10.0, 12.0));
     let rows: Vec<usize> = (0..LANES.len()).filter(|i| t.used & (1 << i) != 0).collect();
-    let n = rows.len().max(1) as f32;
+    let n = (rows.len() + t.tracks.len()).max(1) as f32;
     let gap = if t.blocks.len() > 24 { 1.0 } else { 3.0 };
     let label_h = 14.0;
-    let row_gap = 3.0;
+    let row_gap = if n > 6.0 { 2.0 } else { 3.0 };
     let row_h = ((inner.height() - label_h - 8.0 - (n - 1.0) * row_gap) / n).clamp(3.0, 11.0);
     let col_h = label_h + 4.0 + n * row_h + (n - 1.0) * row_gap + 6.0;
     let top = inner.center().y - col_h * 0.5;
     let free = inner.width() - gap * (t.blocks.len() as f32 - 1.0);
     let total = t.seconds.max(0.001);
     let mut x = inner.min.x;
-    for b in &t.blocks {
+    for (bi, b) in t.blocks.iter().enumerate() {
         let w = (free * (b.seconds / total) as f32).max(1.5);
         let col = Rect::from_min_size(Pos2::new(x, top), Vec2::new(w, col_h));
         painter.rect_filled(col, CornerRadius::same(3), COLUMN);
-        if w > 26.0 {
-            let clip = painter.with_clip_rect(col.shrink2(Vec2::new(3.0, 0.0)).intersect(painter.clip_rect()));
-            clip.text(Pos2::new(col.min.x + 4.0, col.min.y + 3.0), Align2::LEFT_TOP, &b.name, FontId::proportional(9.5), Color32::from_gray(150));
+        // The name only where it fits whole: a cut name ("drop-") reads worse than none.
+        let label = painter.layout_no_wrap(b.name.clone(), FontId::proportional(9.5), Color32::from_gray(150));
+        if label.size().x <= w - 8.0 {
+            painter.galley(Pos2::new(col.min.x + 4.0, col.min.y + 3.0), label, Color32::from_gray(150));
         }
         let mut y = col.min.y + label_h + 4.0;
         for &i in &rows {
             let bar = Rect::from_min_size(Pos2::new(col.min.x + 2.0, y), Vec2::new((w - 4.0).max(1.0), row_h));
             let c = crate::widgets::target_colour(LANES[i]);
             let c = if b.lanes & (1 << i) != 0 { c } else { c.gamma_multiply(0.10) };
+            painter.rect_filled(bar, CornerRadius::same(2), c);
+            y += row_h + row_gap;
+        }
+        for r in &t.tracks {
+            let bar = Rect::from_min_size(Pos2::new(col.min.x + 2.0, y), Vec2::new((w - 4.0).max(1.0), row_h));
+            let c = if r.on.get(bi).copied().unwrap_or(false) { r.colour } else { r.colour.gamma_multiply(0.10) };
             painter.rect_filled(bar, CornerRadius::same(2), c);
             y += row_h + row_gap;
         }

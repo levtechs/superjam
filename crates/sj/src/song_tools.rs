@@ -189,7 +189,7 @@ pub fn defs() -> Vec<ToolDef> {
             name: "render_song",
             description: "Plays the band straight through the song (or only `sections`) through the session's block chains and the master. Returns measurements per section with the level of each part as heard (after its blocks and mixer level), one picture (the spectrogram with section borders, a lane per part showing where it plays, and loudness per section) and writes the WAV to the session's renders folder. Also the balance: octave bands against pink noise, bass against kick below 120 Hz, loudness jumps between sections (judged against what is normal for the song's style). With free tracks: each track's and bus's peak and LUFS per section, the curves that played and how far each moved, how deep each duck pushed, and how much the safety limiter took off.",
             schema: schema(
-                json!({"sections": {"description": "Only these sections, in song order (a list or a string separated by spaces).", "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}, "name": {"type": "string", "description": "A name for the WAV file."}, "stems": {"type": "boolean", "description": "Also write each free track and bus as its own WAV next to the mix (paths in the answer)."}}),
+                json!({"sections": {"description": "Only these sections, in song order (a list or a string separated by spaces).", "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}, "name": {"type": "string", "description": "A name for the WAV file."}, "stems": {"type": "boolean", "description": "Also write each free track and bus as its own WAV next to the mix (paths in the answer)."}, "reference": {"type": "string", "description": "A finished record to compare the mix with (absolute path; WAV, FLAC, MP3, M4A, AIFF): octave balance, loudness, punch, width and how much the loudness moves, yours against it, instead of against pink noise. For a remix, the original song."}}),
                 &[],
             ),
         },
@@ -1875,7 +1875,11 @@ fn render(ctx: &mut Ctx, a: &Value) -> Result<Out> {
         t.push_str(&format!("\nBlock faults: {}\n", r.faults.join("; ")));
     }
     lap.at("contrast + measure");
-    let (bt, bd) = balance(&r.audio, &heard, &r.perf.placed, &song.style);
+    let refr = match s(a, "reference").filter(|p| !p.is_empty()) {
+        Some(p) => Some(reference(&p)?),
+        None => None,
+    };
+    let (bt, bd) = balance(&r.audio, &heard, &r.perf.placed, &song.style, refr.as_ref());
     t.push_str(&bt);
     let dir = ctx.session.renders_dir();
     std::fs::create_dir_all(&dir)?;
@@ -1955,17 +1959,26 @@ fn write_stems(song: &Song, r: &song::SongRender, dir: &std::path::Path, name: &
 
 /// The whole mix against pink noise, bass against kick below 120 Hz, and loudness per
 /// section: a text block (with a plain line for each thing far off) and the same as data.
-fn balance(mix: &kit::Stem, heard: &[kit::Stem], placed: &[song::perform::Placed], style: &str) -> (String, Value) {
+fn balance(mix: &kit::Stem, heard: &[kit::Stem], placed: &[song::perform::Placed], style: &str, refr: Option<&Reference>) -> (String, Value) {
     use song::balance as b;
     let dev = b::pink(mix, RATE);
     let bands: Vec<String> = b::OCTAVES.iter().zip(&dev).map(|(f, d)| format!("{} {:+.1}", b::band_name(*f), d)).collect();
-    let mut t = format!("\nBalance against pink noise (octave bands, dB from the 63 Hz-4 kHz mean; within about 4 is even): {}\n", bands.join(", "));
     let (kind, refv) = style_reference(style);
-    let words = if refv.iter().all(|x| *x == 0.0) {
-        b::pink_words(&dev, 6.0)
+    let mut t = String::new();
+    let mut against = Value::Null;
+    let words = if let Some(rf) = refr {
+        let (txt, words, data) = against_reference(mix, rf);
+        t.push_str(&txt);
+        against = data;
+        words
+    } else if refv.iter().all(|x| *x == 0.0) {
+        t.push_str(&format!("\nBalance against pink noise (octave bands, dB from the 63 Hz-4 kHz mean): {}\n", bands.join(", ")));
+        t.push_str("  (Finished records differ from pink by several dB, so read these as a rough guide. To compare with a real record, pass `reference`: a finished song in the style, or for a remix the original.)\n");
+        b::pink_words(&dev, 8.0)
     } else {
+        t.push_str(&format!("\nBalance against pink noise (octave bands, dB from the 63 Hz-4 kHz mean): {}\n", bands.join(", ")));
         let normal: Vec<String> = b::OCTAVES.iter().zip(&refv).map(|(f, d)| format!("{} {:+.0}", b::band_name(*f), d)).collect();
-        t.push_str(&format!("  Normal for {kind} (style '{style}'): {}. The lines below compare with that.\n", normal.join(", ")));
+        t.push_str(&format!("  Normal for {kind} (style '{style}'): {}. The lines below compare with that; pass `reference` to compare with a real record.\n", normal.join(", ")));
         let mut off = [0.0f32; 9];
         for i in 0..9 {
             off[i] = dev[i] - refv[i];
@@ -2008,7 +2021,98 @@ fn balance(mix: &kit::Stem, heard: &[kit::Stem], placed: &[song::perform::Placed
     let per: Vec<String> = secs.iter().map(|v| format!("{} {:.1}", v["section"].as_str().unwrap_or(""), v["lufs"].as_f64().unwrap_or(f64::NAN))).collect();
     t.push_str(&format!("  Loudness per section (LUFS): {}\n", per.join(", ")));
     let pink: Map<String, Value> = b::OCTAVES.iter().zip(&dev).map(|(f, d)| (b::band_name(*f), json!(d))).collect();
-    (t, json!({"pink_db": pink, "pink_words": words, "bass_under_kick_db": gap, "section_lufs": secs, "jumps": jumps}))
+    (t, json!({"pink_db": pink, "pink_words": words, "bass_under_kick_db": gap, "section_lufs": secs, "jumps": jumps, "reference": against}))
+}
+
+/// A finished record to compare a mix with.
+pub struct Reference {
+    name: String,
+    stem: kit::Stem,
+    rate: u32,
+}
+
+/// Reads the record at `path`. WAV and FLAC are read as they are; anything else is turned into a WAV once with
+/// afconvert, kept in the cache folder by path, size and time.
+fn reference(path: &str) -> Result<Reference> {
+    let p = std::path::PathBuf::from(path);
+    if !p.exists() {
+        bail!("no reference file at {path} (give an absolute path)");
+    }
+    let name = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
+    let e = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let file = if e == "wav" || e == "flac" {
+        p.clone()
+    } else {
+        let m = std::fs::metadata(&p)?;
+        let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (path, m.len(), t).hash(&mut h);
+        let dir = song::cache::root().join("references");
+        std::fs::create_dir_all(&dir)?;
+        let out = dir.join(format!("{:016x}.wav", h.finish()));
+        if !out.exists() {
+            let tmp = dir.join(format!("{:016x}.tmp.wav", h.finish()));
+            let res = std::process::Command::new("/usr/bin/afconvert").arg("-f").arg("WAVE").arg("-d").arg("LEF32").arg(&p).arg(&tmp).output()?;
+            if !res.status.success() {
+                let _ = std::fs::remove_file(&tmp);
+                bail!("could not read {path} as sound ({}). Give a WAV, FLAC, MP3, M4A or AIFF", String::from_utf8_lossy(&res.stderr).trim());
+            }
+            std::fs::rename(&tmp, &out)?;
+        }
+        out
+    };
+    let snd = kit::sound_file::read(&file)?;
+    let (l, r) = snd.stereo();
+    Ok(Reference { name, stem: kit::Stem { l, r }, rate: snd.rate })
+}
+
+/// Punch (peak over loudness of the mid, dB), width (side against mid, dB) and how much the loudness moves (the
+/// spread between the loud and quiet 3-second stretches, LU) of a stereo sound.
+fn shape_of(s: &kit::Stem, rate: u32) -> (f32, f32, f32, f32) {
+    use song::balance as b;
+    let lufs = render::measure::lufs(s, rate);
+    let m = render::measure::mid(s);
+    let side: Vec<f32> = s.l.iter().zip(&s.r).map(|(a, c)| 0.5 * (a - c)).collect();
+    let crest = render::measure::db(render::measure::peak(&m)) - render::measure::db(render::measure::rms(&m));
+    let width = render::measure::db(render::measure::rms(&side)) - render::measure::db(render::measure::rms(&m));
+    let w = (3 * rate) as usize;
+    let mut st: Vec<f32> = (0..s.l.len() / w.max(1)).map(|i| b::lufs_of(s, rate, i * w, (i + 1) * w)).filter(|x| x.is_finite() && *x > -50.0).collect();
+    st.sort_by(|a, c| a.total_cmp(c));
+    let moves = if st.len() >= 4 { st[st.len() * 9 / 10] - st[st.len() / 10] } else { 0.0 };
+    (lufs, crest, width, moves)
+}
+
+/// The mix against a reference record: octave balance (yours minus its, once both are levelled), loudness, punch,
+/// width and how much the loudness moves. Text, plain words for anything far off, and data.
+fn against_reference(mix: &kit::Stem, rf: &Reference) -> (String, Vec<String>, Value) {
+    use song::balance as b;
+    let (dm, dr) = (b::pink(mix, RATE), b::pink(&rf.stem, rf.rate));
+    let mut off = [0.0f32; 9];
+    for i in 0..9 {
+        off[i] = dm[i] - dr[i];
+    }
+    let bands: Vec<String> = b::OCTAVES.iter().zip(&off).map(|(f, d)| format!("{} {:+.1}", b::band_name(*f), d)).collect();
+    let (ml, mc, mw, mm) = shape_of(mix, RATE);
+    let (rl, rc, rw, rm) = shape_of(&rf.stem, rf.rate);
+    let mut t = format!("\nAgainst '{}' (the reference), yours minus its:\n", rf.name);
+    t.push_str(&format!("  Octave balance (dB, both levelled): {}\n", bands.join(", ")));
+    t.push_str(&format!("  Loudness {ml:.1} vs {rl:.1} LUFS; punch (peak over level) {mc:.1} vs {rc:.1} dB; width {mw:.1} vs {rw:.1} dB; the loudness moves {mm:.1} vs {rm:.1} LU between quiet and loud stretches.\n"));
+    let mut words: Vec<String> = b::pink_words(&off, 3.0).into_iter().map(|w| w.replace("against pink", "against the reference")).collect();
+    if mc < rc - 2.0 {
+        words.push(format!("more squashed than the reference (punch {mc:.1} vs {rc:.1} dB): less limiting or compression, or louder hits against the rest"));
+    }
+    if mm < rm - 1.0 {
+        words.push(format!("flatter than the reference (the loudness moves {mm:.1} vs {rm:.1} LU): make the quiet parts quieter or the big parts bigger"));
+    }
+    if mw < rw - 4.0 {
+        words.push(format!("narrower than the reference (width {mw:.1} vs {rw:.1} dB)"));
+    } else if mw > rw + 4.0 {
+        words.push(format!("wider than the reference (width {mw:.1} vs {rw:.1} dB): check the low end and the lead are in the middle"));
+    }
+    let data = json!({"name": rf.name, "bands_db": b::OCTAVES.iter().zip(&off).map(|(f, d)| (b::band_name(*f), json!(d))).collect::<Map<String, Value>>(),
+        "lufs": [ml, rl], "punch_db": [mc, rc], "width_db": [mw, rw], "moves_lu": [mm, rm]});
+    (t, words, data)
 }
 
 #[derive(PartialEq)]
@@ -2226,7 +2330,7 @@ fn export(ctx: &mut Ctx, a: &Value) -> Result<Out> {
     };
     let cut = kit::Stem { l: full.l[a0..a1].to_vec(), r: full.r[a0..a1].to_vec() };
     let heard = song::render::heard(&r.loops, &setup)?;
-    let (bt, bd) = balance(&r.audio, &heard, &r.perf.placed, &song.style);
+    let (bt, bd) = balance(&r.audio, &heard, &r.perf.placed, &song.style, None);
     let path = match s(a, "path").filter(|p| !p.is_empty()) {
         Some(p) => out_path(&ctx.session.dir, &p)?,
         None => {

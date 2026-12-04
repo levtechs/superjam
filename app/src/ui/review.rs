@@ -1,5 +1,6 @@
 //! Choosing which of an agent's waiting song changes to keep: the `review_draft` tree with a tick box on each
-//! line, and "Keep these" (`keep_draft` with the ticked paths). It opens under the song-draft bar.
+//! line, folded by track with counts, and "Keep these" on top (`keep_draft` with the ticked paths), which says
+//! what would come out of the song. It opens in the song-draft card.
 
 use super::St;
 use crate::widgets::DRAFT;
@@ -15,6 +16,8 @@ pub struct ReviewNode {
     pub depth: usize,
     /// Keeping it would undo something the person changed since the agent last read the song.
     pub undoes: bool,
+    /// Keeping without it leaves out something new: a part, a track or an echo.
+    pub adds: bool,
 }
 
 /// Reads the answer of `review_draft`: a list of lines, or of lines with `children`, under `nodes`, `tree`,
@@ -37,7 +40,8 @@ fn walk(it: &Value, parent_depth: Option<usize>, out: &mut Vec<ReviewNode>) {
     let flag = |k: &str| it.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
     let undoes = flag("undoes") || flag("undoes_yours") || flag("undoes_person") || flag("reverts") || it.get("ticked").and_then(|x| x.as_bool()) == Some(false) || it.get("keep").and_then(|x| x.as_bool()) == Some(false);
     let depth = it.get("depth").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or_else(|| parent_depth.map(|d| d + 1).unwrap_or_else(|| path_depth(&path)));
-    out.push(ReviewNode { path, text, depth, undoes });
+    let adds = flag("adds") || flag("added") || flag("new");
+    out.push(ReviewNode { path, text, depth, undoes, adds });
     if let Some(Value::Array(kids)) = it.get("children") {
         for k in kids {
             walk(k, Some(depth), out);
@@ -90,7 +94,8 @@ impl St {
         }
     }
 
-    /// The tree itself, under the song-draft bar, when open.
+    /// The tree itself, under the song-draft bar, when open: "Keep these" on top (so it is in sight in a short
+    /// window), then the lines, folded to their top level with a count of what is inside.
     pub(super) fn review_list(&mut self, ui: &mut Ui) {
         if !self.tracks_ui.review_open {
             return;
@@ -105,61 +110,134 @@ impl St {
             self.tracks_ui.ticks_for = tv.rev;
             self.tracks_ui.ticks = nodes.iter().map(|n| (n.path.clone(), !n.undoes)).collect();
         }
+        ui.horizontal_wrapped(|ui| {
+            let picked = chosen(&nodes, &self.tracks_ui.ticks);
+            let none = picked.as_ref().is_some_and(|p| p.is_empty());
+            let out = takes_out(&nodes, &self.tracks_ui.ticks);
+            let title = if out.is_empty() { "Keep these".to_string() } else { format!("Keep these (takes {out} out)") };
+            let keep = egui::Button::new(RichText::new(title).strong().color(Color32::from_gray(20))).fill(DRAFT);
+            let tip = if out.is_empty() {
+                "Keeps the ticked changes and puts the rest back the way they were.".to_string()
+            } else {
+                format!("Keeps the ticked changes. What you unticked goes back the way it was, so {out} come out of the song.")
+            };
+            let r = ui.add_enabled(!none && !self.busy(), keep).on_hover_text(tip);
+            if none {
+                r.on_disabled_hover_text("Nothing is ticked. To keep none of it, use \"Don't keep\".");
+            } else if r.clicked() {
+                let args = match &picked {
+                    None => json!({}),
+                    Some(p) => json!({ "paths": p }),
+                };
+                let say = match (&picked, out.is_empty()) {
+                    (None, _) => "Kept all of your agent's changes.".to_string(),
+                    (Some(_), true) => "Kept the ticked changes; the rest is back the way it was.".to_string(),
+                    (Some(_), false) => format!("Kept the ticked changes; {out} came out of the song."),
+                };
+                self.call_with("keep_draft", args, super::Pending { say: Some(say), undo: Some(("keeping some of the changes".into(), None)) });
+                self.tracks_ui.review_open = false;
+            }
+        });
         if nodes.iter().any(|n| n.undoes) {
             ui.label(RichText::new("Lines without a tick would undo something you changed yourself; tick them to take your agent's version anyway.").color(DRAFT).small());
         }
-        egui::ScrollArea::vertical().id_salt("review-tree").max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
-            for n in &nodes {
+        let room = (ui.available_height() - 6.0).clamp(60.0, 260.0);
+        egui::ScrollArea::vertical().id_salt("review-tree").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+            let mut folded_under: Option<String> = None;
+            for (i, n) in nodes.iter().enumerate() {
+                if folded_under.as_ref().is_some_and(|f| is_under(&n.path, f)) {
+                    continue;
+                }
+                folded_under = None;
+                let inside = nodes[i + 1..].iter().filter(|c| is_under(&c.path, &n.path)).count();
+                let fold_id = ui.id().with(("review-open", tv.rev, &n.path));
+                let open = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
+                if inside > 0 && !open {
+                    folded_under = Some(n.path.clone());
+                }
                 ui.horizontal(|ui| {
-                    ui.add_space(14.0 * n.depth as f32);
-                    let mut on = self.tracks_ui.ticks.get(&n.path).copied().unwrap_or(true);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_space(16.0 * n.depth as f32);
+                    if inside > 0 {
+                        let arrow = if open { "v" } else { ">" };
+                        if ui.add(egui::Button::new(RichText::new(arrow).monospace()).frame(false).min_size(egui::vec2(14.0, 0.0))).on_hover_text(if open { "Fold" } else { "Show what is inside" }).clicked() {
+                            ui.data_mut(|d| d.insert_temp(fold_id, !open));
+                        }
+                    } else {
+                        ui.add_space(18.0);
+                    }
+                    let ticks = &self.tracks_ui.ticks;
+                    let on_at = |p: &str| ticks.get(p).copied().unwrap_or(true);
+                    let below: Vec<&ReviewNode> = nodes.iter().filter(|c| is_under(&c.path, &n.path)).collect();
+                    let all_on = on_at(&n.path) && below.iter().all(|c| on_at(&c.path));
+                    let some_on = on_at(&n.path) || below.iter().any(|c| on_at(&c.path));
                     let (what, name) = describe(&n.path);
                     let text = plain_sounds(&n.text, &tv);
-                    let label = if text.is_empty() { name.clone() } else { format!("{name}: {text}") };
+                    let mut label = if text.is_empty() { name.clone() } else { format!("{name}: {text}") };
+                    if inside > 0 && !open {
+                        label.push_str(&format!("  ({inside} {})", if inside == 1 { "change" } else { "changes" }));
+                    }
+                    let mut on = all_on;
                     let text = RichText::new(label).color(if n.undoes { DRAFT } else { ui.visuals().text_color() });
-                    let r = ui.checkbox(&mut on, text).on_hover_text(what);
+                    let r = ui.add(egui::Checkbox::new(&mut on, text).indeterminate(some_on && !all_on)).on_hover_text(what);
                     if r.changed() {
                         // A line takes everything under it along.
                         let ticks = &mut self.tracks_ui.ticks;
                         ticks.insert(n.path.clone(), on);
-                        for c in nodes.iter().filter(|c| is_under(&c.path, &n.path)) {
+                        for c in below {
                             ticks.insert(c.path.clone(), on);
                         }
                     }
                 });
             }
         });
-        ui.horizontal(|ui| {
-            let picked = chosen(&nodes, &self.tracks_ui.ticks);
-            let none = picked.as_ref().is_some_and(|p| p.is_empty());
-            let keep = egui::Button::new(RichText::new("Keep these").strong().color(Color32::from_gray(20))).fill(DRAFT);
-            let r = ui.add_enabled(!none && !self.busy(), keep).on_hover_text("Keeps the ticked changes and puts the rest back the way they were.");
-            if none {
-                r.on_disabled_hover_text("Nothing is ticked. To keep none of it, use \"Undo song changes\".");
-            } else if r.clicked() {
-                let n = picked.as_ref().map(|p| p.len());
-                let args = match &picked {
-                    None => json!({}),
-                    Some(p) => json!({ "paths": p }),
-                };
-                let say = match n {
-                    None => "Kept all of your agent's changes.".to_string(),
-                    Some(_) => "Kept the ticked changes; the rest is back the way it was.".to_string(),
-                };
-                self.call_with("keep_draft", args, super::Pending { say: Some(say), undo: Some(("keeping some of the changes".into(), None)) });
-                self.tracks_ui.review_open = false;
-            }
-            if ui.small_button("Tick all").clicked() {
-                for n in &nodes {
-                    self.tracks_ui.ticks.insert(n.path.clone(), true);
-                }
-            }
-            if ui.small_button("Untick all").clicked() {
-                for n in &nodes {
-                    self.tracks_ui.ticks.insert(n.path.clone(), false);
-                }
-            }
-        });
+    }
+}
+
+/// Whether keeping without this line leaves out something the agent brought in (a part, a track, an echo):
+/// the server says so with `adds`, or the line starts with "added" / "new".
+fn adds(n: &ReviewNode) -> bool {
+    n.adds || {
+        let t = n.text.trim_start().to_lowercase();
+        t.starts_with("added") || t.starts_with("new")
+    }
+}
+
+/// What the unticked lines take out of the song, in words ("2 parts and 1 track"), or "" when nothing.
+pub fn takes_out(nodes: &[ReviewNode], ticks: &BTreeMap<String, bool>) -> String {
+    let on = |p: &str| ticks.get(p).copied().unwrap_or(true);
+    let (mut parts, mut tracks, mut echoes) = (0, 0, 0);
+    for n in nodes.iter().filter(|n| !on(&n.path) && adds(n)) {
+        // Counted once, at the top of what comes out.
+        if nodes.iter().any(|a| is_under(&n.path, &a.path) && !on(&a.path) && adds(a)) {
+            continue;
+        }
+        let kind = n.path.split(':').next().unwrap_or("");
+        match (kind, path_depth(&n.path)) {
+            ("track", 0) => tracks += 1,
+            ("bus", 0) => echoes += 1,
+            ("section", 0) | ("track", 1) => parts += 1,
+            _ => {}
+        }
+    }
+    let word = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut out = vec![];
+    if parts > 0 {
+        out.push(word(parts, "part", "parts"));
+    }
+    if tracks > 0 {
+        out.push(word(tracks, "track", "tracks"));
+    }
+    if echoes > 0 {
+        out.push(word(echoes, "echo", "echoes"));
+    }
+    match out.len() {
+        0 => String::new(),
+        1 => out.remove(0),
+        _ => {
+            let last = out.pop().unwrap();
+            format!("{} and {last}", out.join(", "))
+        }
     }
 }
 
@@ -210,7 +288,21 @@ mod tests {
     use super::*;
 
     fn n(path: &str, undoes: bool) -> ReviewNode {
-        ReviewNode { path: path.into(), text: String::new(), depth: path_depth(path), undoes }
+        ReviewNode { path: path.into(), text: String::new(), depth: path_depth(path), undoes, adds: false }
+    }
+
+    #[test]
+    fn unticked_new_things_are_named_on_the_button() {
+        let mut nodes = vec![n("track:Kick", false), n("track:Kick/drop-1", false), n("track:Pad", false), n("bus:Verb", false)];
+        nodes[1].text = "added: 8 bars".into();
+        nodes[2].adds = true;
+        nodes[3].text = "new".into();
+        let mut ticks: BTreeMap<String, bool> = nodes.iter().map(|x| (x.path.clone(), true)).collect();
+        assert_eq!(takes_out(&nodes, &ticks), "");
+        for p in ["track:Kick/drop-1", "track:Pad", "bus:Verb"] {
+            ticks.insert(p.into(), false);
+        }
+        assert_eq!(takes_out(&nodes, &ticks), "1 part, 1 track and 1 echo");
     }
 
     #[test]

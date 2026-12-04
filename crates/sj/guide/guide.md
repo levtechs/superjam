@@ -307,6 +307,11 @@ song moves. Chords, written notes and the bass follow, drums stay, recorded take
 kept), a kept idea's key follows, and moving back gives back exactly what was there.
 
 Reading the render:
+- Give `reference` (a path to a released record: the original for a remix, or a track in the style) and read
+  the "Against" block: bands, loudness, punch and movement compared with it. The band line without a
+  reference compares with a smooth average curve, a rough guide only.
+- Movement (how much the loudness changes over 3 s windows, p90 minus p10): dance and pop records often move
+  4 LU or more; under 2.5 sounds flat and squashed.
 - Choruses 2 to 4 LU louder than verses. Less: raise the chorus parts' `level_db` (or lower the verse's);
   intensity and velocity change how it is played more than how loud it is. More: the verse is too thin.
 - The lanes: every part plays where it should and stops where it should. A gap in the drums lane at a
@@ -412,10 +417,11 @@ version. Name and describe it in the person's words, never in Hz or dB.
 
 Checks before it is kept (failing ones answer with reasons, and nothing is kept):
 - it compiles and has the controls above;
-- it sounds at three pitches across its range (default C2 to C6), each within 25 cents of the asked note
-  (the fundamental is measured, so the strongest partial may be elsewhere);
-- no invalid samples (NaN), and a 4-note chord at full strength peaks under -0.5 dBFS. Aim for -12 to -6:
-  scale the output by about 0.2 for a sustained voice, more for a percussive one;
+- where a clear pitch is heard at three pitches across its range (default C2 to C6), each is within 25 cents
+  of the asked note (the fundamental is measured, so the strongest partial may be elsewhere). A sound with no
+  clear pitch (noisy, a growl that moves) is kept with a warning;
+- no invalid samples (NaN). A 4-note chord at full strength over -0.5 dBFS is kept with a warning (lower the
+  track's level). Aim for -12 to -6: scale the output by about 0.2 for a sustained voice, more for a percussive one;
 - every note is silent within 4 s of its release;
 - one voice costs under 2% of real time.
 

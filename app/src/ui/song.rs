@@ -47,6 +47,8 @@ pub(super) const NAME_H: f32 = 22.0;
 pub(super) const CHORD_H: f32 = 15.0;
 /// The bar numbers under the chords.
 pub(super) const RULER_H: f32 = 14.0;
+/// Where a playhead move waits until it has arrived (see `seek_again`).
+const SEEK_WANT: &str = "song-seek-want";
 /// A row's height to start with, and how small and tall Option+swipe makes it.
 pub(super) const ROW_DEFAULT: f32 = 36.0;
 pub(super) const ROW_MIN: f32 = 20.0;
@@ -463,14 +465,6 @@ impl St {
                     }
                 });
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let busy = self.busy();
-                if let Some(path) = self.last_export.clone() {
-                    if !busy && path.exists() && ui.small_button("Show the file").on_hover_text(path.display().to_string()).clicked() {
-                        let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
-                    }
-                }
-            });
         });
         // A song saved with parts silenced: asked here, in a line, not in a window.
         self.export_line(ui);
@@ -647,11 +641,21 @@ impl St {
         }
     }
 
+    /// The note editor, while its panel is open (a closed one leaves nothing outlined and does not hold
+    /// on to Delete).
+    pub(super) fn editor_open(&self) -> Option<&super::editor::Editor> {
+        self.tracks_ui.editor.as_ref().filter(|_| self.open_tabs.contains(&super::Tab::Editor))
+    }
+
     /// Moves the playhead to `t` seconds, playing or not. Outside the looped part the loop ends, so the
     /// song plays on from there.
-    pub(super) fn seek_song(&mut self, t: f64) {
+    pub(super) fn seek_song(&mut self, ctx: &egui::Context, t: f64) {
         let rate = self.view.as_ref().map(|v| v.rate.max(1) as f64).unwrap_or(48000.0);
         let f = (t.max(0.0) * rate) as usize;
+        // Just after a project opens the sound may not be ready yet, and a playhead moved before it is
+        // would be lost: `song_rows` sends it again until the playhead is there (for up to half a minute).
+        let until = ctx.input(|i| i.time) + 30.0;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(SEEK_WANT), (f, until)));
         if let Some((lo, hi)) = self.view_range.0 {
             if f < lo || f >= hi {
                 self.select(None);
@@ -661,11 +665,45 @@ impl St {
         let _ = self.remote.send(Msg::Seek(f));
     }
 
+    /// A click in a cell puts the playhead there; where it was (and the loop) is remembered, so the
+    /// double-click that opens the cell can put it back (`cell_seek_back`).
+    pub(super) fn cell_seek(&mut self, ctx: &egui::Context, t: f64) {
+        let pos = self.remote.shared.pos.load(std::sync::atomic::Ordering::Relaxed);
+        let was = (pos, self.view.as_ref().and_then(|v| v.section.clone()), self.sel_copy);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("cell-seek-before"), was));
+        self.seek_song(ctx, t);
+    }
+
+    /// A double-click opened a cell: its first click does not move the playhead after all.
+    pub(super) fn cell_seek_back(&mut self, ctx: &egui::Context) {
+        let Some((pos, sec, nth)) = ctx.data_mut(|d| d.remove_temp::<(usize, Option<String>, usize)>(egui::Id::new("cell-seek-before"))) else { return };
+        if sec.is_some() && self.view.as_ref().and_then(|v| v.section.clone()) != sec {
+            self.select_copy(sec, nth);
+        }
+        ctx.data_mut(|d| d.remove_temp::<(usize, f64)>(egui::Id::new(SEEK_WANT)));
+        let _ = self.remote.send(Msg::Seek(pos));
+    }
+
+    /// A playhead move that has not arrived yet (the sound was still being prepared) is sent again.
+    fn seek_again(&mut self, ctx: &egui::Context) {
+        let Some((f, until)) = ctx.data(|d| d.get_temp::<(usize, f64)>(egui::Id::new(SEEK_WANT))) else { return };
+        let now = self.remote.shared.pos.load(std::sync::atomic::Ordering::Relaxed);
+        let rate = self.view.as_ref().map(|v| v.rate.max(1) as usize).unwrap_or(48000);
+        // Arrived (or the song has moved on from it while playing), or given up on.
+        if self.playing || now.abs_diff(f) < rate / 4 || ctx.input(|i| i.time) > until {
+            ctx.data_mut(|d| d.remove_temp::<(usize, f64)>(egui::Id::new(SEEK_WANT)));
+            return;
+        }
+        let _ = self.remote.send(Msg::Seek(f));
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+
     /// The song (or one part of it, `only`) in time: part tabs, chords and a ruler on top, then one list of
     /// rows (the band's parts, then the free tracks, then "+ Track") that scrolls up and down under them.
     /// Swipe sideways (or Shift+wheel) to scroll in time, pinch (or Cmd+wheel) to zoom in time,
     /// Option+swipe up and down (or Option+pinch) to make the rows taller or shorter.
     pub(super) fn song_rows(&mut self, ui: &mut Ui, view: &View, song: &SongView, only: Option<&str>, max_h: f32) {
+        self.seek_again(ui.ctx());
         let area = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), max_h.max(60.0)));
         let label_w = LABEL_W;
         let (lanes_l, lanes_r) = (area.left() + label_w, area.right() - 2.0);
@@ -732,20 +770,21 @@ impl St {
         let tv = view.tracks.clone();
         let hidden: Vec<&str> = band_parts().into_iter().filter(|p| !rows.iter().any(|(l, _)| l == p)).collect();
         let busy = self.busy();
-        let left = (max_h - head_h).max(30.0);
-        egui::ScrollArea::vertical().id_salt(("song-rows", only.unwrap_or(""))).auto_shrink([false, false]).max_height(left).show(ui, |ui| {
+        // "+ Track" stays in sight under the track names, outside the list that scrolls; the list ends at
+        // its last track.
+        let foot = 30.0;
+        let left = (max_h - head_h - foot).max(30.0);
+        egui::ScrollArea::vertical().id_salt(("song-rows", only.unwrap_or(""))).auto_shrink([false, true]).max_height(left).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (i, (label, subs)) in rows.iter().enumerate() {
                 self.band_row(ui, view, song, i, label, subs, &g, only);
             }
             self.track_rows(ui, view, song, rows.len(), &g);
-            // "+ Track" sits under the last track's name.
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.add_enabled_ui(!busy, |ui| self.add_track_menu(ui, tv.as_deref(), &hidden));
-            });
-            ui.add_space(10.0);
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.add_enabled_ui(!busy, |ui| self.add_track_menu(ui, tv.as_deref(), &hidden));
         });
     }
 
@@ -806,14 +845,16 @@ impl St {
             }
             let title = section_label(view, &s.id);
             let text_r = egui::Rect::from_min_max(h.min, egui::pos2(if room { lr.left() - 2.0 } else { h.right() }, h.bottom()));
-            let name = match (looped, text_r.width() > 150.0, text_r.width() > 90.0) {
-                (true, true, _) => format!("{title}  {} bars · looping", s.bars),
-                (true, false, _) => format!("{title} · looping"),
-                (false, _, true) => format!("{title}  {} bars", s.bars),
-                _ => title,
-            };
+            // The longest name that fits, never a cut word: "Chorus 2  16 bars", "Chorus 2", "Cho 2", "Ch 2", "C2".
+            let font = egui::FontId::proportional(12.0);
+            let room_w = text_r.width() - 8.0;
+            let fits = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x <= room_w;
+            let mut names = if looped { vec![format!("{title}  {} bars · looping", s.bars), format!("{title} · looping")] } else { vec![format!("{title}  {} bars", s.bars)] };
+            names.extend(short_names(&title));
+            let name = names.into_iter().find(|t| fits(t)).unwrap_or_default();
             let shown = lp.with_clip_rect(text_r).text(h.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.0), if looped { Color32::from_gray(20) } else { v.text_color() });
-            if ui.rect_contains_pointer(h) && !ui.rect_contains_pointer(lr) {
+            // Not over an open menu (the tab's own right-click menu opens right there).
+            if ui.rect_contains_pointer(h) && !ui.rect_contains_pointer(lr) && !egui::Popup::is_any_open(ui.ctx()) {
                 let ch = if s.chords.trim().is_empty() { String::new() } else { format!("\nChords: {}", s.chords.trim()) };
                 let _ = shown;
                 let tip = format!(
@@ -1003,10 +1044,10 @@ impl St {
                             ui.data_mut(|d| d.insert_temp(sel_key, (id.clone(), nth)));
                         }
                         // Play from the start of the part.
-                        self.seek_song(song.sections[k].start_s);
+                        self.seek_song(ui.ctx(), song.sections[k].start_s);
                     }
                 } else {
-                    self.seek_song(t);
+                    self.seek_song(ui.ctx(), t);
                 }
             }
         } else if only.is_none() && sel.is_some() && !loop_clicked && ui.input(|i| i.pointer.any_click()) && !resp.hovered() && !resp.clicked() {
@@ -1017,7 +1058,7 @@ impl St {
         // Delete or Backspace takes the selected tab out of the song (Undo puts it back).
         if let Some((id, nth)) = sel.clone() {
             let del = ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
-            if del && !super::typing_now(ui.ctx()) && self.tracks_ui.editor.is_none() && !self.busy() {
+            if del && !super::typing_now(ui.ctx()) && self.editor_open().is_none() && !self.busy() {
                 ui.data_mut(|d| d.remove::<(String, usize)>(sel_key));
                 if let Some(i) = song.order.iter().enumerate().filter(|(_, x)| **x == id).map(|(i, _)| i).nth(nth) {
                     let name = section_label(view, &id);
@@ -1029,6 +1070,10 @@ impl St {
                 }
                 return;
             }
+        }
+        // Delete with nothing chosen says what it would do, instead of nothing.
+        if sel.is_none() && only.is_none() && ui.ui_contains_pointer() && !super::typing_now(ui.ctx()) && self.editor_open().is_none() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+            self.say("Click a part's name on top first; then Delete takes it out of the song.", false);
         }
         // A part's own menu (right-click its tab).
         let menu_key = egui::Id::new(("song-menu-sec", only.unwrap_or("")));
@@ -1266,13 +1311,14 @@ impl St {
             let take = take_rects.iter().find(|(r, _)| r.contains(at)).and_then(|(_, n)| song.take_ids.get(*n)).cloned();
             let cell = cells.iter().find(|(r, ..)| r.contains(at)).map(|c| c.1.clone());
             if let Some(sec) = cell.filter(|sec| super::tracks::second_click(ui, &resp, &format!("band/{label}/{sec}"))) {
+                self.cell_seek_back(ui.ctx());
                 self.write_band_notes(ui.ctx(), &sec, label, only.is_some());
                 return;
             }
             if let Some((sec, take)) = take {
                 self.take_open(ui.ctx(), &sec, &take);
             } else {
-                self.seek_song(t_of(at.x));
+                self.cell_seek(ui.ctx(), t_of(at.x));
             }
         }
     }
@@ -1325,8 +1371,8 @@ impl St {
         let mut items: Vec<(&str, Option<String>, usize, String, bool, Option<String>, &str)> = vec![];
         if let Some(src) = first.clone() {
             let l = section_label(view, &src);
-            items.push(("intro", Some(src.clone()), 1, format!("An intro: 4 bars of {l}, drums and bass only"), true, None, "A quiet start: the first 4 bars of that part with only its drums and bass. Open it to change it; Undo takes it away."));
-            items.push(("intro", Some(src), 1, format!("An intro: 4 bars of {l}, the whole band"), false, None, "A copy of that part's first 4 bars, band and your playing. Open it to change it; Undo takes it away."));
+            items.push(("intro", Some(src.clone()), 1, format!("Add an intro: 4 bars of {l}, drums and bass only"), true, None, "A quiet start: the first 4 bars of that part with only its drums and bass. Open it to change it; Undo takes it away."));
+            items.push(("intro", Some(src), 1, format!("Add an intro: 4 bars of {l}, the whole band"), false, None, "A copy of that part's first 4 bars, band and your playing. Open it to change it; Undo takes it away."));
         }
         if let Some(src) = last.clone() {
             let l = section_label(view, &src);
@@ -1353,16 +1399,17 @@ impl St {
             });
             let key_words = main_key.clone().unwrap_or_default();
             let text = match (&ending, &lead_in) {
-                (Some(_), Some(v)) => format!("An outro: {bars} bars of {l}, then two bars of {v} leading home to {key_words}"),
-                (Some(_), _) => format!("An outro: {bars} bars of {l}, ending in {key_words}"),
-                _ => format!("An outro: {bars} bars of {l}"),
+                (Some(_), Some(v)) => format!("Add an outro: {bars} bars of {l}, then two bars of {v} leading home to {key_words}"),
+                (Some(_), _) => format!("Add an outro: {bars} bars of {l}, ending in {key_words}"),
+                _ => format!("Add an outro: {bars} bars of {l}"),
             };
             items.push(("outro", Some(src), song.order.len() + 1, text, false, ending, "The end of the song: the band and your playing go through that part once more, then two more bars lead home to the song's key. Open it to change it; Undo takes it away."));
         }
         ui.add_enabled_ui(!busy, |ui| {
             for (name, src, at, text, thin, chords, hint) in items {
                 let Some(src) = src else { continue };
-                let taken = song.all.iter().any(|x| x == name);
+                // The song has one of that kind already (by its name or how it is called on its tab).
+                let taken = song.all.iter().any(|x| x.starts_with(name) || section_label(view, x).to_lowercase().starts_with(name));
                 if taken {
                     continue;
                 }
@@ -1479,6 +1526,31 @@ enum SecAct {
     Rename(String, String),
     /// The new order, what to say and what Undo calls it.
     Order(Vec<String>, String, String),
+}
+
+/// A part's name, then shorter forms of it for a narrow tab: the first letters of its first word and
+/// its number, if it has one ("Chorus 2", "Cho 2", "Ch 2", "C2"). Never a word cut anywhere else.
+pub(super) fn short_names(title: &str) -> Vec<String> {
+    let mut words: Vec<&str> = title.split_whitespace().collect();
+    let num = words.last().filter(|w| words.len() > 1 && w.chars().all(|c| c.is_ascii_digit())).map(|w| w.to_string());
+    if num.is_some() {
+        words.pop();
+    }
+    let first = words.first().copied().unwrap_or("");
+    let mut out = vec![title.to_string()];
+    for n in [3usize, 2, 1] {
+        if first.chars().count() <= n {
+            continue;
+        }
+        let head: String = first.chars().take(n).collect();
+        out.push(match (&num, n) {
+            (Some(k), 1) => format!("{head}{k}"),
+            (Some(k), _) => format!("{head} {k}"),
+            (None, _) => head,
+        });
+    }
+    out.dedup();
+    out
 }
 
 /// The arranging moves on one part of the order.
@@ -1941,6 +2013,14 @@ mod tests {
 
     fn v(x: &[&str]) -> Vec<String> {
         x.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn narrow_tabs_get_short_names() {
+        assert_eq!(short_names("Chorus 2"), v(&["Chorus 2", "Cho 2", "Ch 2", "C2"]));
+        assert_eq!(short_names("Intro"), v(&["Intro", "Int", "In", "I"]));
+        assert_eq!(short_names("Idea A"), v(&["Idea A", "Ide", "Id", "I"]));
+        assert_eq!(short_names("Up"), v(&["Up", "U"]));
     }
 
     #[test]

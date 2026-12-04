@@ -33,6 +33,16 @@ impl St {
                 }
                 ui.add(egui::Label::new(RichText::new(text).small().weak()).wrap()).on_hover_text(d.changes.join("\n"));
             }
+            // The person's own edits the agent's change did not write over: say so here, where they look.
+            if !d.kept_theirs.is_empty() {
+                let mut names: Vec<String> = d.kept_theirs.iter().map(|p| kept_words(p)).collect();
+                names.dedup();
+                let more = names.len().saturating_sub(4);
+                names.truncate(4);
+                let list = if more > 0 { format!("{} and {more} more", names.join(", ")) } else { names.join(", ") };
+                ui.add(egui::Label::new(RichText::new(format!("Your own changes stayed: {list}. {who}'s version of those was not used.")).color(DRAFT)).wrap())
+                    .on_hover_text("You changed these yourself, so the agent's new version did not replace them. Ask your agent to redo them if you want its version.");
+            }
             ui.add_space(2.0);
             let before = self.view.as_ref().is_some_and(|v| v.hearing_before);
             // From two bars before the first part that changed, so the comparison comes at once.
@@ -47,32 +57,45 @@ impl St {
                     Some(((sec.start_s - back).max(0.0) * v.rate as f64) as usize)
                 })
                 .unwrap_or(0);
+            // A two-way switch between the agent's song and the one before it. While playing, the
+            // playhead stays where it is so the same bars are compared; when stopped, it starts just
+            // before the first change. Shown only when there is an earlier song to play.
             let hear = |st: &mut Self, want_before: bool| {
                 st.select(None);
                 if want_before != before && st.builder.jobs.send(crate::builder::Job::HearBefore(want_before)).is_ok() {
                     st.busy += 1;
                 }
-                let _ = st.remote.send(Msg::Seek(from));
                 if !st.playing {
+                    let _ = st.remote.send(Msg::Seek(from));
                     st.toggle_play();
                 }
             };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Hear it:").weak());
-                if ui.selectable_label(!before, "With the changes").on_hover_text("Plays the changed song from just before the first change, so you can judge it.").clicked() {
-                    hear(self, false);
-                }
-                if ui.selectable_label(before, "Before").on_hover_text("Plays the song as it was before your agent's changes, from just before the first change, to compare.").clicked() {
-                    hear(self, true);
-                }
-            });
+            if d.can_compare {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Hearing:").weak());
+                    if ui
+                        .selectable_label(!before, "Agent's version")
+                        .on_hover_text("Plays the song with your agent's changes. Switching keeps your place in the song.")
+                        .clicked()
+                    {
+                        hear(self, false);
+                    }
+                    if ui
+                        .selectable_label(before, "Before the changes")
+                        .on_hover_text("Plays the song as it was before your agent's changes, to compare. Switching keeps your place in the song.")
+                        .clicked()
+                    {
+                        hear(self, true);
+                    }
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 let keep = egui::Button::new(RichText::new("Keep song changes").strong().color(Color32::from_gray(20))).fill(DRAFT);
                 if ui.add(keep).on_hover_text("The changed song is what plays now. This says you are happy with it.").clicked() {
                     self.call("accept_song", json!({}));
                 }
-                if d.can_go_back && ui.button("Undo song changes").on_hover_text("Puts the song back to how it was before these changes. Nothing is lost: your agent can bring them back.").clicked() {
-                    self.call_with("reject_song", json!({}), Pending { say: None, undo: Some(("the \"Undo song changes\" (your agent's changes are back)".to_string(), None)) });
+                if d.can_go_back && ui.button("Don't keep").on_hover_text("Puts the song back to what you had before these changes. Cmd+Z brings them back.").clicked() {
+                    self.call_with("reject_song", json!({}), Pending { say: None, undo: Some(("\"Don't keep\" (your agent's changes are back)".to_string(), None)) });
                 }
                 self.review_button(ui);
             });
@@ -159,5 +182,22 @@ impl St {
                 r.response.on_hover_text(format!("{who} {}, {ago}", l.text));
             }
         });
+    }
+}
+
+/// A path from the edit ledger in plain words: "track:Kick/drop-1" is "Kick in Drop 1".
+fn kept_words(path: &str) -> String {
+    let Some((kind, rest)) = path.split_once(':') else { return path.to_string() };
+    let mut it = rest.split('/');
+    let head = it.next().unwrap_or("");
+    let (name, field) = head.split_once('.').map(|(a, b)| (a, Some(b))).unwrap_or((head, None));
+    match kind {
+        "track" => match it.next() {
+            Some(sec) => format!("{name} in {}", crate::builder::part_title(sec)),
+            None => field.map(|f| format!("{name}'s {}", f.replace('_', " "))).unwrap_or_else(|| name.to_string()),
+        },
+        "section" => field.map(|f| format!("{}'s {f}", crate::builder::part_title(name))).unwrap_or_else(|| crate::builder::part_title(name)),
+        "bus" => format!("the {name} echo"),
+        _ => path.to_string(),
     }
 }
