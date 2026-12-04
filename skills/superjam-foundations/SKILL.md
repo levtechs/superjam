@@ -202,6 +202,13 @@ unless you have a reason not to.
 
 ## 9. Traps (checked against the current build, 2026-12-03)
 
+- **One render at a time on this Mac.** A long song's render uses 1.5-2 GB; renders, exports and `measure_tracks`
+  wait for each other (a machine-wide lock says who is rendering), and `sj` stops itself with a clear message if it
+  passes a third of the Mac's memory. Never start renders in parallel or in a background `&` loop, and never
+  compare two builds by rendering both at once.
+- **A `kit:naked-drums` track has six microphones** (kick, snare, hats, toms, overheads, room): set their balance
+  with the track's `mics` (`{"room": -6}`), not with velocities. `band_to_track` copies the band mixer's drum
+  levels there.
 - **A relative `path` in `export_song_wav` or `export_wav` is relative to the project folder**, not to your
   working folder. Give an absolute path.
 - **Blocks are checked on what is playing now**: the practice loop, or the song section `set_song_loop`
