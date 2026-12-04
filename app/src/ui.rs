@@ -165,6 +165,8 @@ pub struct St {
     pub(crate) sel_copy: usize,
     /// The panels open in the window, for the Panels menu.
     pub(crate) open_tabs: Vec<Tab>,
+    /// Whether the Jam panel is the one showing in its group (for the status line's Jam hint).
+    pub(crate) jam_front: bool,
     /// Panels the person closed this frame, for what closing them means.
     closed_tabs: Vec<Tab>,
     /// The names of the take and "Play it yourself" panels, as they last drew.
@@ -454,6 +456,7 @@ impl App {
                 sel_want: None,
                 sel_copy: 0,
                 open_tabs: Vec::new(),
+                jam_front: false,
                 closed_tabs: Vec::new(),
                 take_name: None,
                 playit_name: None,
@@ -698,6 +701,7 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         self.st.open_tabs = self.dock.iter_all_tabs().map(|(_, t)| t.clone()).collect();
+        self.st.jam_front = self.dock.find_tab(&Tab::Jam).is_some_and(|at| self.dock[at.surface][at.node].get_leaf().is_some_and(|l| l.active == at.tab));
         self.st.jam.learning = playit::open_section(&ctx);
         // The start page is quiet: going there stops the sound, a start still waiting for the sounds
         // included, and the project's shortcuts (Space, K, Undo...) do nothing while it shows.
@@ -2024,11 +2028,10 @@ impl St {
     /// The right end of the top bar, right to left: the output level, warnings, a waiting draft.
     fn toolbar_right(&mut self, ui: &mut Ui, lv: u8) {
         match lv {
-            0 => widgets::meter(ui, self.meter, 110.0),
-            1..=3 => widgets::meter(ui, self.meter, 46.0),
+            0..=3 => widgets::meter(ui, self.meter, 46.0),
             _ => widgets::level_dot(ui, self.meter),
         }
-        .on_hover_text("Output level");
+        .on_hover_text("How loud the sound coming out is: green is fine, yellow is loud, red is too loud. Empty while nothing plays.");
         let dropouts = self.remote.shared.xruns.load(std::sync::atomic::Ordering::Relaxed);
         if dropouts > 0 {
             let text = format!("{dropouts} dropout{}", if dropouts == 1 { "" } else { "s" });
@@ -2210,7 +2213,7 @@ impl St {
         }
         // The meter always takes its room, so switching Listen on does not push the buttons after it.
         let level = if live { self.jam_level() } else { 0.0 };
-        let tip = if live { "Input level" } else { "Input level (Listen is off)" };
+        let tip = if live { "How loud your instrument is coming in." } else { "How loud your instrument is coming in. Empty while Listen is off." };
         if lv < 3 { widgets::meter(ui, [level, level], 46.0) } else { widgets::level_dot(ui, [level, level]) }.on_hover_text(tip);
         let keep_tip = if live { "Keeps the phrase you just played (K). Shift+K keeps it the other way: as a new idea, or on the idea that loops." } else { "Switch on Listen and play: then K keeps the phrase you just played." };
         // The Jam panel has its own Keep button, which says where the phrase goes; this one is
@@ -2374,7 +2377,11 @@ impl St {
                         let c = if self.status_bad { BAD } else { ui.visuals().text_color() };
                         ui.add(egui::Label::new(RichText::new(&self.status).color(c)).truncate()).on_hover_text(&self.status);
                     } else {
-                        ui.label(RichText::new("Play something and press K to keep it. Your agent can do anything here too: just ask it.").weak());
+                        // The Jam hint belongs with the Jam panel or an empty project; a song of tracks gets a quiet line.
+                        let tracks = self.view.as_ref().and_then(|v| v.tracks.as_ref()).is_some_and(|t| !t.tracks.is_empty());
+                        if self.jam_front || !tracks {
+                            ui.label(RichText::new("Play something and press K to keep it. Your agent can do anything here too: just ask it.").weak());
+                        }
                     }
                 });
             });

@@ -92,6 +92,7 @@ WAVs into SuperJam; the person could change nothing in it. That is what this sec
 | An effect no block has | `create_block` (a small Faust program, section 7); only as a last resort render it into a WAV, and say so with `made_by` |
 | Effects (filter sweep, echo, hall, drive, width, limit, bitcrush, gate) and EQ (`lowcut`/`highcut` with 12/24/48 dB slopes, `bell`, `shelf`) | `sj.fx(...)` on a track, bus or the master; `sj call list_blocks '{}'` lists every block with its slider and options, which are also the curve names |
 | A whole lineup of tracks to start from | `add_lineup` (band, club, jazz, hip-hop), or make each track yourself |
+| The band lanes (drums, bass, guitar, keys, lead, voice) as named, editable tracks | `set_band_lane {lane, name}` renames a lane, `{lane, remove: true}` empties it everywhere; `band_to_track {lane, sections?, name?}` turns what it played into a free track (notes, hits, takes as audio clips) and empties the lane |
 | Loudness for the club | `song.master(fx=[sj.fx("limit", ...)])` and `export(loudness=...)`, judged from `render()` numbers |
 | Your own analysis of the mix (loudness per track, per bar, the low end, clashes) | `measure_tracks` (`by: "bar"` for loudness per bar, with a row for the whole low end under 120 Hz, `bands: "low"` for 25-250 Hz in thirds per track), and `render_song {stems: true}` for one WAV per track and bus if you must look closer |
 
@@ -159,7 +160,7 @@ package and run it with `sj run`. It is the same timeline you would write in num
 
 | Job | `sj guide` topic | Tools |
 |---|---|---|
-| Any tracks: notes, hits, audio clips, effects, sends, ducking, curves | `README.md` of the package (`sj package`), guide topic Tracks | `sj run`, `get_tracks`, `apply_song_change`, `add_track`, `set_track`, `remove_track`, `add_lineup`, `set_clip`, `remove_clip`, `set_curve`, `add_bus`, `set_bus` (`master` too), `remove_bus`, `add_kit`, `add_sampler`, `list_sounds`, `list_blocks`, `review_draft`, `keep_draft` |
+| Any tracks: notes, hits, audio clips, effects, sends, ducking, curves | `README.md` of the package (`sj package`), guide topic Tracks | `sj run`, `get_tracks`, `apply_song_change`, `add_track`, `set_track`, `remove_track`, `add_lineup`, `set_band_lane`, `band_to_track`, `set_clip`, `remove_clip`, `set_curve`, `add_bus`, `set_bus` (`master` too), `remove_bus`, `add_kit`, `add_sampler`, `list_sounds`, `list_blocks`, `review_draft`, `keep_draft` |
 | A one-shot sound of your own (a drum, a zap, a riser) | Making instruments ("Sounds") | `create_sound` |
 | Measure the tracks: loudness, bands, width, clashes | Tracks | `measure_tracks`, `render_song` (`stems: true`), `export_song_wav` (`track` for one stem) |
 | The band lanes (drums, bass, guitar, keys, lead: grooves, comping, bass styles) | Songs | `set_song`, `set_section` (`copy_from`), `find_grooves`, `set_drums`, `set_bass`, `set_part`, `remove_from_song`, `set_tempo`, `set_key`, `render_song`, `undo_song` |

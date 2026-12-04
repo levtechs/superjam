@@ -9,7 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Rows of the built-in acoustic kit.
-pub const NAKED_ROWS: [&str; 10] = ["kick", "snare", "hat", "open-hat", "ride", "crash", "tom-hi", "tom-mid", "tom-lo", "rim"];
+pub const NAKED_ROWS: [&str; 20] = {
+    let mut out = [""; 20];
+    let mut i = 0;
+    while i < 20 {
+        out[i] = song::track_render::NAKED_ROWS[i].0;
+        i += 1;
+    }
+    out
+};
 /// Rows of the built-in club kit when its `kit.json` is not found.
 pub const CLUB_ROWS: [&str; 25] = [
     "kick", "kick-hard", "kick-sub", "clap", "snare", "snare-tight", "rim", "hat", "open-hat", "ride", "crash", "impact", "riser-2s", "riser-4s", "riser-8s", "downlifter", "noise-sweep", "siren", "air-horn", "reverse-cymbal", "snap", "shaker",

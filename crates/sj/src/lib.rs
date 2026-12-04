@@ -18,6 +18,7 @@ pub mod tools;
 pub mod track_change;
 pub mod track_check;
 pub mod track_review;
+pub mod band_lane_tools;
 pub mod parity_tools;
 pub mod track_measure;
 pub mod track_tools;

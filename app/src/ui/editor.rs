@@ -194,6 +194,7 @@ impl Editor {
                 self.clip = note_clips.first().map(|n| n.id.clone()).unwrap_or_else(|| "main".into());
             }
         }
+        let was = self.selected.and_then(|i| self.notes.get(i)).map(|n| (n.at, n.key.clone()));
         self.notes = note_clips.iter().find(|n| n.id == self.clip).map(|n| n.notes.clone()).unwrap_or_default();
         self.audio = clips.iter().filter_map(|c| if let Clip::Audio(a) = c { Some(a.clone()) } else { None }).collect();
         self.curves = t.curves.get(&self.section).cloned().unwrap_or_default();
@@ -204,9 +205,6 @@ impl Editor {
                 _ => m,
             });
             self.centre = Some(if lo <= hi { ((lo as u16 + hi as u16) / 2) as u8 } else { 60 });
-            if let Some(n) = self.notes.last() {
-                self.last_len = n.len.max(1);
-            }
         }
         for n in &self.notes {
             if let Key::Pitch(k) = n.key {
@@ -214,7 +212,8 @@ impl Editor {
                 self.hi = self.hi.max(k);
             }
         }
-        self.selected = self.selected.filter(|i| *i < self.notes.len());
+        // The song keeps notes in time order, so the selected note is found again by where it is.
+        self.selected = was.and_then(|(at, key)| self.notes.iter().position(|n| n.at == at && n.key == key)).or(self.selected.filter(|i| *i < self.notes.len()));
         self.rev = rev;
         self.loaded = true;
     }

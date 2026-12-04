@@ -121,15 +121,17 @@ pub fn strength(ui: &mut Ui, value: &mut f32, bipolar: bool, accent: Color32, la
     resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
 }
 
-/// A level meter: two thin bars from -48 dB to 0, red above -1 dB.
+/// A level meter: two thin bars from -48 dB to 0, red above -1 dB. A silent meter is only a faint
+/// outline, so it does not read as a broken black box.
 pub fn meter(ui: &mut Ui, level: [f32; 2], width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        let faint = egui::Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.35));
         for (i, v) in level.iter().enumerate() {
             let y = rect.top() + 1.0 + i as f32 * 7.0;
             let bar = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 5.0));
-            p.rect_filled(bar, 2.0, ui.visuals().extreme_bg_color);
+            p.rect_stroke(bar, 2.0, faint, egui::StrokeKind::Inside);
             let db = 20.0 * v.max(1e-6).log10();
             let t = ((db + 48.0) / 48.0).clamp(0.0, 1.0);
             if t > 0.0 {

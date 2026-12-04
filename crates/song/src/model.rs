@@ -46,6 +46,19 @@ pub struct Song {
     pub tracks: Vec<crate::tracks::Track>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buses: Vec<crate::tracks::Bus>,
+    /// Names the person or an agent gave the band lanes ("drums" -> "Beat"); a lane not here keeps its own name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lane_names: BTreeMap<String, String>,
+}
+
+/// The band lanes, in the order the Song panel draws them.
+pub const BAND_LANES: [&str; 6] = ["drums", "bass", "guitar", "keys", "lead", "voice"];
+
+impl Song {
+    /// What a band lane is called in this song: the name given to it, or the lane itself ("drums").
+    pub fn lane_name(&self, lane: &str) -> String {
+        self.lane_names.get(lane).filter(|n| !n.trim().is_empty()).cloned().unwrap_or_else(|| lane.to_string())
+    }
 }
 
 fn ring() -> String {
@@ -54,7 +67,7 @@ fn ring() -> String {
 
 impl Default for Song {
     fn default() -> Self {
-        Song { title: "untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: ring(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![] }
+        Song { title: "untitled".into(), key: "E".into(), key_set: false, style: "rock".into(), seed: 1, sections: vec![], order: vec![], ending: ring(), rev: 0, parent: 0, note: String::new(), dir: None, tracks: vec![], buses: vec![], lane_names: Default::default() }
     }
 }
 

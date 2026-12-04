@@ -604,6 +604,11 @@ Every change by an agent is a draft. `review_draft` lists it as paths (`song`, `
 `track:Bass/drop`, `track:Bass/drop/main`, `bus:Verb`); `keep_draft` with `paths` keeps only those, without
 keeps it all. The person decides; tell them what to listen for.
 
+The band lanes (drums, bass, guitar, keys, lead, voice) are a default lineup, not a fixed one: `set_band_lane {lane,
+name}` renames one, `{lane, remove: true}` empties it in every section (one undo), and `band_to_track {lane, sections?,
+name?}` turns what the lane played into a free track (its notes, drum hits on `kit:naked-drums`, recorded takes as
+audio clips, its level and project blocks), then empties the lane; it sounds the same, and its notes are now editable.
+
 Checking the mix without ears: `measure_tracks {section?, tracks?}` renders the song once (no file) and gives, per
 section and track, loudness, peak, crest, width and six bands (sub, low, low-mid, mid, high, air) against the track's
 own average, then the clashes: two tracks loud in the same band of a section, with the fix to try (duck, cut low on

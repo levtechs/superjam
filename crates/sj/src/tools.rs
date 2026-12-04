@@ -161,6 +161,7 @@ pub fn defs() -> Vec<ToolDef> {
     defs.extend(crate::lineup_tool::defs());
     defs.extend(crate::track_measure::defs());
     defs.extend(crate::parity_tools::defs());
+    defs.extend(crate::band_lane_tools::defs());
     defs.extend(crate::jam_tools::defs());
     defs.extend(crate::tone_tools::defs());
     defs.extend(crate::inst_tools::defs());
@@ -367,6 +368,7 @@ fn dispatch(ctx: &mut Ctx, name: &str, a: &Value, who: &str) -> Result<Out> {
         other if crate::lineup_tool::has(other) => crate::lineup_tool::call_by(ctx, a, who),
         other if crate::track_measure::has(other) => crate::track_measure::call(ctx, a),
         other if crate::parity_tools::has(other) => crate::parity_tools::call_by(ctx, other, a, who),
+        other if crate::band_lane_tools::has(other) => crate::band_lane_tools::call_by(ctx, other, a, who),
         other if crate::jam_tools::has(other) => crate::jam_tools::call(ctx, other, a),
         other if crate::tone_tools::has(other) => crate::tone_tools::call(ctx, other, a),
         other if crate::inst_tools::has(other) => crate::inst_tools::call(ctx, other, a, who),
@@ -571,6 +573,9 @@ fn get_state(ctx: &mut Ctx) -> Result<Out> {
     let song_draft = song::draft::pending(&ctx.session.dir).ok().flatten().map(|(d, _)| d);
     let mut text = text;
     if let Some(line) = song_now.as_ref().and_then(crate::track_tools::state_line) {
+        text.push_str(&format!("\n{line}"));
+    }
+    if let Some(line) = song_now.as_ref().map(crate::song_tools::lane_names_line).filter(|l| !l.is_empty()) {
         text.push_str(&format!("\n{line}"));
     }
     if let Some(d) = &song_draft {
