@@ -80,6 +80,10 @@ How the brief is met:
 
 ## Where everything is (toaster, `~/Desktop/lego/superjam-promo`)
 
+For toaster itself (reaching it, the GPU lock, detaching long jobs, links for Lev), read `~/TOASTER.md` first. This
+section is only where SuperJam's promo lives. The cuts are in `renders/cut/`; Lev watches them at
+<https://levstoaster.tail36514f.ts.net:10000/home/lev/Desktop/lego/superjam-promo/renders/cut/>.
+
 - **`blender/world.py`:** the stage, the player and the guitar.
 - **`blender/film.py`:** the shot times, the player's performance driven by the real note events,
   and the light strands, which are rebuilt every frame.

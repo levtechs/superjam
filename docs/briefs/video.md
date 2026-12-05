@@ -28,13 +28,13 @@ Only show things that exist or that the plan clearly names; no invented features
 
 ## How the last video was made: read this first
 
-`/Users/lev/code/lego/superjam-video-howto.md` is the complete how-to from the SuperBrick promo session:
-how to reach toaster (`ssh toaster`), where projects go (`~/Desktop/lego/<project>`, never new folders in `~`),
-Blender 4.2.9 and `gpu_run.sh` (one job per card, `GPU=0|1` pins a card; split shots into chunks to use both),
-the kit scripts (`kit.py`, `kit_irl.py`, `kit_human.py`: a realistic human, no faces shown), the Remotion 4
-project with an opencode UI clone, the draft tier `PROMO_DRAFT=layout` (EEVEE 960x540, 1 to 3 s per frame),
-and the rules (never `pkill -f` over ssh, never rsync with `--delete`, detach long jobs, at most 2 GB extra on
-this Mac). It also lists what the owner liked and rejected. Liked: a fast hook with sound at once, hologram
+Read `~/TOASTER.md` first. It holds the rules for toaster itself: reaching it, what stays off the Mac, the GPU
+lock `gpu_run.sh`, detaching long jobs with a waiter, and sending Lev a file-browser link instead of a file.
+
+`/Users/lev/code/lego/superjam-video-howto.md` is the how-to from the SuperBrick promo session: the kit scripts
+(`kit.py`, `kit_irl.py`, `kit_human.py`: a realistic human, no faces shown), the Remotion 4 project with an
+opencode UI clone, the draft tier `PROMO_DRAFT=layout` (EEVEE 960x540, 1 to 3 s per frame), and what the owner
+liked and rejected. Liked: a fast hook with sound at once, hologram
 and "Iron Man build" feel, the real app UI, moody warm renders, a real song. Rejected: slow start, gradient
 callouts, fake branding, repeated actions, abrupt section changes, mannequin humans, floating hands, music
 that restarts. His bar is "EPIC".
@@ -83,9 +83,10 @@ ffmpeg on toaster. Never play audio on the Mac.
 2. Then the animatic, at draft quality (layout tier, both cards busy), cut to the soundtrack. A watchable
    first cut of the whole length by about 05:30 local time, then improve the weakest shots until 07:30.
    A human playing guitar in 3D must be in it (no face needed; hands must belong to a body).
-3. Deliver into the repo: `docs/video/animatic.mp4` (H.264, with the soundtrack, under 60 MB), a few stills
-   in `docs/video/stills/`, and `docs/video/README.md`: what is in the cut, what is rough, exactly how to
-   re-render it at full quality (commands, which card, estimated hours), and what you would change with more
+3. Deliver the cut on toaster (`~/Desktop/lego/superjam-promo/renders/cut/`, H.264 with the soundtrack) and
+   give its file-browser link (`~/TOASTER.md` section 7); don't copy the video to the Mac. Into the repo go a
+   few stills in `docs/video/stills/` and `docs/video/README.md`: what is in the cut, what is rough, exactly how
+   to re-render it at full quality (commands, which card, estimated hours), and what you would change with more
    time. Keep all project files on toaster.
 
 ## Working rules

@@ -101,6 +101,11 @@ script (`look`, `click LABEL`, `click-at X Y`, `tab NAME`, `key K`, `play STYLE 
 it writes; a passing script is not proof that the screen reads well. `docs/briefs/new-user-review.md` and the
 later review briefs describe the runner and how a simulated first-time user was briefed.
 
+## Toaster
+
+SuperJam's only work on toaster so far is the launch video: `docs/video/README.md` says where it lives and how to
+re-render it. For the machine itself, read `~/TOASTER.md` first.
+
 ## State of the repository
 
 Built in one night as a test of `docs/plan.md`. `docs/morning-report.md` says what works, what was only
