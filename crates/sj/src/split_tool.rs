@@ -24,9 +24,10 @@ pub fn defs() -> Vec<ToolDef> {
         description: "Splits recorded playing in two at one place, without changing how it sounds: a section's take ({section, take}) \
             or a free track's clip ({track, section, clip}; audio, or notes: notes before the cut go left, the rest right, a note \
             crossing the cut stays whole on the left). at: where, as a bar position like \"5.3\" (bar 5, beat 3) or a number of \
-            bars from the section's start (4.5). The left piece keeps its id; the answer names the right one. A looped piece is \
-            split inside its last turn as is; earlier, the cut moves to the nearest start of a turn (the answer says so). One song \
-            version, one Undo.",
+            bars from the section's start (4.5). The left piece keeps its id; the answer names the right one. A looped piece \
+            cut in its last turn is split as is; cut less than a bar from the start of a turn, the cut moves there; otherwise \
+            the right piece plays the rest of that turn and a third piece (`rest` in the answer) goes on looping from the next \
+            turn. One song version, one Undo.",
         schema: json!({"type": "object", "properties": {
             "section": {"type": "string"},
             "take": {"type": "string", "description": "A take's id in the section."},
