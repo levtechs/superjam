@@ -809,7 +809,7 @@ impl Builder {
                         self.send(Event::CanRedo(None));
                     }
                     let blocks = matches!(name.as_str(), "remove_block" | "reject" | "move_block");
-                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song" | "set_tempo" | "set_key" | "add_track" | "set_track" | "remove_track" | "set_clip" | "remove_clip" | "set_curve" | "add_bus" | "set_bus" | "remove_bus" | "keep_draft" | "apply_song_change" | "add_lineup" | "set_band_lane" | "band_to_track");
+                    let songs = matches!(name.as_str(), "set_drums" | "set_bass" | "set_section" | "set_part" | "set_take" | "remove_from_song" | "set_song" | "reject_song" | "set_tempo" | "set_key" | "add_track" | "set_track" | "remove_track" | "set_clip" | "remove_clip" | "set_curve" | "add_bus" | "set_bus" | "remove_bus" | "keep_draft" | "apply_song_change" | "add_lineup" | "set_band_lane" | "band_to_track" | "split");
                     let dir = self.ctx.session.dir.clone();
                     let chains_before = if blocks { self.ctx.session.load().ok().map(|s| s.chains) } else { None };
                     let song_before = if songs { song::store::load(&dir).ok().flatten().map(|s| s.rev) } else { None };
@@ -2910,6 +2910,7 @@ fn log_line(v: &Value, names: &std::collections::BTreeMap<String, String>) -> Op
         "remove_track" => "took out a track".to_string(),
         "set_band_lane" => "renamed or emptied one of the band's rows".to_string(),
         "band_to_track" => "made one of the band's rows a track".to_string(),
+        "split" => format!("cut some playing in two{}", sec.replace(" of ", " in ")),
         "set_clip" => format!("wrote notes{}", sec.replace(" of ", " in ")),
         "remove_clip" => format!("took out notes{}", sec.replace(" of ", " from ")),
         "set_curve" => format!("made a setting move{}", sec.replace(" of ", " in ")),

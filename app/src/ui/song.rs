@@ -2552,6 +2552,31 @@ fn bar_beat_words(sp: &Span, t: f64) -> String {
     }
 }
 
+/// Where a cut at `t` really goes, or None when it is not inside the piece: on the nearest beat of the part when
+/// `snap`; for a loop that plays more turns after it, at the start of a turn less than a bar away (as the `split`
+/// tool does), so it keeps sounding the same.
+pub(super) fn split_point(sp: &Span, t: f64, snap: bool) -> Option<f64> {
+    let mut c = if snap { sp.sec_start + ((t - sp.sec_start) / sp.beat_s).round() * sp.beat_s } else { t };
+    if let Some(turn) = sp.turn.filter(|x| *x > 0.01) {
+        let d = c - sp.start;
+        if sp.end - sp.start > ((d / turn).floor() + 1.0) * turn + 1e-6 {
+            let last = ((sp.end - sp.start) / turn).ceil() - 1.0;
+            let at = sp.start + (d / turn).round().clamp(1.0, last.max(1.0)) * turn;
+            // A turn starts less than a bar away: cut there, so the rest stays one loop. Further away, the cut
+            // stays and the rest of that turn becomes a piece of its own, with the loop going on after it.
+            if (at - c).abs() < sp.bar_s - 1e-9 {
+                c = at;
+            }
+        }
+    }
+    (c > sp.start + 0.02 && c < sp.end - 0.02).then_some(c)
+}
+
+/// The id the `split` tool gives the right-hand piece: "t3-2", or the next number free.
+pub(super) fn next_piece_id(id: &str, taken: &[String]) -> String {
+    (2..).map(|n| format!("{id}-{n}")).find(|x| !taken.iter().any(|t| t == x)).unwrap_or_else(|| format!("{id}-x"))
+}
+
 fn r4(x: f64) -> f64 {
     (x * 10000.0).round() / 10000.0
 }
@@ -2637,6 +2662,7 @@ pub(super) fn clip_moved(c: &song::tracks::AudioClip, sp: &Span, tempo: f64) -> 
 }
 
 const PIECE_DRAG: &str = "song-piece-drag";
+const PIECE_CUT: &str = "piece-cut";
 
 /// A drag going on: the piece, its grip, and where the pointer was when it began.
 #[derive(Clone)]
@@ -2727,7 +2753,7 @@ impl St {
                     _ => egui::CursorIcon::ResizeHorizontal,
                 });
                 if drag.is_none() {
-                    resp.clone().on_hover_text(format!("{}. Drag it to move it (it snaps to the beats; hold Option to place it freely). Drag its left or right edge to trim it. Arrow keys move it by a beat, Delete takes it out. Double-click for more.", cap_first(name)));
+                    resp.clone().on_hover_text(format!("{}. Drag it to move it (it snaps to the beats; hold Option to place it freely). Drag its left or right edge to trim it. Click it, then: arrow keys move it by a beat, Cmd+E cuts it in two at the playhead, Delete takes it out. Right-click to cut it where you clicked. Double-click for more.", cap_first(name)));
                 }
             }
             if resp.drag_started() {
@@ -2755,6 +2781,29 @@ impl St {
             if chosen {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new(("piece-span", key.clone())), sp0.clone()));
             }
+            // Right-click: cut it where the pointer was (on the beat; Option for exactly there), or take it out.
+            if resp.secondary_clicked() {
+                select_row(&ctx, &key);
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let t = g.left_s + ((p.x - lanes.left()) / g.pps.max(1e-3)) as f64;
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new(PIECE_CUT), (key.clone(), t, snap)));
+                }
+            }
+            egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                let at = ctx.data(|d| d.get_temp::<(String, f64, bool)>(egui::Id::new(PIECE_CUT))).filter(|c| c.0 == key);
+                if let Some((_, t, snapped)) = at {
+                    let cut = split_point(sp0, t, snapped);
+                    let words = cut.map(|c| bar_beat_words(sp0, c)).unwrap_or_default();
+                    if ui.add_enabled(cut.is_some(), egui::Button::new(if cut.is_some() { format!("Split here ({words})") } else { "Split here".to_string() })).on_hover_text("Cuts it in two; it sounds the same. Then move, trim or delete either piece. Cmd+E does it at the playhead.").clicked() {
+                        self.split_piece(&ctx, sp0, t, snapped, label);
+                        ui.close();
+                    }
+                }
+                if ui.button("Take it out").on_hover_text("Delete does it too. Undo brings it back.").clicked() {
+                    self.remove_piece(&ctx, sp0);
+                    ui.close();
+                }
+            });
         }
         took
     }
@@ -2799,21 +2848,73 @@ impl St {
         }
     }
 
+    /// Takes a piece of recorded playing out: one Undo.
+    fn remove_piece(&mut self, ctx: &egui::Context, sp: &Span) {
+        ctx.data_mut(|d| d.remove::<String>(egui::Id::new(ROW_SEL)));
+        match &sp.piece {
+            Piece::Take { section, id } => {
+                let part = self.part_name(section);
+                self.call_with("remove_from_song", json!({ "section": section, "take": id }), super::Pending { say: Some(format!("Took that playing out of {part}. Undo brings it back.")), undo: Some((format!("taking your playing out of {part}"), None)) });
+            }
+            Piece::Clip { track, section, id } => {
+                let part = self.part_name(section);
+                self.call_with("remove_clip", json!({ "track": track, "section": section, "clip": id }), super::Pending { say: Some(format!("Took that recording out of {part}. Undo brings it back.")), undo: Some((format!("taking the recording out of {part}"), None)) });
+            }
+        }
+    }
+
+    /// Cuts a piece in two at `t` (song seconds; on the beat when `snap`), and chooses the right-hand piece, so
+    /// Delete removes the end and a drag moves the rest. One call (`split`), one Undo; it sounds the same after.
+    pub(super) fn split_piece(&mut self, ctx: &egui::Context, sp: &Span, t: f64, snap: bool, label: &str) {
+        let Some(cut) = split_point(sp, t, snap) else { return };
+        let at = r4((cut - sp.sec_start) / sp.bar_s);
+        let what = if label == "voice" { "singing" } else { "playing" };
+        let (section, args, right) = match &sp.piece {
+            Piece::Take { section, id } => {
+                let ids: Vec<String> = self.view.as_ref().and_then(|v| v.tracks.clone()).map(|tv| tv.takes.iter().filter(|x| &x.section == section).map(|x| x.take.id.clone()).collect()).unwrap_or_default();
+                let right = Piece::Take { section: section.clone(), id: next_piece_id(id, &ids) };
+                (section, json!({ "section": section, "take": id, "at": at }), right)
+            }
+            Piece::Clip { track, section, id } => {
+                let ids: Vec<String> = self.view.as_ref().and_then(|v| v.tracks.clone()).and_then(|tv| tv.track(track).and_then(|t| t.parts.get(section)).map(|cs| cs.iter().map(|c| c.id().to_string()).collect())).unwrap_or_default();
+                let right = Piece::Clip { track: track.clone(), section: section.clone(), id: next_piece_id(id, &ids) };
+                (section, json!({ "track": track, "section": section, "clip": id, "at": at }), right)
+            }
+        };
+        let part = self.part_name(section);
+        let place = bar_beat_words(sp, cut);
+        let plain = Span { turn: None, ..sp.clone() };
+        let rest = sp.turn.is_some_and(|turn| sp.end - sp.start > ((cut - sp.start) / turn).floor() * turn + turn + 1e-6);
+        let moved = if split_point(&plain, t, snap).is_none_or(|c| (c - cut).abs() > 1e-6) {
+            " where the loop starts again, to keep it sounding the same"
+        } else if rest {
+            " (the loop goes on as a third piece from where it starts again)"
+        } else {
+            ""
+        };
+        let say = format!("Cut your {what} in {part} in two at {place}{moved}. The right-hand piece is chosen: Delete takes it out, a drag moves it. Undo joins them again.");
+        let pending = super::Pending { say: Some(say), undo: Some((format!("splitting your {what} in {part} at {place}"), None)) };
+        self.call_with("split", args, pending);
+        select_row(ctx, &right.key());
+    }
+
     /// Delete and the arrow keys on a chosen piece of recorded playing.
     fn piece_keys(&mut self, ctx: &egui::Context, sel: &str) -> bool {
         let Some(sp) = ctx.data(|d| d.get_temp::<Span>(egui::Id::new(("piece-span", sel.to_string())))) else { return false };
         let (del, left, right) = ctx.input(|i| (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace), i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
         if del {
-            ctx.data_mut(|d| d.remove::<String>(egui::Id::new(ROW_SEL)));
-            match &sp.piece {
-                Piece::Take { section, id } => {
-                    let part = self.part_name(section);
-                    self.call_with("remove_from_song", json!({ "section": section, "take": id }), super::Pending { say: Some(format!("Took that playing out of {part}. Undo brings it back.")), undo: Some((format!("taking your playing out of {part}"), None)) });
-                }
-                Piece::Clip { track, section, id } => {
-                    let part = self.part_name(section);
-                    self.call_with("remove_clip", json!({ "track": track, "section": section, "clip": id }), super::Pending { say: Some(format!("Took that recording out of {part}. Undo brings it back.")), undo: Some((format!("taking the recording out of {part}"), None)) });
-                }
+            self.remove_piece(ctx, &sp);
+            return true;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) {
+            let rate = self.view.as_ref().map(|v| v.rate as f64).unwrap_or(48000.0).max(1.0);
+            let t = self.remote.shared.pos.load(std::sync::atomic::Ordering::Relaxed) as f64 / rate;
+            let snap = !ctx.input(|i| i.modifiers.alt);
+            if split_point(&sp, t, snap).is_some() {
+                self.split_piece(ctx, &sp, t, snap, "");
+            } else {
+                let what = if sp.turn.is_some() { "this loop" } else { "this playing" };
+                self.say(&format!("The playhead is not inside {what}: click where to cut it on the ruler, then Cmd+E. Or right-click it where you want the cut."), false);
             }
             return true;
         }
@@ -2861,6 +2962,22 @@ mod tests {
         let m = t.dragged(Grip::Body, -1.5, true);
         assert_eq!((m.start, m.src_s, m.end), (10.0, 0.5, 21.5));
         assert_eq!(take_args(&m)["src_start_s"], json!(0.5));
+    }
+
+    #[test]
+    fn a_cut_lands_on_the_beat_inside_the_piece_and_on_a_turn_in_a_loop() {
+        let t = take_at(0.0, 0.0, false); // 10 s .. 22 s
+        assert_eq!(split_point(&t, 14.3, true), Some(14.5));
+        assert_eq!(split_point(&t, 14.3, false), Some(14.3));
+        assert_eq!(split_point(&t, 23.0, true), None, "past its end");
+        assert_eq!(split_point(&t, 10.1, true), None, "on its very start");
+        // A loop of 4 s turns from 10 s to 26 s: inside the last turn the cut stays, before it moves to a turn.
+        let l = take_at(0.0, 0.0, true);
+        assert_eq!(split_point(&l, 23.0, true), Some(23.0));
+        assert_eq!(split_point(&l, 15.3, true), Some(14.0));
+        // A turn start more than a bar away: the cut stays (the tool makes a third piece for the loop's rest).
+        assert_eq!(split_point(&l, 16.0, true), Some(16.0));
+        assert_eq!(next_piece_id("t3", &["t3".into(), "t3-2".into()]), "t3-3");
     }
 
     #[test]

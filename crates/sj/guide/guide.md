@@ -307,6 +307,15 @@ playing lasts; `loop_bars` (for example 1.75 = one bar and three beats) sets the
 `src_start_s` skips the start of the file. To hide the start without moving the rest in time (what
 trimming in the window does), raise `at_bar` and `src_start_s` by the same amount of time.
 
+Splitting: `split {section, take, at}` (or `{track, section, clip, at}` for a free track's audio or note
+clip) cuts the piece in two without changing its sound, the same as Cmd+E or right-click "Split here" in the
+window. `at` is a bar position like "5.3" or bars from the section's start (4.5). The left piece keeps its
+id and the answer names the right one (`data.right`, for example "r1-2"); then move, trim or remove either.
+A looped piece cut before its last turn is cut at the start of a turn when one is less than a bar away
+(`data.snapped`); otherwise the right piece plays the rest of that turn once and a third (`data.rest`) goes on
+looping from the next turn.
+Notes of a note clip go left or right by where they start. One song version: `undo_song` joins them again.
+
 Changing the tempo: `set_tempo {bpm}` scales the whole song so the first section in the order gets `bpm`
 and the others keep their ratio to it; `set_tempo {section, bpm}` sets one section. Written parts follow the
 new tempo, recorded takes are stretched, and nothing is lost: going 5 faster then 5 slower gives back exactly

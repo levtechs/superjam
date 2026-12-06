@@ -20,6 +20,7 @@ pub mod track_change;
 pub mod track_check;
 pub mod track_review;
 pub mod band_lane_tools;
+pub mod split_tool;
 pub mod parity_tools;
 pub mod adopt;
 pub mod library_tools;
