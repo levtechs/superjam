@@ -302,7 +302,10 @@ at a bar, optionally looped. A take remembers the tempo it was played at (`playe
 when it was placed). When the section's tempo differs, the take is time-stretched to fit, with its pitch
 unchanged, always from the untouched original file. At its played tempo it plays exactly as recorded. If a
 take was played at another tempo than the section's, give `played_bpm` and it is stretched to fit. Remove
-the written part it replaces with `remove_from_song`.
+the written part it replaces with `remove_from_song`. A looped take repeats every whole number of bars its
+playing lasts; `loop_bars` (for example 1.75 = one bar and three beats) sets the repeat length instead, and
+`src_start_s` skips the start of the file. To hide the start without moving the rest in time (what
+trimming in the window does), raise `at_bar` and `src_start_s` by the same amount of time.
 
 Changing the tempo: `set_tempo {bpm}` scales the whole song so the first section in the order gets `bpm`
 and the others keep their ratio to it; `set_tempo {section, bpm}` sets one section. Written parts follow the

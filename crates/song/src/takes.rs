@@ -61,8 +61,8 @@ pub fn check(t: &Take, dir: Option<&Path>) -> Result<f64> {
     if !crate::model::TAKE_LANES.contains(&t.lane.as_str()) {
         bail!("take '{}': lane is guitar, lead, bass, keys or voice", t.id);
     }
-    if t.at_bar < 0.0 || t.src_start_s < 0.0 || t.len_bars.is_some_and(|l| l <= 0.0) {
-        bail!("take '{}': at_bar, src_start_s and len_bars must be positive", t.id);
+    if t.at_bar < 0.0 || t.src_start_s < 0.0 || t.len_bars.is_some_and(|l| l <= 0.0) || t.loop_bars.is_some_and(|l| l <= 0.0) {
+        bail!("take '{}': at_bar, src_start_s, len_bars and loop_bars must be positive", t.id);
     }
     let len = wav_seconds(&resolve(dir, &t.file))?;
     if t.src_start_s >= len {
@@ -81,7 +81,10 @@ pub fn place(sec: &Section, nth: usize, t0: f64, dir: Option<&Path>) -> Result<V
         let src_start_s = t.src_start_s * k;
         let avail = (file_len - t.src_start_s) * k;
         let start = t.at_bar * bar_s;
-        let loop_s = t.looped.then(|| (avail / bar_s).round().max(1.0) * bar_s);
+        let loop_s = t.looped.then(|| match t.loop_bars {
+            Some(b) if b > 0.0 => b * bar_s,
+            _ => (avail / bar_s).round().max(1.0) * bar_s,
+        });
         let dur = match (t.len_bars, loop_s) {
             (Some(l), _) => l * bar_s,
             (None, Some(_)) => (sec.seconds() - start).max(0.0),
@@ -189,4 +192,42 @@ pub fn render_into(tracks: &mut BTreeMap<String, Stem>, takes: &[PlacedTake], ra
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod loop_bars_tests {
+    use super::*;
+    use crate::model::{Section, Take};
+
+    fn wav(path: &Path, seconds: f64) {
+        let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..(seconds * 48_000.0) as usize {
+            w.write_sample(((i as f32 * 0.05).sin() * 8000.0) as i16).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn a_looped_take_loops_every_loop_bars_when_it_is_set() {
+        let dir = std::env::temp_dir().join(format!("sj-loop-bars-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 120 bpm, 4/4: one bar is 2 s. A 3.1 s file rounds to 2 bars when nothing is set.
+        wav(&dir.join("riff.wav"), 3.1);
+        let mut sec = Section::new("a");
+        let mut t = Take { id: "t".into(), lane: "guitar".into(), file: "riff.wav".into(), looped: true, ..Default::default() };
+        sec.takes = vec![t.clone()];
+        let p = place(&sec, 0, 0.0, Some(&dir)).unwrap();
+        assert!((p[0].loop_s.unwrap() - 4.0).abs() < 1e-9, "rounded to 2 bars: {:?}", p[0].loop_s);
+        // One bar and three beats.
+        t.loop_bars = Some(1.75);
+        sec.takes = vec![t.clone()];
+        let p = place(&sec, 0, 0.0, Some(&dir)).unwrap();
+        assert!((p[0].loop_s.unwrap() - 3.5).abs() < 1e-9, "1.75 bars: {:?}", p[0].loop_s);
+        assert!((p[0].dur_s - 16.0).abs() < 1e-9, "still fills the part");
+        // Zero or less is refused.
+        t.loop_bars = Some(0.0);
+        assert!(check(&t, Some(&dir)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

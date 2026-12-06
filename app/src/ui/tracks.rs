@@ -51,6 +51,65 @@ pub struct TracksView {
     pub dir: std::path::PathBuf,
     /// Names given to the band's lanes ("drums" -> "Beat"); a lane not here keeps its own name.
     pub lane_names: BTreeMap<String, String>,
+    /// The recorded playing in the band rows, as the song has it.
+    pub takes: Vec<TakeInfo>,
+    /// The waveform of every recording the song plays (takes and audio clips), by its file as written.
+    pub waves: BTreeMap<String, Arc<Wave>>,
+}
+
+/// A take of recorded playing in a band row, with what is needed to move and trim it.
+#[derive(Clone, Debug)]
+pub struct TakeInfo {
+    pub section: String,
+    pub take: song::Take,
+    /// The section's tempo and one bar in seconds.
+    pub tempo: f64,
+    pub bar_s: f64,
+}
+
+/// The loudness of a recording over time: the peak of each 1/`WAVE_HZ` second, and its length in seconds.
+#[derive(Clone, Debug, Default)]
+pub struct Wave {
+    pub peaks: Vec<f32>,
+    pub top: f32,
+    pub len_s: f64,
+}
+
+pub const WAVE_HZ: f64 = 200.0;
+
+impl Wave {
+    pub fn from_samples(x: &[f32], rate: u32) -> Wave {
+        let w = ((rate as f64 / WAVE_HZ) as usize).max(1);
+        let peaks: Vec<f32> = x.chunks(w).map(|c| c.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
+        let top = peaks.iter().fold(0.0f32, |m, v| m.max(*v)).max(1e-4);
+        Wave { peaks, top, len_s: x.len() as f64 / rate.max(1) as f64 }
+    }
+
+    /// The loudest point between two times in the file, 0..1 of the recording's loudest.
+    pub fn peak(&self, a_s: f64, b_s: f64) -> f32 {
+        if b_s <= 0.0 || a_s >= self.len_s {
+            return 0.0;
+        }
+        let a = (a_s.max(0.0) * WAVE_HZ) as usize;
+        let b = ((b_s * WAVE_HZ) as usize).max(a + 1).min(self.peaks.len());
+        self.peaks.get(a..b).map(|w| w.iter().fold(0.0f32, |m, v| m.max(*v))).unwrap_or(0.0) / self.top
+    }
+}
+
+thread_local! {
+    static WAVES: std::cell::RefCell<BTreeMap<std::path::PathBuf, (String, Arc<Wave>)>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// The waveform of one file, read once while the file stays the same. Run on the builder thread.
+fn wave_of(path: &std::path::Path) -> Option<Arc<Wave>> {
+    let stamp = std::fs::metadata(path).ok().map(|m| format!("{:?}{}", m.modified().ok(), m.len()))?;
+    if let Some(w) = WAVES.with(|c| c.borrow().get(path).filter(|(s, _)| *s == stamp).map(|(_, w)| w.clone())) {
+        return Some(w);
+    }
+    let snd = kit::sound_file::read(path).ok()?;
+    let w = Arc::new(Wave::from_samples(&snd.mono(), snd.rate));
+    WAVES.with(|c| c.borrow_mut().insert(path.to_path_buf(), (stamp, w.clone())));
+    Some(w)
 }
 
 /// Where a kit row comes in its kit: the order of the kit's own file for the built-in kits (the list of rows
@@ -157,7 +216,28 @@ pub fn view_for(ctx: &mut sj::ctx::Ctx, song: Option<&song::Song>, draft: bool) 
     } else {
         None
     };
-    let v = Arc::new(TracksView { rev: song.rev, tracks: song.tracks.clone(), buses: song.buses.clone(), secs, sounds, review, dir: ctx.session.dir.clone(), lane_names: song.lane_names.clone() });
+    let mut takes = vec![];
+    let mut waves = BTreeMap::new();
+    for sec in &song.sections {
+        for t in &sec.takes {
+            takes.push(TakeInfo { section: sec.id.clone(), take: t.clone(), tempo: sec.tempo, bar_s: sec.bar_ticks() as f64 * sec.tick_s() });
+            if !waves.contains_key(&t.file) {
+                if let Some(w) = wave_of(&song::takes::resolve(Some(&dir), &t.file)) {
+                    waves.insert(t.file.clone(), w);
+                }
+            }
+        }
+    }
+    for c in song.tracks.iter().flat_map(|t| t.parts.values()).flatten() {
+        if let Clip::Audio(a) = c {
+            if !waves.contains_key(&a.file) {
+                if let Some(w) = wave_of(&song::takes::resolve(Some(&dir), &a.file)) {
+                    waves.insert(a.file.clone(), w);
+                }
+            }
+        }
+    }
+    let v = Arc::new(TracksView { rev: song.rev, tracks: song.tracks.clone(), buses: song.buses.clone(), secs, sounds, review, dir: ctx.session.dir.clone(), lane_names: song.lane_names.clone(), takes, waves });
     CACHE.with(|c| *c.borrow_mut() = Some((key, v.clone())));
     Some(v)
 }
@@ -498,6 +578,8 @@ impl St {
         });
         let range = (hi.saturating_sub(lo)).max(6) as f32;
         let mut cells: Vec<(egui::Rect, String)> = vec![];
+        let mut spans: Vec<super::song::Span> = vec![];
+        let mut waves = vec![];
         for s in &song.sections {
             let (x0, x1) = (x_of(s.start_s), x_of(s.start_s + s.dur_s));
             if x1 < lanes.left() || x0 > lanes.right() {
@@ -537,14 +619,11 @@ impl St {
                         }
                     }
                     Clip::Audio(a) => {
-                        let len = audio_ticks(a, info, None);
-                        let r = egui::Rect::from_min_max(egui::pos2(tx(a.at), cell.top() + 2.0), egui::pos2(tx(a.at + len).max(tx(a.at) + 3.0), cell.bottom() - 2.0));
-                        cp.rect_filled(r, 2.0, dim(colour, 0.35 * alpha));
-                        cp.rect_stroke(r, 2.0, Stroke::new(1.0, dim(colour, 0.7 * alpha)), egui::StrokeKind::Inside);
-                        if r.width() > 40.0 {
-                            let stem = sound_name(&a.file);
-                            cp.with_clip_rect(r.intersect(cell)).text(r.left_top() + vec2(3.0, 0.0), egui::Align2::LEFT_TOP, stem, egui::FontId::proportional(9.0), v.text_color());
-                        }
+                        // Drawn, moved and trimmed with the band rows' recordings (below).
+                        let wave = tv.waves.get(&a.file).cloned();
+                        let file_s = wave.as_ref().map(|w| w.len_s).unwrap_or(a.src_start_s + a.len_s.unwrap_or(4.0));
+                        spans.push(super::song::clip_span(&t.id, &s.id, a, info, s.start_s, file_s));
+                        waves.push(wave);
                     }
                 }
             }
@@ -588,6 +667,7 @@ impl St {
             lp.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], Stroke::new(2.0, Color32::WHITE));
         }
         let cells_resp = ui.interact(lanes, ui.id().with(("track-cells", &t.id)), egui::Sense::click());
+        let on_piece = self.pieces(ui, lanes, (rect.top() + 4.0, rect.bottom() - 4.0), &g, &spans, &waves, colour, quiet, "");
         if ui.rect_contains_pointer(name_resp.rect.union(lanes)) {
             // A sound file dropped on the row goes into its kit or sampler.
             let to = if view.tracks.as_ref().is_some_and(|tv| tv.is_kit(t)) { FileTo::NewRow } else { FileTo::Zone(None) };
@@ -604,7 +684,7 @@ impl St {
                 }
             }
         }
-        if cells_resp.clicked() {
+        if cells_resp.clicked() && !on_piece {
             match hover_cell.clone().filter(|sec| second_click(ui, &cells_resp, &format!("{}/{sec}", t.id))) {
                 // A double-click opens the editor and leaves the playhead where it was.
                 Some(sec) => {

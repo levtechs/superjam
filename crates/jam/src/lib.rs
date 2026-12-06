@@ -54,6 +54,11 @@ pub struct Options {
     /// Keep exactly the stretch given, not the whole phrase around it.
     #[serde(default)]
     pub exact: bool,
+    /// Tempos the person has played their other ideas at (bpm). When the reading's own winner is not
+    /// one of them but a well-supported other reading is, that reading wins: a person tends to play at
+    /// their own tempo, and strummed chords are easily read at double, half or 4:3 of it.
+    #[serde(default)]
+    pub hint_bpm: Vec<f64>,
 }
 
 fn yes() -> bool {
@@ -66,7 +71,7 @@ fn four() -> u32 {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { genre: None, known_bpm: None, tighten: true, beats_per_bar: 4, bar_line: None, best_pass: true, exact: false }
+        Options { genre: None, known_bpm: None, tighten: true, beats_per_bar: 4, bar_line: None, best_pass: true, exact: false, hint_bpm: Vec::new() }
     }
 }
 
@@ -344,6 +349,16 @@ fn cleanest_pass(k: &capture::keep::Kept, rate: u32, ko: &KeepOptions) -> Option
 
 /// Keeps the phrase around `rough` (seconds into `audio`). The clips are
 /// written to `takes/` in the session folder.
+/// The reading to keep instead of the winner, when the winner is not near any of the person's tempos
+/// and another reading with real support (a tenth of the weight or more) is within 4 % of one.
+pub fn hinted_tempo(winner: f64, candidates: &[(f64, f32)], hints: &[f64]) -> Option<f64> {
+    let near = |b: f64| hints.iter().any(|h| *h > 0.0 && (b / h - 1.0).abs() < 0.04);
+    if near(winner) {
+        return None;
+    }
+    candidates.iter().filter(|c| c.1 >= 0.1 && near(c.0)).max_by(|a, b| a.1.total_cmp(&b.1)).map(|c| c.0)
+}
+
 pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session: &Path) -> Result<Take> {
     let started = std::time::Instant::now();
     let mut ph = phrases(audio, rate, &phrase_params());
@@ -406,6 +421,22 @@ pub fn keep(audio: &[f32], rate: u32, rough: (f64, f64), opts: &Options, session
     ko.tighten_on = opts.tighten;
     ko.bar_line_hint = opts.bar_line;
     let mut k = capture::keep::keep(audio, rate, rough, &ph, &ko, None)?;
+    // The person's own tempo, from their other ideas, settles a reading that could go several ways.
+    if opts.known_bpm.is_none() && !opts.hint_bpm.is_empty() {
+        if let Some(g) = k.analysis.grid.as_ref() {
+            if let Some(bpm) = hinted_tempo(g.bpm, &g.candidates.iter().map(|c| (c.bpm, c.score)).collect::<Vec<_>>(), &opts.hint_bpm) {
+                let mut ko2 = ko.clone();
+                ko2.analyze.known_bpm = Some(bpm);
+                if std::env::var_os("SJ_DEBUG").is_some() {
+                    eprintln!("jam keep: read {:.1} bpm, kept at {bpm:.1} (the tempo of the person's other ideas)", g.bpm);
+                }
+                if let Ok(k2) = capture::keep::keep(audio, rate, rough, &ph, &ko2, None) {
+                    k = k2;
+                    ko = ko2;
+                }
+            }
+        }
+    }
     // A phrase played alone nearly always starts on beat one and is 1, 2, 4 or 8
     // bars long. Two readings go against that: an odd number of bars (a last
     // note that rings on, or bar one placed a beat off), and a first note that
@@ -846,4 +877,21 @@ pub fn keep_warm() -> Result<()> {
     let _ = analyze::analyze(&x, rate, &analyze::AnalyzeOptions::default());
     let _ = capture::phrase::phrases(&x, rate, &phrase_params());
     Ok(())
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::hinted_tempo;
+
+    #[test]
+    fn the_persons_own_tempo_wins_over_a_double_or_four_thirds_reading() {
+        // Read 178.6 with 119 and 90 as other readings; their first idea was at 91.4.
+        assert_eq!(hinted_tempo(178.6, &[(178.6, 0.4), (119.0, 0.32), (90.0, 0.27)], &[91.4]), Some(90.0));
+        // The winner already is their tempo: nothing changes.
+        assert_eq!(hinted_tempo(90.5, &[(90.5, 0.6), (181.0, 0.3)], &[91.4]), None);
+        // Only a reading with real support counts.
+        assert_eq!(hinted_tempo(120.0, &[(120.0, 0.9), (91.0, 0.05)], &[91.4]), None);
+        // No ideas yet.
+        assert_eq!(hinted_tempo(178.6, &[(178.6, 0.4), (90.0, 0.3)], &[]), None);
+    }
 }

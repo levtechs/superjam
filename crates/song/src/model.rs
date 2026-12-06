@@ -152,6 +152,10 @@ pub struct Take {
     /// Repeat it: the file (from src_start_s) is taken as a whole number of bars and looped.
     #[serde(default)]
     pub looped: bool,
+    /// With `looped`: how long one turn of the loop is, in bars (any length, e.g. 1.5 after trimming its end).
+    /// None takes the file's length rounded to whole bars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_bars: Option<f64>,
     #[serde(default)]
     pub gain_db: f32,
     #[serde(default, skip_serializing_if = "String::is_empty")]

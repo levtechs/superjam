@@ -149,6 +149,7 @@ pub fn defs() -> Vec<ToolDef> {
                     "src_start_s": {"type": "number", "description": "Where in the file to start, seconds (to skip a count-in)."},
                     "len_bars": {"type": "number", "description": "How many bars it plays; default the whole file, or to the section's end when looped."},
                     "looped": {"type": "boolean", "description": "Repeat it as a loop of whole bars (the file's length rounded to bars), with crossfaded joins."},
+                    "loop_bars": {"type": "number", "description": "With looped: one turn of the loop in bars (e.g. 1.5); null goes back to the file's length rounded to bars."},
                     "gain_db": {"type": "number"},
                     "name": {"type": "string", "description": "What it is, e.g. 'rhythm guitar take 2'."},
                     "played_bpm": {"type": "number", "description": "The tempo the take was played at. Default: the section's tempo when the take is placed."}
@@ -1326,7 +1327,7 @@ fn set_take(song: &mut Song, id: &str, a: &Value, dir: &std::path::Path) -> Resu
     }
     let mut a = a.clone();
     a["id"] = json!(tid);
-    let t: Take = overlay(old.as_ref(), &a, &["id", "lane", "file", "at_bar", "src_start_s", "len_bars", "looped", "gain_db", "name", "played_bpm"], "take")?;
+    let t: Take = overlay(old.as_ref(), &a, &["id", "lane", "file", "at_bar", "src_start_s", "len_bars", "looped", "loop_bars", "gain_db", "name", "played_bpm"], "take")?;
     let mut t = t;
     if t.played_bpm.is_none() {
         t.played_bpm = Some(old.as_ref().and_then(|o| o.played_bpm).or(same_file).unwrap_or(sec.tempo));
@@ -1339,7 +1340,7 @@ fn set_take(song: &mut Song, id: &str, a: &Value, dir: &std::path::Path) -> Resu
         bail!("take '{tid}': at_bar {} is past the section's {} bars", t.at_bar, sec.bars);
     }
     let bars_in_file = (file_len - t.src_start_s) * k / bar_s;
-    if t.looped && (bars_in_file - bars_in_file.round()).abs() > 0.15 {
+    if t.looped && t.loop_bars.is_none() && (bars_in_file - bars_in_file.round()).abs() > 0.15 {
         warn = format!(" The file is {bars_in_file:.2} bars at {} bpm, so the loop is taken as {} bars; if it drifts, check the tempo it was played at.", bpm(sec.tempo), bars_in_file.round().max(1.0));
     }
     let cover = take_cover(sec, &t, Some(dir)).map(|c| format!(": {c}")).unwrap_or_default();
@@ -1447,7 +1448,8 @@ pub fn take_cover(sec: &Section, k: &model::Take, dir: Option<&std::path::Path>)
         None => from + file_bars,
     }
     .min(sec.bars as f64);
-    let loops = if k.looped { format!("loops every {} bar{} to the section's end", file_bars.round().max(1.0), if file_bars.round() == 1.0 { "" } else { "s" }) } else if k.len_bars.map(|l| l > file_bars + 0.05).unwrap_or(false) { "does NOT loop (set looped: true to fill the bars)".to_string() } else { "plays once, no loop".to_string() };
+    let turn = k.loop_bars.unwrap_or(file_bars.round().max(1.0));
+    let loops = if k.looped { format!("loops every {} bar{} to the section's end", (turn * 100.0).round() / 100.0, if turn == 1.0 { "" } else { "s" }) } else if k.len_bars.map(|l| l > file_bars + 0.05).unwrap_or(false) { "does NOT loop (set looped: true to fill the bars)".to_string() } else { "plays once, no loop".to_string() };
     let tail = if !k.looped && to < sec.bars as f64 - 0.01 { format!("; silent from bar {:.2} to the end (bar {})", to + 1.0, sec.bars) } else { String::new() };
     Some(format!("covers bars {:.2} to {:.2} of {} ({:.2} bars of audio at {} bpm), {loops}{tail}", from + 1.0, to + 1.0, sec.bars, file_bars, bpm(sec.tempo)))
 }

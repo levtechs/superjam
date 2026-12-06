@@ -214,9 +214,11 @@ pub fn read_chroma(ch: &Chroma, grid: &BeatGrid, bar_start: i64, bars: u32, home
     };
     let mut out = Vec::new();
     let mut prev: Option<String> = None;
+    let all: Vec<Vec<Beat>> = (0..bars as i64).map(|bi| (0..bpb as i64).map(|k| beat_of((bar_start + bi) * bpb as i64 + k)).collect()).collect();
+    let folded = fold_repeats(&all);
     for bi in 0..bars as i64 {
         let first = (bar_start + bi) * bpb as i64;
-        let beats: Vec<Beat> = (0..bpb as i64).map(|k| beat_of(first + k)).collect();
+        let beats: Vec<Beat> = folded[bi as usize].clone();
         let start_s = time_at(grid, first as f64);
         let heard = beats.iter().filter(|b| b.loud).count();
         if heard == 0 {
@@ -297,6 +299,85 @@ pub fn read_chroma(ch: &Chroma, grid: &BeatGrid, bar_start: i64, bars: u32, home
         out.push(Bar { bar: bi as u32 + 1, start_s, chords, sure: sure.clamp(0.0, 1.0), silent: false });
     }
     Reading { beats_per_bar: bpb, bars: out }
+}
+
+/// The sound of each bar, all its loud beats together.
+fn bar_sound(beats: &[Beat]) -> Option<[f32; 12]> {
+    let mut v = [0.0f32; 12];
+    let mut any = false;
+    for b in beats.iter().filter(|b| b.loud) {
+        any = true;
+        for (x, y) in v.iter_mut().zip(b.chroma.iter()) {
+            *x += y;
+        }
+    }
+    any.then_some(v)
+}
+
+/// A riff or a vamp played round and round (Am7 | D9 for a minute) is read far better from all its
+/// rounds together than bar by bar: one strum's noise, a string ringing on, a jazz chord that holds
+/// a whole triad of another chord (D9 holds Am, Am7 holds C), all average out. When the bars repeat
+/// with a short cycle (1, 2, 3, 4 or 8 bars, at least two rounds), each bar is read from the average
+/// of every bar in its place in the cycle, unless it sounds clearly unlike that average (a turnaround
+/// at the end), which is then read on its own.
+/// How close a bar must sound to the average of its place in the cycle to be read from it.
+const FOLD_MATCH: f32 = 0.95;
+fn fold_repeats(all: &[Vec<Beat>]) -> Vec<Vec<Beat>> {
+    let n = all.len();
+    let sounds: Vec<Option<[f32; 12]>> = all.iter().map(|b| bar_sound(b)).collect();
+    let sim = |p: usize| -> Option<f32> {
+        let v: Vec<f32> = (0..n.saturating_sub(p)).filter_map(|i| Some(cosine(sounds[i].as_ref()?, sounds[i + p].as_ref()?))).collect();
+        (v.len() >= p.max(2)).then(|| v.iter().sum::<f32>() / v.len() as f32)
+    };
+    let tried: Vec<(usize, f32)> = [1usize, 2, 3, 4, 8].iter().filter(|&&p| n >= 2 * p).filter_map(|&p| sim(p).map(|s| (p, s))).collect();
+    let Some(best) = tried.iter().map(|t| t.1).reduce(f32::max) else {
+        return all.to_vec();
+    };
+    if best < 0.9 {
+        return all.to_vec();
+    }
+    let Some(&(p, _)) = tried.iter().find(|t| t.1 >= best - 0.015) else {
+        return all.to_vec();
+    };
+    if std::env::var_os("SJ_DEBUG").is_some() {
+        eprintln!("chords: the bars repeat every {p} (tried {tried:?}); each bar is read from all its rounds");
+    }
+    let bpb = all[0].len();
+    let mut avg: Vec<Vec<Beat>> = vec![vec![Beat { chroma: [0.0; 12], bass: [0.0; 12], loud: false }; bpb]; p];
+    let mut count = vec![vec![0usize; bpb]; p];
+    for (i, bar) in all.iter().enumerate() {
+        for (k, b) in bar.iter().enumerate().filter(|(_, b)| b.loud) {
+            let a = &mut avg[i % p][k];
+            for j in 0..12 {
+                a.chroma[j] += b.chroma[j];
+                a.bass[j] += b.bass[j];
+            }
+            a.loud = true;
+            count[i % p][k] += 1;
+        }
+    }
+    for (row, cnt) in avg.iter_mut().zip(&count) {
+        for (a, &c) in row.iter_mut().zip(cnt) {
+            if c > 0 {
+                for j in 0..12 {
+                    a.chroma[j] /= c as f32;
+                    a.bass[j] /= c as f32;
+                }
+            }
+        }
+    }
+    all.iter()
+        .enumerate()
+        .map(|(i, bar)| {
+            let own = sounds[i];
+            let place = bar_sound(&avg[i % p]);
+            match (own, place) {
+                // A bar where nothing was heard stays silent; one unlike its place is read on its own.
+                (Some(o), Some(pl)) if cosine(&o, &pl) >= FOLD_MATCH => avg[i % p].iter().zip(bar).map(|(a, b)| Beat { loud: b.loud, ..*a }).collect(),
+                _ => bar.clone(),
+            }
+        })
+        .collect()
 }
 
 /// A label the song accepts.

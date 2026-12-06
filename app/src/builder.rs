@@ -2142,9 +2142,12 @@ impl Builder {
         // Played alone (no bar line) with an idea selected: read freely first; only a melody takes the
         // idea's tempo, chords keep their own.
         let alone = job.lead_if_line && job.bar_line.is_none();
-        let opts = jam::Options { genre: genre.clone(), known_bpm: if alone { None } else { job.known_bpm }, tighten: job.tighten, bar_line: job.bar_line, ..Default::default() };
+        // The tempos of the person's other ideas: a free reading that could go several ways takes theirs.
+        let hint_bpm: Vec<f64> = jam::load_ideas(&dir).iter().map(|i| i.take.bpm).filter(|b| *b > 0.0).collect();
+        let opts = jam::Options { genre: genre.clone(), known_bpm: if alone { None } else { job.known_bpm }, tighten: job.tighten, bar_line: job.bar_line, hint_bpm: hint_bpm.clone(), ..Default::default() };
         // The check that the playing really was at the drummer's tempo needs only the audio: read it on
         // another thread while the keep runs, so a keep over a loop costs about the same as one without.
+        let hints_for_check = hint_bpm.clone();
         let tempo_read = job.known_bpm.map(|known| {
             let rate = render::RATE as f64;
             let a = ((job.rough.0 - 0.3).max(0.0) * rate) as usize;
@@ -2163,7 +2166,10 @@ impl Builder {
                 }
                 // Judged by the best reading only: a third guess at 3/4 of the loop's tempo is no proof
                 // that the playing was at the loop's tempo (a strum at 110 over 130 reads 110, 150, 99).
-                top.first().filter(|c| !fits(**c)).map(|c| c.round())
+                // The tempo of the person's other ideas settles a reading that could go several ways.
+                let cands: Vec<(f64, f32)> = grid.candidates.iter().map(|c| (c.bpm, c.score)).collect();
+                let best = jam::hinted_tempo(grid.bpm, &cands, &hints_for_check).or(top.first().copied());
+                best.filter(|c| !fits(*c)).map(|c| c.round())
             })
         });
         let mut take = jam::keep(&job.audio, render::RATE, job.rough, &opts, &dir)?;
@@ -2214,7 +2220,7 @@ impl Builder {
         let mut own_practice = false;
         if let (Some(_), Some(known), None) = (own_tempo, job.known_bpm, job.onto.as_ref()) {
             // Read it freely (the full reading, with its bar checks), not just the first tempo guess.
-            let again = jam::Options { genre: genre.clone(), known_bpm: None, tighten: job.tighten, bar_line: None, ..Default::default() };
+            let again = jam::Options { genre: genre.clone(), known_bpm: None, tighten: job.tighten, bar_line: None, hint_bpm: hint_bpm.clone(), ..Default::default() };
             let fits_known = |bpm: f64| [0.5, 2.0 / 3.0, 1.0, 1.5, 2.0].iter().any(|r| (bpm / known / r - 1.0).abs() < 0.045);
             let free = jam::keep(&job.audio, render::RATE, job.rough, &again, &dir).ok();
             if std::env::var_os("SJ_TRACE").is_some() {

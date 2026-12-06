@@ -7,7 +7,9 @@ use crate::builder::{SongView, View};
 use crate::engine::Msg;
 use crate::widgets::{BRAND, DRAFT, dim, target_colour};
 use egui::{Color32, RichText, Stroke, Ui, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use song::tracks::Clip;
 
 /// The rows of the picture: (label, lanes drawn in it).
 const ROWS: [(&str, &[&str]); 6] = [("drums", &["cymbals", "hats", "toms", "snare", "kick"]), ("bass", &["bass"]), ("guitar", &["guitar"]), ("keys", &["keys"]), ("lead", &["lead"]), ("voice", &["voice"])];
@@ -419,6 +421,15 @@ impl St {
                 ui.label(RichText::new("No song yet.").strong());
                 ui.label(RichText::new("Switch on Listen and play; press K to keep an idea and it appears here. Or ask your agent to write a song. Until then the practice drummer plays.").weak());
             });
+            // The shortest way to play over just a drummer while there is no song.
+            let style = view.practice_style.as_deref().map(crate::ui::style_word).unwrap_or_else(|| "rock".to_string());
+            let word = if self.playing { "Stop the drummer".to_string() } else { format!("Play over just the drums ({style}, {:.0} bpm)", view.bpm) };
+            if ui.add(egui::Button::new(word).selected(self.playing)).on_hover_text("The practice drummer, nothing else. Change the tempo in the top bar and the style with Band plays on the Jam tab.").clicked() {
+                self.toggle_play();
+                if !self.preparing() {
+                    self.say(if self.playing { format!("The drummer plays {style} at {:.0} bpm. Play along; press K to keep what you play.", view.bpm) } else { "The drummer stopped.".to_string() }, false);
+                }
+            }
             self.loop_panel(ui);
             return;
         };
@@ -1151,7 +1162,7 @@ impl St {
                     let label = |x: &str| section_label(view, x);
                     match arrange(&song.order, i, Arrange::Out, &name, &label) {
                         Some((o, say, undo, _)) => self.call_with("set_song", json!({ "order": o }), super::Pending { say: Some(format!("{say} Undo puts it back.")), undo: Some((undo, None)) }),
-                        None => self.say("The song needs at least one part.", true),
+                        None => self.say(last_part_words(view, &id), true),
                     }
                 }
                 return;
@@ -1296,38 +1307,19 @@ impl St {
                 && !song.lanes.iter().any(|(l, e)| sub_lanes.contains(&l.as_str()) && e.iter().any(|e| e[0] >= a && e[0] < b));
             cells.push((egui::Rect::from_min_max(egui::pos2(x0 + 1.0, top + 2.0), egui::pos2(x1 - 1.0, rect.bottom() - 2.0)), s.id.clone(), empty));
         }
-        let mut take_rects: Vec<(egui::Rect, usize)> = Vec::new();
-        for (n, (lane, start, len, _)) in song.takes.iter().enumerate() {
-            if lane != label {
-                continue;
+        // The recorded playing in this row, to draw and to move and trim.
+        let mut spans: Vec<Span> = vec![];
+        let mut waves = vec![];
+        if let Some(tv) = view.tracks.as_ref() {
+            for (n, (lane, start, len, _)) in song.takes.iter().enumerate() {
+                let Some((sec, id)) = song.take_ids.get(n).filter(|_| lane == label) else { continue };
+                let Some(ti) = tv.takes.iter().find(|t| t.section == *sec && t.take.id == *id) else { continue };
+                let wave = tv.waves.get(&ti.take.file).cloned();
+                let file_s = wave.as_ref().map(|w| w.len_s).unwrap_or(ti.take.src_start_s + *len as f64 * 4.0);
+                let sec_end = song.sections.iter().find(|s| s.id == *sec).map(|s| s.start_s + s.dur_s).unwrap_or((*start + *len) as f64);
+                spans.push(take_span(ti, *start as f64, *len as f64, file_s, sec_end));
+                waves.push(wave);
             }
-            let r = egui::Rect::from_min_max(egui::pos2(x_of(*start as f64), top + 2.0), egui::pos2(x_of((*start + *len) as f64), top + row_h - 2.0));
-            if r.right() < lanes.left() || r.left() > lanes.right() {
-                continue;
-            }
-            take_rects.push((r, n));
-            lp.rect_filled(r, 2.0, dim(colour, if quiet { 0.12 } else { 0.28 }));
-            lp.rect_stroke(r, 2.0, Stroke::new(1.0, dim(colour, 0.5)), egui::StrokeKind::Inside);
-            // The take's own waveform, as it plays (stretched, repeated, cut), so a take can be told apart.
-            if let Some(env) = view.take_env.as_ref().and_then(|e| e.iter().find(|(l, _)| l == lane)).map(|(_, e)| e) {
-                let peak = env.iter().fold(0.0f32, |m, v| m.max(*v)).max(1e-4);
-                let mid = r.center().y;
-                let half = (r.height() / 2.0 - 3.0).max(2.0);
-                let (x0, x1) = (r.left().max(lanes.left()), r.right().min(lanes.right()));
-                let hz = crate::builder::ENV_HZ as f64;
-                let mut x = x0;
-                while x < x1 {
-                    let (t, t2) = (t_of(x), t_of(x + 1.0));
-                    let (a, b) = ((t * hz).max(0.0) as usize, ((t2 * hz).max(0.0) as usize).max((t * hz).max(0.0) as usize + 1));
-                    let v = env.get(a..b.min(env.len())).map(|w| w.iter().fold(0.0f32, |m, v| m.max(*v))).unwrap_or(0.0);
-                    let h = (v / peak).sqrt() * half;
-                    if h > 0.5 {
-                        lp.line_segment([egui::pos2(x, mid - h), egui::pos2(x, mid + h)], Stroke::new(1.0, dim(colour, if quiet { 0.35 } else { 0.8 })));
-                    }
-                    x += 1.0;
-                }
-            }
-            lp.with_clip_rect(r).text(r.left_top() + vec2(3.0, 0.0), egui::Align2::LEFT_TOP, if lane == "voice" { "your singing" } else { "your playing" }, egui::FontId::proportional(9.0), colour);
         }
         let sub = row_h / sub_lanes.len().max(1) as f32;
         let alpha = if quiet { 0.35 } else { 1.0 };
@@ -1377,6 +1369,7 @@ impl St {
             }
         }
         let resp = ui.interact(lanes, ui.id().with(("band-cells", label)), egui::Sense::click());
+        let on_piece = self.pieces(ui, lanes, (top + 2.0, top + row_h - 2.0), g, &spans, &waves, colour, quiet, label);
         // The row's own menu, as a track's: on its name or anywhere along it.
         let title = cap_first(named.as_deref().unwrap_or(label));
         let mut act: Option<(&str, serde_json::Value, String, String)> = None;
@@ -1458,16 +1451,13 @@ impl St {
         }
         if resp.clicked() {
             let Some(at) = resp.interact_pointer_pos() else { return };
-            let take = take_rects.iter().find(|(r, _)| r.contains(at)).and_then(|(_, n)| song.take_ids.get(*n)).cloned();
             let cell = cells.iter().find(|(r, ..)| r.contains(at)).map(|c| c.1.clone());
             if let Some(sec) = cell.filter(|sec| super::tracks::second_click(ui, &resp, &format!("band/{label}/{sec}"))) {
                 self.cell_seek_back(ui.ctx());
                 self.write_band_notes(ui.ctx(), &sec, label, only.is_some());
                 return;
             }
-            if let Some((sec, take)) = take {
-                self.take_open(ui.ctx(), &sec, &take);
-            } else {
+            if !on_piece {
                 self.cell_seek(ui.ctx(), t_of(at.x));
             }
         }
@@ -1553,8 +1543,15 @@ impl St {
             ctx.data_mut(|d| d.remove::<String>(egui::Id::new(ROW_SEL)));
             return;
         }
+        if super::typing_now(&ctx) || self.editor_open().is_some() || self.busy() {
+            return;
+        }
+        if sel.starts_with("take:") || sel.starts_with("clip:") {
+            self.piece_keys(&ctx, &sel);
+            return;
+        }
         let del = ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
-        if !del || super::typing_now(&ctx) || self.editor_open().is_some() || self.busy() {
+        if !del {
             return;
         }
         ctx.data_mut(|d| d.remove::<String>(egui::Id::new(ROW_SEL)));
@@ -1814,6 +1811,34 @@ fn lane_named(view: &View, lane: &str) -> Option<String> {
 
 fn band_remove_call(label: &str, title: &str) -> (&'static str, serde_json::Value, String, String) {
     ("set_band_lane", json!({ "lane": label, "remove": true }), format!("Took {title} out of every part. Undo brings it back."), format!("removing {title}"))
+}
+
+/// What Delete on the song's only part says: the song keeps one part, and how to keep just its drums.
+fn last_part_words(view: &crate::builder::View, id: &str) -> String {
+    let title = section_label(view, id);
+    let others: Vec<String> = view.song.as_ref().map(|s| {
+        let mut l: Vec<String> = s.takes.iter().zip(s.take_ids.iter()).filter(|(_, (sec, _))| sec == id).map(|(t, _)| t.0.clone()).collect();
+        l.dedup();
+        l
+    }).unwrap_or_default().into_iter().filter(|l| l != "drums").map(|l| cap_first(&l)).collect();
+    let rows = if others.is_empty() { "a row".to_string() } else { others.join(" or ") };
+    format!("{title} is the only part, so it stays. To play over just the drums, mute {rows} (M), or click the playing in it and press Delete.")
+}
+
+/// How long one turn of a loop is, in bars and beats: "4 bars", "3 bars and 2 beats", "3 beats".
+fn loop_words(sp: &Span) -> String {
+    let beats = (sp.turn.unwrap_or(0.0) / sp.beat_s * 4.0).round() / 4.0;
+    let per = (sp.bar_s / sp.beat_s).round().max(1.0);
+    let (bars, rest) = ((beats / per).floor(), beats - (beats / per).floor() * per);
+    let n = |x: f64, one: &str| {
+        let v = if (x - x.round()).abs() < 1e-6 { format!("{}", x.round()) } else { format!("{x}") };
+        if v == "1" { format!("1 {one}") } else { format!("{v} {one}s") }
+    };
+    match (bars > 0.0, rest > 1e-6) {
+        (true, true) => format!("{} and {}", n(bars, "bar"), n(rest, "beat")),
+        (true, false) => n(bars, "bar"),
+        _ => n(rest, "beat"),
+    }
 }
 
 /// A part's name, then shorter forms of it for a narrow tab: the first letters of its first word and
@@ -2396,9 +2421,502 @@ fn fresh_part_name(all: &[String]) -> String {
     ["verse", "chorus", "bridge", "solo"].into_iter().map(String::from).chain((2..1000).map(|k| format!("part-{k}"))).find(|n| !all.iter().any(|x| x == n)).unwrap_or_else(|| "part".into())
 }
 
+// ---- Recorded playing on the timeline: moved, trimmed, nudged and taken out like in any recorder ----
+
+/// One piece of recorded playing on the Song rows: a take in a band row or an audio clip on a track.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Piece {
+    Take { section: String, id: String },
+    Clip { track: String, section: String, id: String },
+}
+
+impl Piece {
+    /// Its key among the chosen things (rows, pieces).
+    pub(super) fn key(&self) -> String {
+        match self {
+            Piece::Take { section, id } => format!("take:{section}/{id}"),
+            Piece::Clip { track, section, id } => format!("clip:{track}/{section}/{id}"),
+        }
+    }
+}
+
+/// Where a piece sits in the song and which stretch of its recording it plays, all in song seconds except
+/// `src_s` and `file_s` (seconds of the recording).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Span {
+    pub piece: Piece,
+    pub start: f64,
+    pub end: f64,
+    /// A loop: how long one turn is.
+    pub turn: Option<f64>,
+    pub src_s: f64,
+    /// Song seconds for one second of the recording (a recording played faster than the part is stretched).
+    pub k: f64,
+    pub file_s: f64,
+    pub sec_start: f64,
+    pub sec_end: f64,
+    pub beat_s: f64,
+    pub bar_s: f64,
+    /// Its end was set (not the recording's own end).
+    pub cut_end: bool,
+}
+
+/// Which part of a piece is being dragged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Grip {
+    Body,
+    Start,
+    End,
+}
+
+impl Span {
+    /// The earliest a piece may start: a take at its part's first beat, a clip one bar before (a pickup).
+    fn min_start(&self) -> f64 {
+        match self.piece {
+            Piece::Take { .. } => self.sec_start,
+            Piece::Clip { .. } => self.sec_start - self.bar_s,
+        }
+    }
+
+    /// The edge the End grip holds: the end of the first turn for a loop.
+    pub(super) fn end_edge(&self) -> f64 {
+        self.turn.map(|t| self.start + t).unwrap_or(self.end).min(self.end.max(self.start + 0.01))
+    }
+
+    fn snap(&self, t: f64) -> f64 {
+        self.sec_start + ((t - self.sec_start) / self.beat_s).round() * self.beat_s
+    }
+
+    /// The piece after dragging `grip` by `d` seconds; `snap` puts the dragged edge on the nearest beat.
+    pub(super) fn dragged(&self, grip: Grip, d: f64, snap: bool) -> Span {
+        let mut s = self.clone();
+        let fix = |t: f64| if snap { self.snap(t) } else { t };
+        let shortest = (self.beat_s / 4.0).min(self.end_edge() - self.start).max(0.01);
+        match grip {
+            Grip::Body => {
+                let len = self.end - self.start;
+                let mut start = fix(self.start + d).min(self.sec_end - shortest);
+                if start < self.min_start() {
+                    if self.turn.is_some() || matches!(self.piece, Piece::Clip { .. }) {
+                        // A loop, or a clip, stops at the edge.
+                        start = self.min_start();
+                    } else {
+                        // A take dragged before its part's first beat: the playing before it is hidden, the rest
+                        // stays where the pointer put it.
+                        let cut = (self.min_start() - start).min(len - shortest).max(0.0);
+                        s.src_s = self.src_s + cut / self.k;
+                        s.start = self.min_start();
+                        s.end = (start + len).max(s.start + shortest);
+                        return s;
+                    }
+                }
+                s.start = start;
+                s.end = start + len;
+            }
+            Grip::Start => {
+                let earliest = self.min_start().max(self.start - self.src_s * self.k);
+                let start = fix(self.start + d).clamp(earliest.min(self.start), self.end_edge() - shortest);
+                s.src_s = (self.src_s + (start - self.start) / self.k).max(0.0);
+                if let Some(t) = self.turn {
+                    s.turn = Some(t - (start - self.start));
+                    s.end = self.end;
+                }
+                s.start = start;
+            }
+            Grip::End => {
+                let latest = (self.start + (self.file_s - self.src_s) * self.k).min(if self.turn.is_some() { f64::MAX } else { self.sec_end.max(self.end) });
+                let edge = fix(self.end_edge() + d).clamp(self.start + shortest, latest.max(self.start + shortest));
+                match self.turn {
+                    Some(_) => s.turn = Some(edge - self.start),
+                    None => {
+                        s.end = edge;
+                        s.cut_end = true;
+                    }
+                }
+            }
+        }
+        s
+    }
+}
+
+/// The bar and beat a time falls on, in words ("bar 3, beat 2").
+fn bar_beat_words(sp: &Span, t: f64) -> String {
+    let beats_in_bar = (sp.bar_s / sp.beat_s).round().max(1.0);
+    let beats = ((t - sp.sec_start) / sp.beat_s * 100.0).round() / 100.0;
+    let bar = (beats / beats_in_bar).floor();
+    let beat = beats - bar * beats_in_bar + 1.0;
+    if (beat - beat.round()).abs() < 0.01 {
+        if beat.round() == 1.0 { format!("bar {}", bar + 1.0) } else { format!("bar {}, beat {}", bar + 1.0, beat.round()) }
+    } else {
+        format!("bar {}, just after beat {}", bar + 1.0, beat.floor())
+    }
+}
+
+fn r4(x: f64) -> f64 {
+    (x * 10000.0).round() / 10000.0
+}
+
+/// The span of a take as the song has it, from where the song plays it (`start`, `len` from the view).
+pub(super) fn take_span(ti: &super::tracks::TakeInfo, start: f64, len: f64, file_s: f64, sec_end: f64) -> Span {
+    let t = &ti.take;
+    let k = t.played_bpm.map(|p| p / ti.tempo).filter(|k| *k > 0.0).unwrap_or(1.0);
+    let sec_start = start - t.at_bar * ti.bar_s;
+    let avail = ((file_s - t.src_start_s) * k).max(0.01);
+    let turn = t.looped.then(|| t.loop_bars.filter(|b| *b > 0.0).map(|b| b * ti.bar_s).unwrap_or_else(|| (avail / ti.bar_s).round().max(1.0) * ti.bar_s));
+    Span {
+        piece: Piece::Take { section: ti.section.clone(), id: t.id.clone() },
+        start,
+        end: start + len,
+        turn,
+        src_s: t.src_start_s,
+        k,
+        file_s,
+        sec_start,
+        sec_end,
+        beat_s: 60.0 / ti.tempo,
+        bar_s: ti.bar_s,
+        cut_end: t.len_bars.is_some(),
+    }
+}
+
+/// What to call to put a take where `sp` says.
+pub(super) fn take_args(sp: &Span) -> Value {
+    let Piece::Take { section, id } = &sp.piece else { return Value::Null };
+    let mut a = json!({ "section": section, "take": id, "at_bar": r4(((sp.start - sp.sec_start) / sp.bar_s).max(0.0)), "src_start_s": r4(sp.src_s.max(0.0)) });
+    if let Some(t) = sp.turn {
+        a["loop_bars"] = json!(r4(t / sp.bar_s));
+    }
+    if sp.cut_end && sp.turn.is_none() {
+        a["len_bars"] = json!(r4((sp.end - sp.start) / sp.bar_s));
+    }
+    a
+}
+
+/// The span of an audio clip on a track, its part starting at `sec_start`.
+pub(super) fn clip_span(track: &str, section: &str, c: &song::tracks::AudioClip, info: &super::tracks::SecInfo, sec_start: f64, file_s: f64) -> Span {
+    let tick_s = 60.0 / info.tempo / song::TPQ as f64;
+    let k = match c.played_bpm {
+        Some(b) if b > 0.0 => b / info.tempo,
+        _ => 1.0 / c.speed.map(|[a, b]| ((a + b) / 2.0).max(0.05) as f64).unwrap_or(1.0),
+    };
+    let start = sec_start + c.at as f64 * tick_s;
+    let cut = c.len_s.unwrap_or((file_s - c.src_start_s).max(0.01)) * k;
+    let bar_s = info.bar_ticks() as f64 * tick_s;
+    let (turn, end) = match c.loop_bars {
+        Some(b) => (Some(cut), start + b * bar_s),
+        None => (None, start + cut),
+    };
+    Span {
+        piece: Piece::Clip { track: track.into(), section: section.into(), id: c.id.clone() },
+        start,
+        end,
+        turn,
+        src_s: c.src_start_s,
+        k,
+        file_s,
+        sec_start,
+        sec_end: sec_start + info.ticks() as f64 * tick_s,
+        beat_s: 60.0 / info.tempo,
+        bar_s,
+        cut_end: c.len_s.is_some(),
+    }
+}
+
+/// The audio clip moved and trimmed as `sp` says.
+pub(super) fn clip_moved(c: &song::tracks::AudioClip, sp: &Span, tempo: f64) -> song::tracks::AudioClip {
+    let tick_s = 60.0 / tempo / song::TPQ as f64;
+    let mut c = c.clone();
+    c.at = ((sp.start - sp.sec_start) / tick_s).round() as i64;
+    c.src_start_s = r4(sp.src_s.max(0.0));
+    match sp.turn {
+        Some(t) => c.len_s = Some(r4(t / sp.k)),
+        None if sp.cut_end => c.len_s = Some(r4((sp.end - sp.start) / sp.k)),
+        None => c.len_s = None,
+    }
+    c
+}
+
+const PIECE_DRAG: &str = "song-piece-drag";
+
+/// A drag going on: the piece, its grip, and where the pointer was when it began.
+#[derive(Clone)]
+struct PieceDrag {
+    key: String,
+    grip: Grip,
+    from_x: f32,
+}
+
+impl St {
+    /// Draws the pieces of recorded playing in one row and lets them be chosen, moved and trimmed. Returns true
+    /// when the pointer is on one (so the row under it does not act too).
+    pub(super) fn pieces(&mut self, ui: &mut Ui, lanes: egui::Rect, y: (f32, f32), g: &super::tracks::Geom, spans: &[Span], waves: &[Option<Arc<super::tracks::Wave>>], colour: Color32, quiet: bool, label: &str) -> bool {
+        let ctx = ui.ctx().clone();
+        let x_of = |s: f64| lanes.left() + ((s - g.left_s) as f32) * g.pps;
+        let lp = ui.painter_at(lanes);
+        let drag = ctx.data(|d| d.get_temp::<PieceDrag>(egui::Id::new(PIECE_DRAG)));
+        let snap = !ctx.input(|i| i.modifiers.alt);
+        let mut took = false;
+        for (n, sp0) in spans.iter().enumerate() {
+            let key = sp0.piece.key();
+            let r0 = egui::Rect::from_min_max(egui::pos2(x_of(sp0.start), y.0), egui::pos2(x_of(sp0.end).max(x_of(sp0.start) + 4.0), y.1));
+            if r0.right() < lanes.left() - 8.0 || r0.left() > lanes.right() + 8.0 {
+                continue;
+            }
+            // While it is dragged, it is drawn where it will go.
+            let live = drag.as_ref().filter(|d| d.key == key).and_then(|d| ctx.pointer_latest_pos().map(|p| sp0.dragged(d.grip, ((p.x - d.from_x) / g.pps.max(1e-3)) as f64, snap)));
+            let sp = live.clone().unwrap_or_else(|| sp0.clone());
+            let r = egui::Rect::from_min_max(egui::pos2(x_of(sp.start), y.0), egui::pos2(x_of(sp.end).max(x_of(sp.start) + 4.0), y.1));
+            if live.is_some() {
+                lp.rect_stroke(r0, 2.0, Stroke::new(1.0, dim(colour, 0.35)), egui::StrokeKind::Inside);
+            }
+            let chosen = row_selected(&ctx, &key);
+            lp.rect_filled(r, 2.0, dim(colour, if quiet { 0.12 } else { 0.28 }));
+            // Its waveform, from the recording itself: where the playing starts can be seen.
+            if let Some(w) = waves.get(n).cloned().flatten() {
+                let mid = r.center().y;
+                let half = (r.height() / 2.0 - 3.0).max(2.0);
+                let (xa, xb) = (r.left().max(lanes.left()), r.right().min(lanes.right()));
+                let mut x = xa;
+                while x < xb {
+                    let t = sp.start + ((x - r.left()) / g.pps.max(1e-3)) as f64;
+                    let into = t - sp.start;
+                    let into = sp.turn.filter(|t| *t > 0.0).map(|turn| into.rem_euclid(turn)).unwrap_or(into);
+                    let f = sp.src_s + into / sp.k;
+                    let h = w.peak(f, f + 1.0 / (g.pps.max(1e-3) as f64 * sp.k)).sqrt() * half;
+                    if h > 0.5 {
+                        lp.line_segment([egui::pos2(x, mid - h), egui::pos2(x, mid + h)], Stroke::new(1.0, dim(colour, if quiet { 0.35 } else { 0.8 })));
+                    }
+                    x += 1.0;
+                }
+            }
+            // A loop: a line where each turn ends, the first one stronger (its edge is the one to drag).
+            if let Some(turn) = sp.turn.filter(|t| *t > 0.05) {
+                let mut t = sp.start + turn;
+                let mut first = true;
+                while t < sp.end - 0.01 {
+                    let x = x_of(t);
+                    lp.line_segment([egui::pos2(x, r.top() + 1.0), egui::pos2(x, r.bottom() - 1.0)], Stroke::new(if first { 1.5 } else { 1.0 }, dim(colour, if first { 0.9 } else { 0.4 })));
+                    first = false;
+                    t += turn;
+                }
+            }
+            lp.rect_stroke(r, 2.0, if chosen || live.is_some() { Stroke::new(1.5, Color32::WHITE) } else { Stroke::new(1.0, dim(colour, 0.5)) }, egui::StrokeKind::Inside);
+            let name = if label == "voice" { "your singing" } else { "your playing" };
+            lp.with_clip_rect(r.intersect(lanes)).text(r.left_top() + vec2(3.0, 0.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(9.0), colour);
+            if let Some(l) = &live {
+                lp.text(egui::pos2(r.left(), y.0 - 1.0), egui::Align2::LEFT_BOTTOM, bar_beat_words(l, l.start), egui::FontId::proportional(10.0), Color32::WHITE);
+            }
+
+            // The pointer: the edges trim, the body moves.
+            let resp = ui.interact(r0.intersect(lanes.expand2(vec2(6.0, 0.0))), ui.id().with(("piece", &key)), egui::Sense::click_and_drag());
+            let end_x = x_of(sp0.end_edge());
+            let grip_at = |x: f32| {
+                let edge = 6.0f32.min(r0.width() / 4.0);
+                if (x - r0.left()).abs() <= edge {
+                    Grip::Start
+                } else if (x - end_x).abs() <= edge {
+                    Grip::End
+                } else {
+                    Grip::Body
+                }
+            };
+            if let Some(p) = resp.hover_pos() {
+                took = true;
+                ctx.set_cursor_icon(match grip_at(p.x) {
+                    Grip::Body => egui::CursorIcon::Grab,
+                    _ => egui::CursorIcon::ResizeHorizontal,
+                });
+                if drag.is_none() {
+                    resp.clone().on_hover_text(format!("{}. Drag it to move it (it snaps to the beats; hold Option to place it freely). Drag its left or right edge to trim it. Arrow keys move it by a beat, Delete takes it out. Double-click for more.", cap_first(name)));
+                }
+            }
+            if resp.drag_started() {
+                // Where the button went down picks the edge or the body, not where the drag was first noticed.
+                if let Some(p) = ctx.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
+                    select_row(&ctx, &key);
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new(PIECE_DRAG), PieceDrag { key: key.clone(), grip: grip_at(p.x), from_x: p.x }));
+                }
+            }
+            if resp.drag_stopped() {
+                ctx.data_mut(|d| d.remove::<PieceDrag>(egui::Id::new(PIECE_DRAG)));
+                if let (Some(to), Some(d)) = (live.clone(), drag.as_ref()) {
+                    self.put_piece(sp0, &to, d.grip, label);
+                }
+            }
+            if resp.clicked() {
+                select_row(&ctx, &key);
+                if super::tracks::second_click(ui, &resp, &key) {
+                    match &sp0.piece {
+                        Piece::Take { section, id } => self.take_open(&ctx, section, id),
+                        Piece::Clip { track, section, .. } => self.open_editor(track, section),
+                    }
+                }
+            }
+            if chosen {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new(("piece-span", key.clone())), sp0.clone()));
+            }
+        }
+        took
+    }
+
+    /// Puts a piece where a drag (or an arrow key) left it: one call, one Undo.
+    pub(super) fn put_piece(&mut self, from: &Span, to: &Span, grip: Grip, label: &str) {
+        if (from.start - to.start).abs() < 1e-4 && (from.end - to.end).abs() < 1e-4 && from.turn == to.turn && (from.src_s - to.src_s).abs() < 1e-5 {
+            return;
+        }
+        let what = if label == "voice" { "singing" } else { "playing" };
+        let say = match grip {
+            Grip::Body if to.src_s > from.src_s + 1e-4 => format!("Your {what} now starts at {}, with its first {:.1} seconds hidden. Undo puts it back.", bar_beat_words(to, to.start), to.src_s - from.src_s),
+            Grip::Body => format!("Moved your {what} to {}. Undo puts it back.", bar_beat_words(to, to.start)),
+            Grip::Start => format!("Trimmed the start of your {what}: it now comes in at {}. Undo puts it back.", bar_beat_words(to, to.start)),
+            Grip::End if to.turn.is_some() => format!("Your {what} now loops every {}. Undo puts it back.", loop_words(to)),
+            Grip::End => format!("Trimmed the end of your {what}: it stops at {}. Undo puts it back.", bar_beat_words(to, to.end)),
+        };
+        let part = match &to.piece {
+            Piece::Take { section, .. } | Piece::Clip { section, .. } => self.part_name(section),
+        };
+        let undo = match grip {
+            Grip::Body => format!("moving your {what} in {part}"),
+            Grip::Start => format!("trimming the start of your {what} in {part}"),
+            Grip::End => format!("trimming the end of your {what} in {part}"),
+        };
+        let pending = super::Pending { say: Some(say), undo: Some((undo, None)) };
+        match &to.piece {
+            Piece::Take { .. } => self.call_with("set_take", take_args(to), pending),
+            Piece::Clip { track, section, id } => {
+                let tv = self.view.as_ref().and_then(|v| v.tracks.clone());
+                let Some(tv) = tv else { return };
+                let Some(c) = tv.track(track).and_then(|t| t.parts.get(section)).and_then(|cs| cs.iter().find_map(|c| if let Clip::Audio(a) = c { (a.id == *id).then_some(a) } else { None })) else { return };
+                let tempo = tv.secs.get(section).map(|s| s.tempo).unwrap_or(120.0);
+                let moved = clip_moved(c, to, tempo);
+                let mut audio = serde_json::to_value(&moved).unwrap_or(Value::Null);
+                if let Some(o) = audio.as_object_mut() {
+                    o.remove("id");
+                    o.remove("kind");
+                }
+                self.call_with("set_clip", json!({ "track": track, "section": section, "clip": id, "audio": audio }), pending);
+            }
+        }
+    }
+
+    /// Delete and the arrow keys on a chosen piece of recorded playing.
+    fn piece_keys(&mut self, ctx: &egui::Context, sel: &str) -> bool {
+        let Some(sp) = ctx.data(|d| d.get_temp::<Span>(egui::Id::new(("piece-span", sel.to_string())))) else { return false };
+        let (del, left, right) = ctx.input(|i| (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace), i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+        if del {
+            ctx.data_mut(|d| d.remove::<String>(egui::Id::new(ROW_SEL)));
+            match &sp.piece {
+                Piece::Take { section, id } => {
+                    let part = self.part_name(section);
+                    self.call_with("remove_from_song", json!({ "section": section, "take": id }), super::Pending { say: Some(format!("Took that playing out of {part}. Undo brings it back.")), undo: Some((format!("taking your playing out of {part}"), None)) });
+                }
+                Piece::Clip { track, section, id } => {
+                    let part = self.part_name(section);
+                    self.call_with("remove_clip", json!({ "track": track, "section": section, "clip": id }), super::Pending { say: Some(format!("Took that recording out of {part}. Undo brings it back.")), undo: Some((format!("taking the recording out of {part}"), None)) });
+                }
+            }
+            return true;
+        }
+        if left || right {
+            let to = sp.dragged(Grip::Body, if left { -sp.beat_s } else { sp.beat_s }, false);
+            self.put_piece(&sp, &to, Grip::Body, "");
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn take_at(at: f64, src: f64, looped: bool) -> Span {
+        // 120 bpm, 4/4: a beat is 0.5 s, a bar 2 s; the part is 8 bars from 10 s; the recording is 12 s.
+        let start = 10.0 + at;
+        Span {
+            piece: Piece::Take { section: "b".into(), id: "t3".into() },
+            start,
+            end: if looped { 26.0 } else { start + 12.0 - src },
+            turn: looped.then_some(4.0),
+            src_s: src,
+            k: 1.0,
+            file_s: 12.0,
+            sec_start: 10.0,
+            sec_end: 26.0,
+            beat_s: 0.5,
+            bar_s: 2.0,
+            cut_end: false,
+        }
+    }
+
+    #[test]
+    fn a_take_moves_on_the_beats_and_hides_what_goes_before_its_part() {
+        let t = take_at(1.0, 0.0, false);
+        let m = t.dragged(Grip::Body, 0.62, true);
+        assert_eq!((m.start, m.src_s), (11.5, 0.0));
+        assert_eq!(take_args(&m)["at_bar"], json!(0.75));
+        // Free with Option.
+        assert!((t.dragged(Grip::Body, 0.62, false).start - 11.62).abs() < 1e-9);
+        // Dragged 1.5 s before the part: it starts on the first beat with its first 0.5 s hidden.
+        let m = t.dragged(Grip::Body, -1.5, true);
+        assert_eq!((m.start, m.src_s, m.end), (10.0, 0.5, 21.5));
+        assert_eq!(take_args(&m)["src_start_s"], json!(0.5));
+    }
+
+    #[test]
+    fn trimming_the_start_keeps_the_playing_where_it_was() {
+        // Silence before the first strum: trim 1.4 s off the start, then move it to bar 1.
+        let t = take_at(0.0, 0.0, false);
+        let m = t.dragged(Grip::Start, 1.4, true);
+        assert_eq!((m.start, m.src_s, m.end), (11.5, 1.5, t.end));
+        let m = m.dragged(Grip::Body, -1.5, true);
+        assert_eq!((m.start, m.src_s), (10.0, 1.5));
+        // The start cannot be pulled before the recording begins.
+        assert_eq!(take_at(1.0, 0.0, false).dragged(Grip::Start, -3.0, true).start, 11.0);
+        // The end: trimmed, it is written as a length in bars.
+        let e = t.dragged(Grip::End, -4.2, true);
+        assert_eq!(e.end, 18.0);
+        assert_eq!(take_args(&e)["len_bars"], json!(4.0));
+    }
+
+    #[test]
+    fn a_loop_turn_is_said_in_bars_and_beats() {
+        let mut t = take_at(0.0, 0.0, true);
+        assert_eq!(loop_words(&t), "2 bars");
+        t.turn = Some(3.5);
+        assert_eq!(loop_words(&t), "1 bar and 3 beats");
+        t.turn = Some(1.5);
+        assert_eq!(loop_words(&t), "3 beats");
+    }
+
+    #[test]
+    fn a_loop_trims_its_turn() {
+        let t = take_at(0.0, 0.0, true);
+        assert_eq!(t.end_edge(), 14.0);
+        let e = t.dragged(Grip::End, -1.0, true);
+        assert_eq!((e.turn, e.end), (Some(3.0), 26.0));
+        assert_eq!(take_args(&e)["loop_bars"], json!(1.5));
+        let s = t.dragged(Grip::Start, 0.5, true);
+        assert_eq!((s.start, s.src_s, s.turn), (10.5, 0.5, Some(3.5)));
+        // A loop stops at its part's first beat.
+        assert_eq!(take_at(1.0, 0.0, true).dragged(Grip::Body, -5.0, true).start, 10.0);
+    }
+
+    #[test]
+    fn an_audio_clip_moves_and_trims_in_ticks_and_recording_seconds() {
+        let info = crate::ui::tracks::SecInfo { bars: 8, bar_q: 4.0, tempo: 120.0 };
+        let c = song::tracks::AudioClip { id: "c".into(), file: "x.wav".into(), at: 0, played_bpm: Some(60.0), ..Default::default() };
+        // Played at 60, the part is at 120: the 12 s recording takes 6 s.
+        let sp = clip_span("tr", "b", &c, &info, 10.0, 12.0);
+        assert_eq!((sp.start, sp.end, sp.k), (10.0, 16.0, 0.5));
+        let m = sp.dragged(Grip::Start, 1.0, true).dragged(Grip::Body, -1.0, true);
+        let out = clip_moved(&c, &m, 120.0);
+        assert_eq!((out.at, out.src_start_s, out.len_s), (0, 2.0, None));
+        let e = sp.dragged(Grip::End, -2.0, true);
+        assert_eq!(clip_moved(&c, &e, 120.0).len_s, Some(8.0));
+        // A clip may start a bar early (a pickup) but no earlier.
+        assert_eq!(sp.dragged(Grip::Body, -9.0, true).start, 8.0);
+    }
 
     #[test]
     fn muted_and_unsoloed_tracks_are_left_out() {
