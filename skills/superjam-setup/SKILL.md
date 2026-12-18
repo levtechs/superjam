@@ -1,6 +1,6 @@
 ---
 name: superjam-setup
-description: Sets up SuperJam on a Mac and walks the person through it. Installs the app if it is missing (from the latest GitHub release, or built from source), asks what they play and which agent app they use, downloads the drum kit, drummer grooves and bass and guitar samples they choose into the right folders, connects the MCP server and the superjam-foundations skill, then checks that everything is installed and that a test song renders. Use it when someone asks to install, set up, update, repair or check SuperJam, asks what SuperJam needs, or finds a sound missing (a synth bass instead of the sampled one, no real drummer).
+description: Sets up SuperJam on a Mac and walks the person through it. Installs the app if it is missing (from the latest GitHub release, or built from source), asks what they want to do with it (jamming on guitar, making beats, agent-written songs), downloads the drum kit, drummer grooves and bass and guitar samples that fit, one at a time, into the right folders, connects the agent it is running in to the MCP server and the superjam-foundations skill, then checks that everything is installed and that a test song renders. Use it when someone asks to install, set up, update, repair or check SuperJam, asks what SuperJam needs, or finds a sound missing (a synth bass instead of the sampled one, no real drummer).
 ---
 
 # Setting up SuperJam
@@ -45,22 +45,25 @@ df -h "$HOME" | tail -1
 
 ## 2. Ask what they want
 
-Ask everything in one round, with the question tool if you have one. Skip any question the facts from step 1
-already answer, and recommend the first option of each.
+Ask in one round, with the question tool if you have one, and skip anything step 1 already answers. Don't ask
+which agent app they use: you know which app you are running in (step 5 connects that one).
 
 1. **Install** (only if the app is missing or out of date): *Download the release* (recommended: about
    55 MB, ready in a minute) or *Build from source* (needs Rust, Node and Python, takes several minutes and
    about 5 GB of build files, and is only worth it to change SuperJam itself).
-2. **What they play.** Several answers are allowed. Each one picks downloads from the table in step 4:
-   - *Guitar with a band behind it* (the main use): drum kit, grooves, bass.
-   - *Electric guitar parts written by the agent*: electric guitar samples.
-   - *Nylon-string, bossa or classical*: nylon guitar samples.
-   - *Electronic or beat-based music only*: grooves only. The built-in kits and synths cover the rest.
-   - *Everything* (about 1.7 GB).
-3. **Agent app:** *Claude Code*, *opencode* or *another MCP client*, or *none* (just the app).
+2. **What do you want to do with SuperJam?** Several answers are allowed. Each answer decides which sounds from
+   step 4 you recommend:
+   - *Jam on guitar and turn it into songs* (what SuperJam is built for): a real drummer and bass play under
+     what you play. Grooves, drum kit and bass.
+   - *Make beats or electronic music*: the built-in kits and synths cover most of it. Grooves only, and the
+     drum kit if they want an acoustic kit too.
+   - *Have the agent write and arrange whole songs* with band instruments: grooves, drum kit, bass and the
+     electric guitar.
+   - *Acoustic, bossa or classical styles*: the nylon guitar, plus grooves and bass.
+   - *Just try it out*: grooves only (3 MB). They can add the rest later by asking again.
 
-If the disk has under 5 GB free, mention the sizes before downloading the drum kit.
-
+Then show the sounds you recommend with their sizes and let them change the list. If the disk has under 5 GB
+free, say so before the drum kit.
 ## 3. Install the app
 
 Skip this step if the app is installed and current. Before replacing an existing `/Applications/SuperJam.app`,
@@ -115,45 +118,64 @@ background and tell the person it takes a few minutes. Other flags are in the re
 
 ## 4. Download the sounds
 
-Download only what they chose. Skip anything `sj check` or `ls` already shows as present. Each sound must end up
-at exactly the path in the table: SuperJam looks only there.
+Download only the sounds they agreed to, one at a time, with the command given for that sound. Don't combine
+them into one script or loop, even when they want all of them: run one, check that its folder is right, tell
+the person, then start the next. Skip any sound that `sj check` or `ls` already shows as present. Each sound has
+to end up at exactly the path shown, because SuperJam looks only there.
 
-| Sound | Size | Path inside DATA | Without it |
-| --- | --- | --- | --- |
-| Drum grooves (Groove MIDI Dataset, Google Magenta, CC BY 4.0) | 3 MB download | `grooves/groove/` with `info.csv` | No real drummer's grooves for the drums |
-| Drum kit (Naked Drums, Wilkinson Audio, CC BY 4.0) | 1.2 GB | `kits/naked-drums/Wilkinson Audio/Naked Drums/` | Only the built-in `club` and `house` kits |
-| Bass (Growlybass, Karoryfer, CC0) | 340 MB | `instruments/growlybass/` with `growlybass_dirty.sfz` | A synth bass |
-| Electric guitar (FreePats FSBS clean, CC0) | 125 MB | `instruments/freepats-electric-guitar-FSBS-clean/` | A synth guitar |
-| Nylon guitar (FreePats Spanish Classical, CC0) | 6 MB | `instruments/freepats-spanish-classical-guitar/` | A synth nylon guitar |
-
-Always recommend the grooves: they are small, and the band's drummer plays from them. Run the big clones in the
-background and report progress as they finish.
+Before the first one, set the folder:
 
 ```sh
-D="$HOME/Library/Application Support/superjam"; mkdir -p "$D/grooves" "$D/kits" "$D/instruments"
+D="$HOME/Library/Application Support/superjam"
+```
 
-# Drum grooves
-T=$(mktemp -d) && curl -fL -o "$T/g.zip" https://storage.googleapis.com/magentadata/datasets/groove/groove-v1.0.0-midionly.zip \
-  && unzip -q "$T/g.zip" -d "$D/grooves" && rm -rf "$T"            # makes grooves/groove/
+**Drum grooves:** the Groove MIDI Dataset from Google Magenta, CC BY 4.0, a 3 MB download. Ends up at
+`$D/grooves/groove/` with `info.csv`. Without it, the drummer has no real grooves to play.
 
-# Drum kit, bass and guitars: shallow clones, so there is no history to download
+```sh
+mkdir -p "$D/grooves" && curl -fL -o "$TMPDIR/groove.zip" https://storage.googleapis.com/magentadata/datasets/groove/groove-v1.0.0-midionly.zip && unzip -q "$TMPDIR/groove.zip" -d "$D/grooves" && rm "$TMPDIR/groove.zip"
+```
+
+**Drum kit:** Naked Drums from Wilkinson Audio, CC BY 4.0, 1.2 GB. Ends up at
+`$D/kits/naked-drums/Wilkinson Audio/Naked Drums/`. Without it, only the built-in `club` and `house` kits play.
+Run it in the background and tell the person it takes a few minutes.
+
+```sh
 git clone --depth 1 https://github.com/sfzinstruments/WilkinsonAudio.NakedDrums "$D/kits/naked-drums"
+```
+
+**Bass:** Growlybass from Karoryfer, CC0, 340 MB. Ends up at `$D/instruments/growlybass/` with
+`growlybass_dirty.sfz`. Without it, the bass is a synth.
+
+```sh
 git clone --depth 1 https://github.com/sfzinstruments/karoryfer.growlybass "$D/instruments/growlybass"
+```
+
+**Electric guitar:** FreePats FSBS clean, CC0, 125 MB. Ends up at
+`$D/instruments/freepats-electric-guitar-FSBS-clean/`. Without it, the `guitar` sound is a synth.
+
+```sh
 git clone --depth 1 https://github.com/freepats/electric-guitar-FSBS-clean "$D/instruments/freepats-electric-guitar-FSBS-clean"
+```
+
+**Nylon guitar:** FreePats Spanish Classical, CC0, 6 MB. Ends up at
+`$D/instruments/freepats-spanish-classical-guitar/`. Without it, the `nylon-guitar` sound is a synth.
+
+```sh
 git clone --depth 1 https://github.com/freepats/spanish-classical-guitar "$D/instruments/freepats-spanish-classical-guitar"
 ```
 
-If a folder already exists but is incomplete (a broken earlier download), say so and ask before deleting it.
-If `git` is missing, macOS offers to install the Command Line Tools on first use. Let the person accept that,
-then run the step again.
+`--depth 1` skips the repository's history, so only the files download. If a folder already exists but is
+incomplete (a broken earlier download), say so and ask before deleting it. If `git` is missing, macOS offers to
+install the Command Line Tools the first time it is run. The person accepts that, and then you run the step
+again.
 
 Mention the credits: songs made with the drum kit or the grooves should credit Wilkinson Audio or Google
 Magenta (CC BY 4.0).
-
 ## 5. Connect the agent
 
-Skip this step if they chose *none*. "MCP" is how agent apps plug in outside tools. SuperJam's server is
-`sj mcp`.
+Connect the app you are running in. "MCP" is how agent apps plug in outside tools. SuperJam's server is
+`sj mcp`. If the person also wants a different agent app connected, use its entry below too.
 
 - **Claude Code:** `claude mcp add --scope user superjam -- /Applications/SuperJam.app/Contents/MacOS/sj mcp`
   (check first with `claude mcp list`, to avoid adding it twice).
@@ -221,7 +243,7 @@ It works when the output has `Rendered 'Setup check'` and gives each track a lou
 don't claim it sounds right. Then `rm -rf "$T"`. The render itself is in `~/Library/Caches/SuperJam` and can
 stay.
 
-If the agent app was already connected before this session, also call a tool through MCP (`get_state` with
+If SuperJam's tools were already connected in this session, also call a tool through MCP (`get_state` with
 `as: "setup"`). That proves the server answers there too.
 
 Last, ask the person to open SuperJam from Applications or with `superjam`. The first time they press
@@ -232,7 +254,8 @@ the window.
 
 End with a short summary:
 - what was installed and where (app version, which sounds, the MCP setup)
-- what was skipped and what that means (for example, "the bass is a synth until you add Growlybass")
+- what was skipped and what that means (for example, "the bass is a synth until you add Growlybass"), and that
+  asking again adds any of it later
 - what is left for the person: restart the agent app, open the app, allow the microphone
 - that from now on they can ask their agent to make music, and that the superjam-foundations skill covers
   how

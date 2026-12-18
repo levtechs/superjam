@@ -31,7 +31,7 @@ song. What the agent changes arrives as a draft that you keep or undo.
 
 **Quickest setup:** ask your agent (Claude Code, opencode or another) to *"set up SuperJam by following
 https://raw.githubusercontent.com/levtechs/superjam/main/skills/superjam-setup/SKILL.md"*. It installs the
-app, asks what you play, downloads the matching sounds, connects itself and checks that a test song renders.
+app, asks what you want to make, downloads the sounds that fit, connects itself and checks that a test song renders.
 
 The drum kit, the drummers' grooves and the bass samples are separate downloads; `sj check` says which are
 missing, and [SETUP.md](docs/SETUP.md) says where each one comes from. Writing new effects needs
