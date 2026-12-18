@@ -8,6 +8,11 @@
 <p align="center"><b>A jam-first studio your agent can drive.</b></p>
 
 <p align="center">
+  <a href="https://github.com/levtechs/superjam/releases/latest"><b>Download SuperJam for Mac</b></a>
+  &nbsp;·&nbsp; Apple silicon, macOS 12 or later
+</p>
+
+<p align="center">
   <img src="docs/images/app.jpg" alt="SuperJam playing a song: the timeline, blocks, mixer and the agent's activity" width="800">
 </p>
 
@@ -24,12 +29,13 @@ song. What the agent changes arrives as a draft that you keep or undo.
 - **[Setting up locally](docs/SETUP.md):** building from source, the drum kit and samples, where files live,
   and development.
 
-There is no download: build it from source with `python3 tools/install.py`
-([SETUP.md](docs/SETUP.md)). The app runs on macOS only. It is signed only on your own Mac (an ad hoc signature), so
-it isn't registered with Apple. The drum kit, the drummers' grooves and the bass samples are not
-in the repository; `sj check` says which are missing and where to get them.
+The drum kit, the drummers' grooves and the bass samples are separate downloads; `sj check` says which are
+missing, and [SETUP.md](docs/SETUP.md) says where each one comes from. Writing new effects needs
+[Node.js](https://nodejs.org). To build from source instead, run `python3 tools/install.py`.
 
-**First launch:** macOS asks whether SuperJam may use the microphone the first time you press **Listen**.
+**First launch:** SuperJam isn't registered with Apple, so macOS won't open it the first time.
+Click **Done**, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+macOS also asks whether SuperJam may use the microphone the first time you press **Listen**.
 
 > Experimental. Most of SuperJam was built and checked by agents that cannot hear, through automated tests,
 > measurements and simulated first-time users. [docs/morning-report.md](docs/morning-report.md) and

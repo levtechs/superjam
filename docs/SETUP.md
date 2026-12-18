@@ -1,6 +1,6 @@
 # Setting up locally
 
-SuperJam has no download. You build it from source on your Mac.
+To just use SuperJam, [download the latest release](https://github.com/levtechs/superjam/releases/latest). This page covers building it from source on your Mac.
 
 ## Build from source
 
