@@ -9,6 +9,9 @@ window as a draft you keep or undo.
 In opencode, the easiest way in is the [opencode-superjam plugin](../opencode-superjam/docs/SETUP.md). It adds
 the MCP server for you and shows the song beside the chat, so you can skip step 1.
 
+To have an agent do all of this for you (and install the app and sounds too), ask it to follow the
+[superjam-setup skill](../skills/superjam-setup/SKILL.md).
+
 ## 1. Connect the MCP server
 
 The server is `sj mcp`. Use the `sj` that matches how you installed SuperJam:

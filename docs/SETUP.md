@@ -45,8 +45,11 @@ The drum kit, the drummers' grooves and the sampled bass are downloaded separate
 | Drum kit (Naked Drums) | `kits/naked-drums/Wilkinson Audio/Naked Drums` | [WilkinsonAudio.NakedDrums](https://github.com/sfzinstruments/WilkinsonAudio.NakedDrums) |
 | Drum grooves | `grooves/groove` (with its `info.csv`) | The Groove MIDI Dataset |
 | Bass samples | `instruments/growlybass` | [karoryfer.growlybass](https://github.com/sfzinstruments/karoryfer.growlybass) |
+| Electric guitar samples | `instruments/freepats-electric-guitar-FSBS-clean` | [freepats/electric-guitar-FSBS-clean](https://github.com/freepats/electric-guitar-FSBS-clean) |
+| Nylon guitar samples | `instruments/freepats-spanish-classical-guitar` | [freepats/spanish-classical-guitar](https://github.com/freepats/spanish-classical-guitar) |
 
-Without the bass samples the bass is a synth.
+Without the bass or guitar samples, those instruments are synths. `sj check` doesn't list the two guitars yet.
+The [superjam-setup skill](../skills/superjam-setup/SKILL.md) downloads all of these for you: ask your agent to follow it.
 
 ```sh
 sj check
